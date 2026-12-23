@@ -1,9 +1,5 @@
 {
-  "default": [
-    {
-      "type": "reject"
-    }
-  ],
+  "default": [{"type": "reject"}],
   "transports": {
     "docker": {
       "ghcr.io/avalonwavesoftware/netrecon-mcp": [
@@ -15,6 +11,12 @@
             "dockerRepository": "ghcr.io/avalonwavesoftware/netrecon-mcp"
           }
         }
+      ]
+    },
+    "oci-archive": {
+      "": [{"type": "reject"}],
+      "/var/lib/netrecon-mcp/offline/netrecon-mcp.ociarchive": [
+        {"type": "insecureAcceptAnything"}
       ]
     }
   }

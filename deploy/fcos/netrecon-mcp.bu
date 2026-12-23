@@ -1,0 +1,171 @@
+variant: fcos
+version: 1.5.0
+
+passwd:
+  groups:
+    - name: netrecon
+  users:
+    - name: admin
+      groups:
+        - wheel
+        - sudo
+      ssh_authorized_keys:
+        - "<SSH_PUBLIC_KEY>"
+    - name: netrecon
+      primary_group: netrecon
+      shell: /sbin/nologin
+
+storage:
+  directories:
+    - path: /etc/containers/keys
+      mode: 0755
+      user:
+        name: root
+      group:
+        name: root
+    - path: /etc/containers/registries.d
+      mode: 0755
+      user:
+        name: root
+      group:
+        name: root
+    - path: /etc/containers/systemd
+      mode: 0755
+      user:
+        name: root
+      group:
+        name: root
+    - path: /var/lib/netrecon-mcp
+      mode: 0755
+      user:
+        name: root
+      group:
+        name: root
+    - path: /var/lib/netrecon-mcp/offline
+      mode: 0700
+      user:
+        name: root
+      group:
+        name: root
+  files:
+    - path: /etc/containers/policy.json
+      mode: 0644
+      overwrite: true
+      user:
+        name: root
+      group:
+        name: root
+      contents:
+        inline: |
+          {
+            "default": [{"type": "reject"}],
+            "transports": {
+              "docker": {
+                "ghcr.io/avalonwavesoftware/netrecon-mcp": [
+                  {
+                    "type": "sigstoreSigned",
+                    "keyPath": "/etc/containers/keys/netrecon-mcp-cosign.pub",
+                    "signedIdentity": {
+                      "type": "exactRepository",
+                      "dockerRepository": "ghcr.io/avalonwavesoftware/netrecon-mcp"
+                    }
+                  }
+                ]
+              },
+              "oci-archive": {
+                "": [{"type": "reject"}],
+                "/var/lib/netrecon-mcp/offline/netrecon-mcp.ociarchive": [
+                  {"type": "insecureAcceptAnything"}
+                ]
+              }
+            }
+          }
+    - path: /etc/containers/registries.d/netrecon-mcp.yaml
+      mode: 0644
+      overwrite: true
+      user:
+        name: root
+      group:
+        name: root
+      contents:
+        inline: |
+          docker:
+            ghcr.io/avalonwavesoftware/netrecon-mcp:
+              use-sigstore-attachments: true
+    - path: /etc/containers/keys/netrecon-mcp-cosign.pub
+      mode: 0644
+      overwrite: true
+      user:
+        name: root
+      group:
+        name: root
+      contents:
+        inline: |
+          # PLACEHOLDER TEST PUBLIC KEY — DO NOT USE IN PRODUCTION
+          #
+          # Status: Placeholder TEST public key only.
+          # The production signing key custodian and offline key-generation ceremony are
+          # pending Master Chief approval.
+          #
+          # Security notice (fail-closed):
+          # - NO private key exists in this repository or in CI/CD secrets.
+          # - Replace this file with the custodian-generated production Cosign ECDSA
+          #   public key before deploying /etc/containers/keys/netrecon-mcp-cosign.pub
+          #   for Fedora CoreOS sigstoreSigned policy enforcement.
+          -----BEGIN PUBLIC KEY-----
+          PLACEHOLDER-TEST-PUBLIC-KEY-DO-NOT-USE-IN-PRODUCTION
+          REPLACE-WITH-APPROVED-CUSTODIAN-COSIGN-PUBLIC-KEY
+          -----END PUBLIC KEY-----
+    - path: /etc/containers/systemd/netrecon-mcp.container
+      mode: 0644
+      overwrite: true
+      user:
+        name: root
+      group:
+        name: root
+      contents:
+        inline: |
+          [Unit]
+          Description=netrecon-mcp (Hardened read-only network reconnaissance MCP server, bridged)
+          # These units are mutually exclusive: both bind 127.0.0.1:8080; install only one.
+          Conflicts=netrecon-mcp-host.service
+          StartLimitIntervalSec=60s
+          StartLimitBurst=3
+
+          [Quadlet]
+          DefaultDependencies=false
+
+          [Container]
+          # Replace with reviewed release digest before starting; Pull=never enforces pre-verified local image
+          Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          Pull=never
+          UserNS=auto
+          # Default bridged profile: isolated container network namespace with loopback-only host publish.
+          PublishPort=127.0.0.1:8080:8080
+          User=10001
+          Group=10001
+          ReadOnly=true
+          ReadOnlyTmpfs=false
+          Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m
+          NoNewPrivileges=true
+          DropCapability=ALL
+          # All capabilities stay dropped (DropCapability=ALL). For unprivileged ICMP ping,
+          # use deploy/netrecon-mcp-host.container (Network=host, DropCapability=ALL,
+          # and host net.ipv4.ping_group_range).
+          PidsLimit=128
+          Memory=256m
+          PodmanArgs=--memory-swap=256m --cpus=1 --init
+          Secret=netrecon_token,type=mount,target=/etc/netrecon/token,uid=10001,gid=10001,mode=0400
+          Environment=MCP_TOKEN_FILE=/etc/netrecon/token
+          Environment=MCP_TRANSPORT=streamable-http
+          Environment=MCP_BIND_HOST=0.0.0.0
+          Environment=MCP_BIND_PORT=8080
+          Environment=MCP_ALLOWED_HOSTS=127.0.0.1:8080,localhost:8080
+
+          [Service]
+          Restart=on-failure
+          RestartSec=5s
+          SuccessExitStatus=143
+
+          [Install]
+          WantedBy=multi-user.target

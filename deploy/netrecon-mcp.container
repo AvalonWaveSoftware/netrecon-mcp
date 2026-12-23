@@ -5,8 +5,14 @@ Conflicts=netrecon-mcp-host.service
 StartLimitIntervalSec=60s
 StartLimitBurst=3
 
+[Quadlet]
+DefaultDependencies=false
+
 [Container]
-Image=localhost/netrecon-mcp:0.1.0
+# Replace with reviewed release digest before starting; Pull=never enforces pre-verified local image
+Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:0000000000000000000000000000000000000000000000000000000000000000
+Pull=never
+UserNS=auto
 # Default bridged profile: isolated container network namespace with loopback-only host publish.
 PublishPort=127.0.0.1:8080:8080
 User=10001
@@ -35,4 +41,4 @@ RestartSec=5s
 SuccessExitStatus=143
 
 [Install]
-WantedBy=multi-user.target default.target
+WantedBy=multi-user.target

@@ -5,8 +5,14 @@ Conflicts=netrecon-mcp.service
 StartLimitIntervalSec=60s
 StartLimitBurst=3
 
+[Quadlet]
+DefaultDependencies=false
+
 [Container]
-Image=localhost/netrecon-mcp:0.1.0
+# Replace with reviewed release digest before starting; Pull=never enforces pre-verified local image
+Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:0000000000000000000000000000000000000000000000000000000000000000
+Pull=never
+UserNS=auto
 # Optional host-network profile for direct LAN/ARP discovery use cases.
 # Tradeoff: shares the host network namespace instead of an isolated bridge netns;
 # keep MCP_BIND_HOST bound to loopback (or an explicit LAN IP behind host firewall).
@@ -41,4 +47,4 @@ RestartSec=5s
 SuccessExitStatus=143
 
 [Install]
-WantedBy=multi-user.target default.target
+WantedBy=multi-user.target

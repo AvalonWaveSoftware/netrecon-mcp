@@ -45,14 +45,31 @@ EXPECTED_DISTRIBUTION_NOTICE_VERBATIM = (
 
 
 EXPECTED_SPDX_LICENSES = (
-    "MIT AND GPL-2.0-only AND GPL-2.0-or-later AND GPL-3.0-or-later "
-    "AND LGPL-2.0-or-later AND LGPL-2.1-only AND LGPL-2.1-or-later "
-    "AND LGPL-3.0-or-later AND BSD-2-Clause AND BSD-3-Clause "
-    "AND BSD-4-Clause AND BSD-4-Clause-UC AND 0BSD AND ISC AND MPL-2.0 "
-    "AND Apache-2.0 AND BSL-1.0 AND Python-2.0.1 AND PSF-2.0 AND Zlib "
-    "AND CC0-1.0 AND CC-BY-4.0 AND OLDAP-2.8 AND Unicode-3.0 "
-    "AND Unicode-DFS-2016 AND MIT-open-group AND blessing "
-    "AND Vim AND LicenseRef-Nmap AND LicenseRef-Fedora-Public-Domain"
+    "0BSD AND AMD-newlib AND Apache-2.0 AND Autoconf-exception-generic-3.0 AND "
+    "BSD-1-Clause AND BSD-2-Clause AND BSD-2-Clause-Darwin AND "
+    "BSD-2-Clause-FreeBSD AND BSD-2-Clause-Views AND BSD-2-Clause-first-lines AND "
+    "BSD-3-Clause AND BSD-4-Clause AND BSD-4-Clause-UC AND "
+    "BSD-Attribution-HPND-disclaimer AND BSD-Source-Code AND BSL-1.0 AND "
+    "Brian-Gladman-2-Clause AND CC-BY-4.0 AND CC-PDDC AND CC0-1.0 AND CMU-Mach "
+    "AND CMU-Mach-nodoc AND ClassPath-exception-2.0 AND FSFAP AND FSFUL AND "
+    "FSFULLR AND FSFULLRWD AND GCC-exception-2.0 AND GCC-exception-3.1 AND "
+    "GFDL-1.1-only AND GFDL-1.1-or-later AND GFDL-1.3-invariants-or-later AND "
+    "GFDL-1.3-no-invariants-or-later AND GFDL-1.3-only AND GFDL-1.3-or-later AND "
+    "GNU-compiler-exception AND GPL-1.0-only AND GPL-1.0-or-later AND "
+    "GPL-2.0-only AND GPL-2.0-or-later AND GPL-3.0-or-later AND HP-1986 AND HPND "
+    "AND HPND-Intel AND HPND-Markus-Kuhn AND HPND-SMC AND HPND-export-US AND "
+    "HPND-export-US-acknowledgement AND HPND-export-US-modify AND HPND-export2-US "
+    "AND HPND-merchantability-variant AND ISC AND ISC-Veillard AND Inner-Net-2.0 "
+    "AND LGPL-2.0-or-later AND LGPL-2.1-only AND LGPL-2.1-or-later AND "
+    "LGPL-3.0-or-later AND LGPLv2+ AND LLVM-Exception AND Libtool-exception AND "
+    "LicenseRef-Callaway-BSD AND LicenseRef-Fedora-Public-Domain AND "
+    "LicenseRef-Nmap AND LicenseRef-Not-Copyrightable AND "
+    "Linux-man-pages-copyleft-2-para AND MIT AND MIT-CMU AND MIT-Modern-Variant "
+    "AND MIT-open-group AND MPL-2.0 AND Martin-Birgmeier AND NTP AND OAR AND "
+    "OLDAP-2.8 AND OPUBL-1.0 AND OpenVision AND PSF-2.0 AND Python-2.0.1 AND "
+    "SISSL AND SMLNJ AND SunPro AND Swift-exception AND Texinfo-exception AND "
+    "Unicode-3.0 AND Unicode-DFS-2016 AND Unlicense AND Vim AND W3C AND X11 AND "
+    "ZPL-2.1 AND Zlib AND blessing AND curl AND dtoa AND pubkey"
 )
 
 
@@ -233,6 +250,17 @@ def test_containerfile_strips_suid_file_caps_and_dangerous_binaries() -> None:
 
 def test_no_pypi_compilers_dangerous_tools_or_hardcoded_secrets() -> None:
     content = _read_containerfile()
+    # Exclude only the OCI licenses value, where curl is an SPDX identifier.
+    content = re.sub(
+        r"^LABEL\b[^\n]*(?:\\\n[^\n]*)*",
+        lambda match: re.sub(
+            r'(?<![\w.])(?P<key>org\.opencontainers\.image\.licenses=")[^"\n]*(?=")',
+            r"\g<key>",
+            match.group(),
+        ),
+        content,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
     forbidden_patterns = [
         r"\bpip\s+install\b",
         r"\bpip3\s+install\b",

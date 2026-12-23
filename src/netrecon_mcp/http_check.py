@@ -7,6 +7,7 @@ import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextlib import contextmanager
 from urllib.parse import urljoin, urlsplit
 
 from .runner import BusyError, CommandTimeoutError
@@ -22,6 +23,7 @@ _SENSITIVE = {"set-cookie", "www-authenticate", "proxy-authenticate", "authentic
               "authorization", "proxy-authorization"}
 _LINK_V4 = ipaddress.ip_network("169.254.0.0/16")
 _LINK_V6 = ipaddress.ip_network("fe80::/10")
+IDLE_IO_TIMEOUT = 2.0
 
 
 def _http_policy(ip):
@@ -119,6 +121,14 @@ def _remaining(deadline):
     return left
 
 
+def _io_timeout(deadline):
+    return min(IDLE_IO_TIMEOUT, _remaining(deadline))
+
+
+def _set_io_timeout(sock, deadline):
+    sock.settimeout(_io_timeout(deadline))
+
+
 def _resolve(host, allowed_cidrs, resolver, deadline):
     # Literal addresses need no DNS worker.
     try:
@@ -145,9 +155,12 @@ def _resolve(host, allowed_cidrs, resolver, deadline):
 
 def _connect(ip, port, deadline):
     address = ipaddress.ip_address(ip)
-    sock = socket.socket(socket.AF_INET if address.version == 4 else socket.AF_INET6, socket.SOCK_STREAM)
+    sock = socket.socket(
+        socket.AF_INET if address.version == 4 else socket.AF_INET6,
+        socket.SOCK_STREAM,
+    )
     try:
-        sock.settimeout(_remaining(deadline))
+        _set_io_timeout(sock, deadline)
         sock.connect((ip, port) if address.version == 4 else (ip, port, 0, 0))
         return sock
     except BaseException:
@@ -157,48 +170,83 @@ def _connect(ip, port, deadline):
 
 def _force_close_socket(sock, fired):
     fired.set()
+    shutdown = getattr(sock, "shutdown", None)
+    if callable(shutdown):
+        try:
+            shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
     try:
-        sock.shutdown(socket.SHUT_RDWR)
+        sock.close()
     except OSError:
         pass
+
+
+@contextmanager
+def _deadline_watchdog(raw_sock, deadline):
+    remaining = _remaining(deadline)
+    # A duplicate retains the underlying connection even after wrap_socket
+    # detaches raw_sock; shutting it down interrupts blocked handshake, send,
+    # and recv calls across both plain HTTP and TLS.
+    dup_fn = getattr(raw_sock, "dup", None)
+    if callable(dup_fn):
+        watchdog_sock = dup_fn()
+        owns_watchdog_sock = True
+    else:
+        watchdog_sock = raw_sock
+        owns_watchdog_sock = False
+    fired = threading.Event()
+    timer = None
+    started = False
+    try:
+        timer = threading.Timer(
+            max(0.001, remaining),
+            _force_close_socket,
+            args=(watchdog_sock, fired),
+        )
+        timer.daemon = True
+        timer.start()
+        started = True
+        yield fired
+        if fired.is_set():
+            raise CommandTimeoutError("HTTP check timed out")
+    except Exception as exc:
+        if fired.is_set() or (
+            isinstance(exc, (TimeoutError, OSError, ssl.SSLError))
+            and time.monotonic() >= deadline
+        ):
+            raise CommandTimeoutError("HTTP check timed out") from exc
+        raise
     finally:
-        sock.close()
+        if timer is not None:
+            timer.cancel()
+        if started:
+            timer.join()
+        if owns_watchdog_sock:
+            try:
+                watchdog_sock.close()
+            except OSError:
+                pass
 
 
 def _tls_handshake(context, raw_sock, host, deadline):
-    raw_sock.settimeout(_remaining(deadline))
-    # A duplicate retains the underlying connection after wrap_socket detaches
-    # the original socket object. shutdown on it interrupts OpenSSL as well.
-    watchdog_sock = raw_sock.dup()
-    fired = threading.Event()
-    timer = threading.Timer(max(0.001, deadline - time.monotonic()), _force_close_socket,
-                            args=(watchdog_sock, fired))
-    timer.daemon = True
+    _set_io_timeout(raw_sock, deadline)
     tls_sock = None
-    started = False
     try:
-        timer.start()
-        started = True
-        tls_sock = context.wrap_socket(raw_sock, server_hostname=host,
-                                       do_handshake_on_connect=False)
-        tls_sock.settimeout(_remaining(deadline))
+        tls_sock = context.wrap_socket(
+            raw_sock,
+            server_hostname=host,
+            do_handshake_on_connect=False,
+        )
+        _set_io_timeout(tls_sock, deadline)
         tls_sock.do_handshake()
         _remaining(deadline)
     except BaseException as exc:
         if tls_sock is not None:
             tls_sock.close()
-        if fired.is_set() or (isinstance(exc, (TimeoutError, OSError))
-                              and time.monotonic() >= deadline):
+        if isinstance(exc, (TimeoutError, OSError)) and time.monotonic() >= deadline:
             raise CommandTimeoutError("TLS handshake timed out") from exc
         raise
-    finally:
-        timer.cancel()
-        if started:
-            timer.join()
-        watchdog_sock.close()
-    if fired.is_set():
-        tls_sock.close()
-        raise CommandTimeoutError("TLS handshake timed out")
     return tls_sock
 
 
@@ -274,7 +322,7 @@ def _read_headers(sock, deadline):
     while True:
         raw = bytearray()
         while not raw.endswith(b"\r\n\r\n"):
-            sock.settimeout(_remaining(deadline))
+            _set_io_timeout(sock, deadline)
             byte = sock.recv(1)
             if not byte:
                 raise ValueError("Incomplete headers")
@@ -348,38 +396,62 @@ def run_http_check(url, method, timeout_s=10, max_redirects=0, allowed_cidrs=(),
             ip = _resolve(host, allowed_cidrs, resolver, deadline)
             connect_port = _connect_port_override if _connect_port_override is not None else _port_override
             connect_port = port if connect_port is None else connect_port
-            with _connect(ip, connect_port, deadline) as plain:
-                sock = plain
-                if scheme == "https":
-                    try:
-                        context = _context(True)
-                        sock = _tls_handshake(context, plain, host, deadline)
-                    except ssl.SSLCertVerificationError:
-                        data["tls"] = {"verification": "verification_failed", "details_source": "unavailable", "subject": None, "issuer": None, "sans": [], "not_before": None, "not_after": None, "protocol": None, "cipher": None, "truncated": False}
+            try:
+                with _connect(ip, connect_port, deadline) as plain:
+                    with _deadline_watchdog(plain, deadline):
+                        sock = plain
+                        if scheme == "https":
+                            context = _context(True)
+                            sock = _tls_handshake(context, plain, host, deadline)
+                            try:
+                                data["tls"] = _tls_details(
+                                    sock, "verified_connection", deadline
+                                )
+                            except BaseException:
+                                sock.close()
+                                raise
+                            result["truncated"] |= data["tls"]["truncated"]
                         try:
-                            with _connect(ip, connect_port, deadline) as diagnostic:
-                                context = _context(False)
-                                with _tls_handshake(context, diagnostic, host, deadline) as ds:
-                                    data["tls"] = _tls_details(ds, "unverified_diagnostic_connection", deadline)
-                                    result["truncated"] |= data["tls"]["truncated"]
-                        except (CommandTimeoutError, socket.timeout, TimeoutError):
-                            raise
-                        except Exception:
-                            _remaining(deadline)
-                            pass
-                        raise ValueError("TLS verification failed")
-                    try:
-                        data["tls"] = _tls_details(sock, "verified_connection", deadline)
-                    except BaseException:
-                        sock.close()
-                        raise
-                    result["truncated"] |= data["tls"]["truncated"]
+                            _set_io_timeout(sock, deadline)
+                            sock.sendall(
+                                (
+                                    f"{method} {origin} HTTP/1.1\r\n"
+                                    f"Host: {display}\r\n"
+                                    "User-Agent: netrecon-mcp-http-check\r\n"
+                                    "Accept-Encoding: identity\r\n"
+                                    "Connection: close\r\n\r\n"
+                                ).encode("ascii")
+                            )
+                            status, headers, locations = _read_headers(sock, deadline)
+                        finally:
+                            sock.close()
+            except ssl.SSLCertVerificationError:
+                data["tls"] = {
+                    "verification": "verification_failed",
+                    "details_source": "unavailable",
+                    "subject": None,
+                    "issuer": None,
+                    "sans": [],
+                    "not_before": None,
+                    "not_after": None,
+                    "protocol": None,
+                    "cipher": None,
+                    "truncated": False,
+                }
                 try:
-                    sock.settimeout(_remaining(deadline))
-                    sock.sendall((f"{method} {origin} HTTP/1.1\r\nHost: {display}\r\nUser-Agent: netrecon-mcp-http-check\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n").encode("ascii"))
-                    status, headers, locations = _read_headers(sock, deadline)
-                finally:
-                    sock.close()
+                    with _connect(ip, connect_port, deadline) as diagnostic:
+                        with _deadline_watchdog(diagnostic, deadline):
+                            context = _context(False)
+                            with _tls_handshake(context, diagnostic, host, deadline) as ds:
+                                data["tls"] = _tls_details(
+                                    ds, "unverified_diagnostic_connection", deadline
+                                )
+                                result["truncated"] |= data["tls"]["truncated"]
+                except (CommandTimeoutError, socket.timeout, TimeoutError):
+                    raise
+                except Exception:
+                    _remaining(deadline)
+                raise ValueError("TLS verification failed")
             data.update(status_code=status, headers=headers)
             if status not in (301, 302, 303, 307, 308) or max_redirects == 0:
                 result["ok"] = True

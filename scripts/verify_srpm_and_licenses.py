@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024  # 16 MiB bound for manifest/license text files
+MAX_SRPM_BYTES = 100 * 1024 * 1024  # 100 MiB bound for SRPM snapshot copies
 HASH_CHUNK_BYTES = 65536
 RPM_BIN = Path("/usr/bin/rpm")
 RPM_QUERY_TIMEOUT_SECONDS = 30
@@ -214,8 +215,9 @@ def _read_regular_text_file(path: Path, *, label: str) -> str:
             raise ValueError(
                 f"{label} exceeds maximum allowed size ({MAX_TEXT_FILE_BYTES} bytes): {path}"
             )
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
+        handle = os.fdopen(fd, "rb")
+        fd = -1
+        with handle:
             raw = handle.read(MAX_TEXT_FILE_BYTES + 1)
     finally:
         if fd != -1:
@@ -248,8 +250,9 @@ def _sha256_regular_file(path: Path, *, label: str) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"{label} must be a regular file: {path}")
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
+        handle = os.fdopen(fd, "rb")
+        fd = -1
+        with handle:
             while True:
                 chunk = handle.read(HASH_CHUNK_BYTES)
                 if not chunk:
@@ -761,10 +764,8 @@ def verify_third_party_licenses(
     return errors
 
 
-def get_expected_nmap_srpm(manifest_path: Path) -> str:
-    """Return the single agreed SOURCERPM for all nmap-* rows in rpm-manifest.txt."""
-    manifest_path = Path(manifest_path)
-    rows = parse_rpm_manifest(manifest_path)
+def _expected_nmap_srpm_from_rows(rows: list[ManifestRow], manifest_path: Path) -> str:
+    """Return the single agreed SOURCERPM for all nmap-* rows in parsed manifest rows."""
     nmap_rows = [row for row in rows if row.nevra.startswith("nmap-")]
     if not nmap_rows:
         raise ValueError(f"No nmap-* package entries found in {manifest_path}")
@@ -785,6 +786,61 @@ def get_expected_nmap_srpm(manifest_path: Path) -> str:
     return expected
 
 
+def get_expected_nmap_srpm(manifest_path: Path) -> str:
+    """Return the single agreed SOURCERPM for all nmap-* rows in rpm-manifest.txt."""
+    manifest_path = Path(manifest_path)
+    rows = parse_rpm_manifest(manifest_path)
+    return _expected_nmap_srpm_from_rows(rows, manifest_path)
+
+
+def _snapshot_srpm_to_private(srpm_path: Path, private_path: Path) -> str:
+    """Copy SRPM via O_NOFOLLOW into a private 0600 file with size cap and clean fd handling."""
+    src_fd: int | None = os.open(
+        srpm_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    )
+    dest_fd: int | None = None
+    try:
+        st = os.fstat(src_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"SRPM file is not a regular file: {srpm_path}")
+        if st.st_size > MAX_SRPM_BYTES:
+            raise ValueError(
+                f"SRPM exceeds maximum allowed size of {MAX_SRPM_BYTES} bytes"
+            )
+
+        src_file = os.fdopen(src_fd, "rb")
+        src_fd = None
+        with src_file:
+            dest_fd = os.open(
+                private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+            )
+            dest_file = os.fdopen(dest_fd, "wb")
+            dest_fd = None
+            with dest_file:
+                digest = hashlib.sha256()
+                total_bytes = 0
+                while True:
+                    chunk = src_file.read(HASH_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_SRPM_BYTES:
+                        raise ValueError(
+                            f"SRPM exceeds maximum allowed size of {MAX_SRPM_BYTES} bytes"
+                        )
+                    dest_file.write(chunk)
+                    digest.update(chunk)
+    finally:
+        try:
+            if dest_fd is not None:
+                os.close(dest_fd)
+        finally:
+            if src_fd is not None:
+                os.close(src_fd)
+
+    return digest.hexdigest()
+
+
 def verify_srpm_match(
     manifest_path: Path,
     *,
@@ -794,7 +850,8 @@ def verify_srpm_match(
 ) -> dict[str, str | bool]:
     """Verify nmap SRPM name, image RPM query, and SRPM file/header against rpm-manifest.txt."""
     manifest_path = Path(manifest_path)
-    expected = get_expected_nmap_srpm(manifest_path)
+    manifest_rows = parse_rpm_manifest(manifest_path)
+    expected = _expected_nmap_srpm_from_rows(manifest_rows, manifest_path)
     result: dict[str, str | bool] = {
         "expected_srpm": expected,
         "manifest": str(manifest_path),
@@ -833,8 +890,9 @@ def verify_srpm_match(
         if not RPM_BIN.is_file() or not os.access(RPM_BIN, os.X_OK):
             raise RuntimeError(f"RPM executable is missing or not executable: {RPM_BIN}")
 
-        nmap_rows = [row for row in parse_rpm_manifest(manifest_path)
-                     if row.nevra.rsplit("-", 2)[0] == "nmap"]
+        nmap_rows = [
+            row for row in manifest_rows if row.nevra.rsplit("-", 2)[0] == "nmap"
+        ]
         if len(nmap_rows) != 1:
             raise ValueError("Expected exactly one nmap package in rpm-manifest")
         version = nmap_rows[0].nevra.rsplit("-", 2)[1]
@@ -846,20 +904,9 @@ def verify_srpm_match(
         with tempfile.TemporaryDirectory(prefix="netrecon-srpm-") as temp_dir:
             os.chmod(temp_dir, 0o700)
             private_path = Path(temp_dir) / expected
-            source_fd = os.open(srpm_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
-            try:
-                if not stat.S_ISREG(os.fstat(source_fd).st_mode):
-                    raise ValueError(f"SRPM file is not a regular file: {srpm_path}")
-                dest_fd = os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(dest_fd, "wb") as dest:
-                    digest = hashlib.sha256()
-                    while chunk := os.read(source_fd, HASH_CHUNK_BYTES):
-                        dest.write(chunk)
-                        digest.update(chunk)
-            finally:
-                os.close(source_fd)
+            srpm_sha256 = _snapshot_srpm_to_private(srpm_path, private_path)
             result["srpm_file"] = str(srpm_path)
-            result["srpm_sha256"] = digest.hexdigest()
+            result["srpm_sha256"] = srpm_sha256
 
             commands = [
                 [str(RPM_BIN), "-qp", "--qf",

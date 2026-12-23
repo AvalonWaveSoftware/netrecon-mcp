@@ -1052,3 +1052,43 @@ def test_omitted_raw_path_with_non_latin1_path_returns_404(
 
     asyncio.run(mw(scope, receive, send))
     assert status_code == 404
+
+
+def test_failed_auth_burst_does_not_lock_out_valid_token_from_same_ip(
+    ephemeral_token: str,
+) -> None:
+    """QA-C2-L4: Failed-auth burst throttles bad tokens (429) without locking out valid Bearer tokens from same IP."""
+    wrong = secrets.token_urlsafe(32)
+    bad_hdrs = _valid_headers(wrong)
+    good_hdrs = _valid_headers(ephemeral_token)
+    body = _valid_rpc_body()
+    same_ip = ("127.0.0.1", 55000)
+
+    mw = _make_middleware(
+        ephemeral_token,
+        global_rate_per_min=100,
+        failed_auth_per_min=10,
+    )
+
+    for _ in range(10):
+        st, _, _ = asyncio.run(
+            send_asgi_request(mw, headers=bad_hdrs, body=body, client=same_ip)
+        )
+        assert st == 401
+
+    st_throttled, hdrs_throttled, _ = asyncio.run(
+        send_asgi_request(mw, headers=bad_hdrs, body=body, client=same_ip)
+    )
+    assert st_throttled == 429
+    assert _header_values(hdrs_throttled, b"retry-after") != []
+
+    st_valid, _, _ = asyncio.run(
+        send_asgi_request(mw, headers=good_hdrs, body=body, client=same_ip)
+    )
+    assert st_valid == 200
+
+    st_still_throttled, hdrs_still_throttled, _ = asyncio.run(
+        send_asgi_request(mw, headers=bad_hdrs, body=body, client=same_ip)
+    )
+    assert st_still_throttled == 429
+    assert _header_values(hdrs_still_throttled, b"retry-after") != []

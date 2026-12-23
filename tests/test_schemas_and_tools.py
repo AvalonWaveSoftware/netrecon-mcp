@@ -361,7 +361,7 @@ def test_ping_capability_unavailable_detection_vs_success() -> None:
     assert denied["untrusted_output"] is True
     assert denied["error"] is not None
     assert denied["error"]["code"] == "CAPABILITY_UNAVAILABLE"
-    assert "NET_RAW" in denied["error"]["message"]
+    assert "NET_RAW" not in denied["error"]["message"]
     assert "Network=host" in denied["error"]["message"]
     assert "--cap-drop=ALL" in denied["error"]["message"]
 
@@ -683,3 +683,113 @@ def test_execute_tool_unknown_name_returns_unknown_without_echoing() -> None:
     assert res["untrusted_output"] is True
     assert res["error"] is not None
     assert res["error"]["code"] == "INVALID_INPUT"
+
+
+def test_execute_tool_unknown_name_logs_unknown_to_stderr(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """QA-C2-L1: execute_tool with unknown tool name emits log_event with tool='unknown' and never logs raw name."""
+    cfg = load_config({})
+    limiter = ConcurrencyLimiter()
+    res = asyncio.run(execute_tool("evil_tool_xyz", {}, cfg, limiter))
+    assert res["ok"] is False
+    assert res["tool"] == "unknown"
+    assert res["error"] is not None
+    assert res["error"]["code"] == "INVALID_INPUT"
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "evil_tool_xyz" not in captured.err
+    events = [json.loads(line) for line in captured.err.splitlines() if line.strip()]
+    assert len(events) == 1
+    assert events[0]["tool"] == "unknown"
+    assert events[0]["error_code"] == "INVALID_INPUT"
+
+
+def test_invalid_hostname_fails_immediately_when_dns_executor_saturated() -> None:
+    """QA-C2-L2: Invalid hostnames fail immediately (<1s) with INVALID_INPUT without queueing on _DNS_EXECUTOR."""
+    from netrecon_mcp.targets import TargetValidationError
+    from netrecon_mcp.tools import _DNS_EXECUTOR, _resolve_with_timeout
+
+    started_events = [threading.Event() for _ in range(4)]
+    release = threading.Event()
+
+    def block_worker(idx: int) -> None:
+        started_events[idx].set()
+        release.wait(timeout=10.0)
+
+    futures = [_DNS_EXECUTOR.submit(block_worker, i) for i in range(4)]
+    try:
+        for ev in started_events:
+            assert ev.wait(timeout=2.0), "DNS executor worker did not start"
+
+        cfg = load_config({})
+        limiter = ConcurrencyLimiter()
+        runner_called = False
+
+        async def spy_runner(*args: Any, **kwargs: Any) -> CommandResult:
+            nonlocal runner_called
+            runner_called = True
+            return CommandResult(exit_code=0, stdout="", stderr="", truncated=False)
+
+        started_direct = time.monotonic()
+        with pytest.raises(TargetValidationError):
+            asyncio.run(_resolve_with_timeout("bad host!", cfg.allowed_cidrs, None, 5.0))
+        elapsed_direct = time.monotonic() - started_direct
+        assert elapsed_direct < 1.0
+
+        started_tool = time.monotonic()
+        res = asyncio.run(
+            execute_tool(
+                "ping",
+                {"target": "bad host!"},
+                cfg,
+                limiter,
+                runner=spy_runner,
+            )
+        )
+        elapsed_tool = time.monotonic() - started_tool
+        assert elapsed_tool < 1.0
+        assert runner_called is False
+        assert res["ok"] is False
+        assert res["error"] is not None
+        assert res["error"]["code"] == "INVALID_INPUT"
+    finally:
+        release.set()
+        for fut in futures:
+            fut.result(timeout=5.0)
+
+
+def test_whois_lookup_invalid_domain_fails_before_resolving_whois_server() -> None:
+    """QA-C2-L2: Invalid whois domain fails with INVALID_INPUT before resolving config.whois_server."""
+    cfg = load_config({"MCP_WHOIS_SERVER": "whois.iana.org"})
+    limiter = ConcurrencyLimiter()
+    resolver_called = False
+    runner_called = False
+
+    def spy_resolver(_host: str) -> list[str]:
+        nonlocal resolver_called
+        resolver_called = True
+        return ["192.0.32.59"]
+
+    async def spy_runner(*args: Any, **kwargs: Any) -> CommandResult:
+        nonlocal runner_called
+        runner_called = True
+        return CommandResult(exit_code=0, stdout="", stderr="", truncated=False)
+
+    res = asyncio.run(
+        execute_tool(
+            "whois_lookup",
+            {"domain": "not_a_domain"},
+            cfg,
+            limiter,
+            runner=spy_runner,
+            resolver=spy_resolver,
+        )
+    )
+    assert res["ok"] is False
+    assert res["tool"] == "whois_lookup"
+    assert res["error"] is not None
+    assert res["error"]["code"] == "INVALID_INPUT"
+    assert resolver_called is False
+    assert runner_called is False

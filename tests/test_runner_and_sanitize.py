@@ -23,7 +23,7 @@ from netrecon_mcp.sanitize import log_event, sanitize_log_str, sanitize_output
 
 
 def _is_pid_alive(pid: int) -> bool:
-    """Return True if pid exists and is not in zombie ('Z') state (QA-S4-07)."""
+    """Return True if pid exists and is not in zombie ('Z') state (QA-S4-07, QA-C2-L3)."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -33,8 +33,16 @@ def _is_pid_alive(pid: int) -> bool:
     stat_path = Path(f"/proc/{pid}/stat")
     try:
         stat_text = stat_path.read_text(encoding="ascii", errors="replace")
-    except OSError:
-        return False
+    except (FileNotFoundError, ProcessLookupError):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        pytest.skip(f"/proc/{pid}/stat unreadable while PID {pid} is alive; failing closed")
+    except OSError as exc:
+        pytest.skip(f"Cannot read /proc/{pid}/stat ({exc}); failing closed")
     parts = stat_text.rsplit(")", 1)
     if len(parts) == 2:
         fields = parts[1].split()
@@ -271,3 +279,51 @@ def test_concurrency_limiter_enforces_per_tool_and_total_caps() -> None:
                 pass
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "proc_exc",
+    [
+        PermissionError("hidepid restricted /proc"),
+        FileNotFoundError("no /proc mounted"),
+    ],
+)
+def test_is_pid_alive_fails_closed_when_proc_stat_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+    proc_exc: OSError,
+) -> None:
+    """QA-C2-L3: Unreadable /proc/<pid>/stat while os.kill(pid, 0) succeeds must fail closed via pytest.skip."""
+
+    def fake_kill(_pid: int, _sig: int) -> None:
+        return None
+
+    def fake_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        raise proc_exc
+
+    monkeypatch.setattr(os, "kill", fake_kill)
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+
+    with pytest.raises(pytest.skip.Exception):
+        _is_pid_alive(999999)
+
+
+def test_is_pid_alive_returns_false_when_process_exits_in_race(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-C2-L3: FileNotFoundError on /proc/<pid>/stat followed by ProcessLookupError returns False."""
+    kill_calls = 0
+
+    def fake_kill(_pid: int, _sig: int) -> None:
+        nonlocal kill_calls
+        kill_calls += 1
+        if kill_calls >= 2:
+            raise ProcessLookupError("process exited")
+
+    def fake_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        raise FileNotFoundError("gone")
+
+    monkeypatch.setattr(os, "kill", fake_kill)
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+
+    assert _is_pid_alive(999999) is False
+    assert kill_calls == 2

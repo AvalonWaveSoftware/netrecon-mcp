@@ -19,9 +19,14 @@ EXPECTED_BASE_IMAGE = (
 
 
 EXPECTED_SPDX_LICENSES = (
-    "MIT AND GPL-2.0-or-later AND GPL-3.0-or-later AND BSD-2-Clause "
-    "AND BSD-3-Clause AND BSD-4-Clause-UC AND ISC AND MPL-2.0 "
-    "AND Apache-2.0 AND Python-2.0.1 AND LicenseRef-Nmap"
+    "MIT AND GPL-2.0-only AND GPL-2.0-or-later AND GPL-3.0-or-later "
+    "AND LGPL-2.0-or-later AND LGPL-2.1-only AND LGPL-2.1-or-later "
+    "AND LGPL-3.0-or-later AND BSD-2-Clause AND BSD-3-Clause "
+    "AND BSD-4-Clause AND BSD-4-Clause-UC AND 0BSD AND ISC AND MPL-2.0 "
+    "AND Apache-2.0 AND BSL-1.0 AND Python-2.0.1 AND PSF-2.0 AND Zlib "
+    "AND CC0-1.0 AND CC-BY-4.0 AND OLDAP-2.8 AND Unicode-3.0 "
+    "AND Unicode-DFS-2016 AND MIT-open-group AND blessing "
+    "AND Vim AND LicenseRef-Nmap AND LicenseRef-Fedora-Public-Domain"
 )
 
 
@@ -240,8 +245,8 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
     assert add_cap_lines == [], f"Bridged Quadlet must not activate AddCapability: {add_cap_lines}"
 
     raw_text = QUADLET_BRIDGED_FILE.read_text(encoding="utf-8")
-    assert re.search(r"^\s*#\s*AddCapability=NET_RAW\b", raw_text, flags=re.MULTILINE), (
-        "Bridged Quadlet should document commented opt-in # AddCapability=NET_RAW"
+    assert not re.search(r"AddCapability\s*=\s*NET_RAW\b", raw_text, flags=re.IGNORECASE), (
+        "NR-C2-L3: Bridged Quadlet must not contain AddCapability=NET_RAW anywhere (even commented)"
     )
 
     service_lines = sections["Service"]

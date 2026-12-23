@@ -3,7 +3,7 @@ FROM registry.fedoraproject.org/fedora:44@sha256:b41ade077b5e1c683a42508e6a5735a
 LABEL org.opencontainers.image.title="netrecon-mcp" \
       org.opencontainers.image.version="0.1.0" \
       org.opencontainers.image.description="Hardened read-only network reconnaissance MCP server" \
-      org.opencontainers.image.licenses="MIT AND GPL-2.0-or-later AND GPL-3.0-or-later AND BSD-2-Clause AND BSD-3-Clause AND BSD-4-Clause-UC AND ISC AND MPL-2.0 AND Apache-2.0 AND Python-2.0.1 AND LicenseRef-Nmap" \
+      org.opencontainers.image.licenses="MIT AND GPL-2.0-only AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-2.0-or-later AND LGPL-2.1-only AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND BSD-2-Clause AND BSD-3-Clause AND BSD-4-Clause AND BSD-4-Clause-UC AND 0BSD AND ISC AND MPL-2.0 AND Apache-2.0 AND BSL-1.0 AND Python-2.0.1 AND PSF-2.0 AND Zlib AND CC0-1.0 AND CC-BY-4.0 AND OLDAP-2.8 AND Unicode-3.0 AND Unicode-DFS-2016 AND MIT-open-group AND blessing AND Vim AND LicenseRef-Nmap AND LicenseRef-Fedora-Public-Domain" \
       org.opencontainers.image.base.name="registry.fedoraproject.org/fedora:44" \
       org.opencontainers.image.base.digest="sha256:b41ade077b5e1c683a42508e6a5735a85a07f22fd9840fa5738df83a2e77acba"
 

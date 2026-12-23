@@ -58,6 +58,7 @@ async def run_command(argv: Sequence[str], *, timeout_s: float, max_stdout_bytes
         *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, close_fds=True, start_new_session=True,
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"})
+    pgid = proc.pid
 
     async def drain(stream: asyncio.StreamReader, limit: int) -> bytes:
         data = bytearray()
@@ -66,7 +67,8 @@ async def run_command(argv: Sequence[str], *, timeout_s: float, max_stdout_bytes
         return bytes(data)
 
     async def collect() -> tuple[bytes, bytes]:
-        assert proc.stdout is not None and proc.stderr is not None
+        if proc.stdout is None or proc.stderr is None:
+            raise RuntimeError("Subprocess pipes unavailable")
         out, err, _ = await asyncio.gather(drain(proc.stdout, max_stdout_bytes),
                                            drain(proc.stderr, max_stderr_bytes), proc.wait())
         return out, err
@@ -77,18 +79,17 @@ async def run_command(argv: Sequence[str], *, timeout_s: float, max_stdout_bytes
     except (TimeoutError, asyncio.CancelledError) as exc:
         if proc.returncode is None:
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
+                os.killpg(pgid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
                 pass
         try:
             await asyncio.wait_for(asyncio.shield(task), 0.5)
         except TimeoutError:
             pass
-        if proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
         await proc.wait()
         try:
             await asyncio.wait_for(task, 1.0)

@@ -2,14 +2,24 @@
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import time
 from collections import OrderedDict, deque
 from typing import Any
-from urllib.parse import parse_qsl
 
 from .config import Config
 from .sanitize import log_event
+
+
+def _rate_limit_key(client_host: str) -> str:
+    try:
+        ip = ipaddress.ip_address(client_host)
+    except ValueError:
+        return client_host
+    if isinstance(ip, ipaddress.IPv6Address):
+        return str(ipaddress.IPv6Network((ip, 64), strict=False))
+    return client_host
 
 
 class HttpSecurityMiddleware:
@@ -18,6 +28,8 @@ class HttpSecurityMiddleware:
                  body_read_timeout_s: float = 10.0, request_timeout_s: float = 35.0,
                  max_concurrent_requests: int = 8, global_rate_per_min: int = 30,
                  failed_auth_per_min: int = 10, max_failed_auth_keys: int = 1024):
+        if not isinstance(token_digest, bytes) or len(token_digest) != 32:
+            raise ValueError("Invalid token digest")
         self.app, self.config, self.token_digest = app, config, token_digest
         self.max_body_bytes, self.max_header_bytes, self.max_json_depth = max_body_bytes, max_header_bytes, max_json_depth
         self.body_timeout, self.request_timeout = body_read_timeout_s, request_timeout_s
@@ -52,7 +64,10 @@ class HttpSecurityMiddleware:
         try:
             now = time.monotonic()
             headers = scope.get("headers", [])
-            if sum(len(k) + len(v) for k, v in headers) > self.max_header_bytes:
+            request_target_size = (len(scope.get("raw_path") or scope.get("path", "").encode("latin-1"))
+                                   + len(scope.get("query_string") or b""))
+            if (len(headers) > 64 or request_target_size + sum(len(k) + len(v) for k, v in headers)
+                    > self.max_header_bytes):
                 await reject(431, "Headers too large")
                 return
             if scope.get("path") != "/mcp":
@@ -74,7 +89,19 @@ class HttpSecurityMiddleware:
                 log_event("origin_denied", client=client_ip, status=403, reason="origin_not_allowed")
                 await reject(403, "Origin denied")
                 return
-            key = client_ip
+            if scope.get("query_string"):
+                await reject(400, "Query string not allowed")
+                return
+            key = _rate_limit_key(client_ip)
+            if key not in self.failures and len(self.failures) >= self.max_auth_keys:
+                for existing_key, bucket in list(self.failures.items()):
+                    while bucket and bucket[0] <= now - 60:
+                        bucket.popleft()
+                    if not bucket:
+                        del self.failures[existing_key]
+                if len(self.failures) >= self.max_auth_keys:
+                    await reject(429, "Too many authentication failures", [(b"retry-after", b"10")])
+                    return
             failures = self.failures.get(key, deque())
             while failures and failures[0] <= now - 60:
                 failures.popleft()
@@ -83,18 +110,15 @@ class HttpSecurityMiddleware:
                 await reject(429, "Too many requests", retry)
                 return
             auth = values(b"authorization")
-            parts = auth[0].split() if len(auth) == 1 else []
-            query = scope.get("query_string", b"")
-            query_has_token = any(k.lower() in ("token", "access_token", "authorization")
-                                  for k, _ in parse_qsl(query.decode("latin-1"), keep_blank_values=True))
-            valid = (not query_has_token and len(parts) == 2 and parts[0].lower() == b"bearer"
-                     and hmac.compare_digest(hashlib.sha256(parts[1]).digest(), self.token_digest))
+            val = auth[0].decode("latin-1") if len(auth) == 1 else ""
+            token_str = val[7:] if len(val) > 7 and val[:7].lower() == "bearer " else ""
+            valid = (bool(token_str) and not any(c.isspace() for c in token_str)
+                     and hmac.compare_digest(hashlib.sha256(token_str.encode("latin-1")).digest(),
+                                             self.token_digest))
             if not valid:
                 failures.append(now)
                 self.failures[key] = failures
                 self.failures.move_to_end(key)
-                while len(self.failures) > self.max_auth_keys:
-                    self.failures.popitem(last=False)
                 log_event("auth_failed", client=client_ip, status=401, reason="invalid_credentials")
                 await reject(401, "Unauthorized", [(b"www-authenticate", b"Bearer")])
                 return

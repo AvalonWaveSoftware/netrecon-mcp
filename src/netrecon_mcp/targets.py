@@ -77,11 +77,13 @@ def check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
         raise TargetDeniedError("Target address denied")
     embedded: list[ipaddress.IPv4Address] = []
     if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _NAT64_LOCAL:
+            raise TargetDeniedError("Target address denied")
         if int(ip) >> 32 == 0 and int(ip) > 1:
             raise TargetDeniedError("Target address denied")
         if ip.ipv4_mapped:
             embedded.append(ip.ipv4_mapped)
-        if ip in _NAT64_WKP or ip in _NAT64_LOCAL or ip in _SIIT_TRANSLATED:
+        if ip in _NAT64_WKP or ip in _SIIT_TRANSLATED:
             embedded.append(ipaddress.IPv4Address(int(ip) & 0xffffffff))
         if ip.sixtofour:
             embedded.append(ip.sixtofour)
@@ -111,7 +113,7 @@ def resolve_and_pin_target(target: str,
         name = validate_hostname(target)
         # Numeric-looking invalid addresses must not be reinterpreted by DNS.
         if _is_numeric_ip_like(name) or name.lower().startswith("0x"):
-            raise TargetValidationError("Invalid target")
+            raise TargetValidationError("Invalid target") from None
         try:
             answers = (resolver(name) if resolver is not None else
                        [item[4][0] for item in socket.getaddrinfo(
@@ -122,7 +124,7 @@ def resolve_and_pin_target(target: str,
         except (OSError, ValueError, TypeError) as exc:
             raise TargetResolutionError("Target resolution failed") from exc
         if not addresses:
-            raise TargetResolutionError("Target resolution failed")
+            raise TargetResolutionError("Target resolution failed") from None
         for ip in addresses:
             check_ip_allowed(ip, allowed_cidrs)
         return str(addresses[0])

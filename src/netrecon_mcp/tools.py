@@ -1,6 +1,8 @@
 """Fixed command construction and tool dispatch."""
 import asyncio
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 
 from .config import Config
@@ -18,6 +20,20 @@ TOOL_LIMITS: dict[str, tuple[float, int, int]] = {
     "whois_lookup": (15.0, 65536, 8192),
     "tracepath": (30.0, 32768, 8192),
 }
+
+_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="netrecon-dns")
+
+
+async def _resolve_with_timeout(target: str, allowed_cidrs: Any, resolver: Any,
+                                timeout_s: float) -> str:
+    loop = asyncio.get_running_loop()
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(_DNS_EXECUTOR, partial(resolve_and_pin_target, target,
+                                                        allowed_cidrs, resolver)),
+            timeout=min(5.0, timeout_s))
+    except asyncio.TimeoutError as exc:
+        raise CommandTimeoutError("Resolution timed out") from exc
 
 
 def build_ping_argv(address: str) -> list[str]:
@@ -69,9 +85,11 @@ async def execute_tool(tool_name: str, arguments: Any, config: Config,
     try:
         args = validate_tool_input(tool_name, arguments)
         async with limiter.acquire(tool_name):
+            timeout_s, max_stdout_bytes, max_stderr_bytes = TOOL_LIMITS[tool_name]
+            resolution_started = asyncio.get_running_loop().time()
             if tool_name in ("ping", "nmap_scan", "tracepath"):
-                address = await asyncio.to_thread(resolve_and_pin_target, args["target"],
-                                                  config.allowed_cidrs, resolver)
+                address = await _resolve_with_timeout(args["target"], config.allowed_cidrs,
+                                                      resolver, timeout_s)
                 if tool_name == "ping":
                     argv = build_ping_argv(address)
                 elif tool_name == "nmap_scan":
@@ -81,9 +99,16 @@ async def execute_tool(tool_name: str, arguments: Any, config: Config,
             elif tool_name == "dig_lookup":
                 argv = build_dig_argv(validate_hostname(args["name"]), args["type"])
             else:
+                whois_server = None
+                if config.whois_server is not None:
+                    whois_server = await _resolve_with_timeout(config.whois_server,
+                                                               config.allowed_cidrs, resolver,
+                                                               timeout_s)
                 argv = build_whois_argv(validate_hostname(args["domain"], require_domain=True),
-                                        config.whois_server)
-            timeout_s, max_stdout_bytes, max_stderr_bytes = TOOL_LIMITS[tool_name]
+                                        whois_server)
+            timeout_s -= asyncio.get_running_loop().time() - resolution_started
+            if timeout_s <= 0.1:
+                raise CommandTimeoutError("Command timed out")
             command = await runner(argv, timeout_s=timeout_s, max_stdout_bytes=max_stdout_bytes,
                                    max_stderr_bytes=max_stderr_bytes)
             result.update(exit_code=command.exit_code, stdout=command.stdout,

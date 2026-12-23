@@ -20,7 +20,8 @@ def main() -> None:
     if config.transport == "stdio":
         asyncio.run(run_stdio(config))
     else:
-        assert digest is not None
+        if digest is None:
+            raise SystemExit(1)
         run_http(config, digest)
 
 

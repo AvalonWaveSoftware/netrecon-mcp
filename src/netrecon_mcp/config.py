@@ -117,7 +117,8 @@ def load_bearer_token_digest(path: str) -> bytes:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) & 0o077:
                 raise ValueError
             chunks = bytearray()
             while len(chunks) < 1024:
@@ -132,7 +133,8 @@ def load_bearer_token_digest(path: str) -> bytes:
             token = token[:-2]
         elif token.endswith(b"\n"):
             token = token[:-1]
-        if not 43 <= len(token) <= 512 or any(c < 33 or c > 126 for c in token):
+        if (not 43 <= len(token) <= 512 or any(c < 33 or c > 126 for c in token)
+                or len(set(token)) < 12):
             raise ValueError
         return hashlib.sha256(token).digest()
     except (OSError, ValueError, TypeError) as exc:

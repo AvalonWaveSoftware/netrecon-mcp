@@ -24,6 +24,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -829,10 +830,6 @@ def verify_srpm_match(
                 f"SRPM filename mismatch: got {srpm_path.name!r}, expected {expected!r}"
             )
 
-        sha256_hex = _sha256_regular_file(srpm_path, label="SRPM file")
-        result["srpm_file"] = str(srpm_path)
-        result["srpm_sha256"] = sha256_hex
-
         if not RPM_BIN.is_file() or not os.access(RPM_BIN, os.X_OK):
             raise RuntimeError(f"RPM executable is missing or not executable: {RPM_BIN}")
 
@@ -846,39 +843,57 @@ def verify_srpm_match(
             raise ValueError(f"Invalid nmap epoch in manifest: {nmap_rows[0].nevra!r}")
         expected_epoch = epoch_parts[0] if len(epoch_parts) == 2 else "0"
 
-        commands = [
-            [str(RPM_BIN), "-qp", "--qf",
-             "%{SOURCEPACKAGE}\t%{SOURCERPM}\t%{NAME}\t%{EPOCHNUM}\t"
-             "%{NAME}-%{VERSION}-%{RELEASE}.src.rpm", "--", str(srpm_path)],
-            [str(RPM_BIN), "-K", "--nosignature", "--", str(srpm_path)],
-        ]
-        outputs = []
-        for cmd in commands:
+        with tempfile.TemporaryDirectory(prefix="netrecon-srpm-") as temp_dir:
+            os.chmod(temp_dir, 0o700)
+            private_path = Path(temp_dir) / expected
+            source_fd = os.open(srpm_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
             try:
-                proc = subprocess.run(
-                    cmd, capture_output=True, text=True, check=False, shell=False,
-                    timeout=RPM_QUERY_TIMEOUT_SECONDS,
-                    env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise ValueError(f"Failed to execute RPM verification on {srpm_path}: {exc}") from exc
-            if proc.returncode != 0:
-                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-                raise ValueError(f"RPM verification failed for {srpm_path}: {detail}")
-            outputs.append(proc.stdout)
+                if not stat.S_ISREG(os.fstat(source_fd).st_mode):
+                    raise ValueError(f"SRPM file is not a regular file: {srpm_path}")
+                dest_fd = os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(dest_fd, "wb") as dest:
+                    digest = hashlib.sha256()
+                    while chunk := os.read(source_fd, HASH_CHUNK_BYTES):
+                        dest.write(chunk)
+                        digest.update(chunk)
+            finally:
+                os.close(source_fd)
+            result["srpm_file"] = str(srpm_path)
+            result["srpm_sha256"] = digest.hexdigest()
 
-        fields = outputs[0].strip().split("\t")
-        expected_fields = ["1", "(none)", "nmap", expected_epoch, expected]
-        if fields != expected_fields:
-            raise ValueError(
-                f"RPM header mismatch for {srpm_path}: got {fields!r}, "
-                f"expected {expected_fields!r}"
-            )
-        result.update({
-            "sourcepackage": fields[0], "sourcerpm": fields[1], "name": fields[2],
-            "epoch": fields[3], "rpm_header_srpm": fields[4],
-            "rpm_header_verified": "true", "digest_check_ok": True,
-        })
+            commands = [
+                [str(RPM_BIN), "-qp", "--qf",
+                 "%{SOURCEPACKAGE}\t%{SOURCERPM}\t%{NAME}\t%{EPOCHNUM}\t"
+                 "%{NAME}-%{VERSION}-%{RELEASE}.src.rpm", "--", str(private_path)],
+                [str(RPM_BIN), "-K", "--nosignature", "--", str(private_path)],
+            ]
+            outputs = []
+            for cmd in commands:
+                try:
+                    proc = subprocess.run(
+                        cmd, capture_output=True, text=True, check=False, shell=False,
+                        timeout=RPM_QUERY_TIMEOUT_SECONDS,
+                        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise ValueError(f"Failed to execute RPM verification on {srpm_path}: {exc}") from exc
+                if proc.returncode != 0:
+                    detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+                    raise ValueError(f"RPM verification failed for {srpm_path}: {detail}")
+                outputs.append(proc.stdout)
+
+            fields = outputs[0].strip().split("\t")
+            expected_fields = ["1", "(none)", "nmap", expected_epoch, expected]
+            if fields != expected_fields:
+                raise ValueError(
+                    f"RPM header mismatch for {srpm_path}: got {fields!r}, "
+                    f"expected {expected_fields!r}"
+                )
+            result.update({
+                "sourcepackage": fields[0], "sourcerpm": fields[1], "name": fields[2],
+                "epoch": fields[3], "rpm_header_srpm": fields[4],
+                "rpm_header_verified": "true", "digest_check_ok": True,
+            })
 
     return result
 

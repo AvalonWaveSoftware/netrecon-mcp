@@ -18,7 +18,8 @@ _DNS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="http-check-dns")
 _DNS_SLOTS = threading.BoundedSemaphore(4)
 _TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 _STATUS = re.compile(rb"HTTP/1\.1 ([1-5][0-9]{2}) ([\x20-\x7e\x80-\xff]*)\Z")
-_SENSITIVE = {"set-cookie", "www-authenticate", "proxy-authenticate", "authentication-info"}
+_SENSITIVE = {"set-cookie", "www-authenticate", "proxy-authenticate", "authentication-info",
+              "authorization", "proxy-authorization"}
 _LINK_V4 = ipaddress.ip_network("169.254.0.0/16")
 _LINK_V6 = ipaddress.ip_network("fe80::/10")
 
@@ -30,12 +31,16 @@ def _http_policy(ip):
         return
     if ip in _LINK_V6 or ip == ipaddress.ip_address("fd00:ec2::254"):
         raise TargetDeniedError("Target denied")
+    # Extract mapped, compatible, SIIT, NAT64 well-known, 6to4 and both
+    # Teredo IPv4 addresses and re-check each against the IPv4 deny rules.
     embedded = []
     if ip.ipv4_mapped:
         embedded.append(ip.ipv4_mapped)
     if int(ip) >> 32 == 0 and int(ip) > 1:
         embedded.append(ipaddress.IPv4Address(int(ip) & 0xffffffff))
     if ip in ipaddress.ip_network("64:ff9b::/96"):
+        embedded.append(ipaddress.IPv4Address(int(ip) & 0xffffffff))
+    if ip in ipaddress.ip_network("::ffff:0:0:0/96"):
         embedded.append(ipaddress.IPv4Address(int(ip) & 0xffffffff))
     if ip in ipaddress.ip_network("64:ff9b:1::/48"):
         # RFC 6052 embeds IPv4 bits around the reserved u octet; deny the
@@ -148,18 +153,23 @@ def _connect(ip, port, deadline):
         raise
 
 
-def _tls_details(sock, source):
+def _tls_details(sock, source, deadline):
     result = {"verification": "verified" if source == "verified_connection" else "verification_failed",
               "details_source": source, "subject": None, "issuer": None, "sans": [],
               "not_before": None, "not_after": None, "protocol": None, "cipher": None,
               "truncated": False}
     try:
+        _remaining(deadline)
         der = sock.getpeercert(binary_form=True)
+        _remaining(deadline)
         if not der or len(der) > 65536:
             raise ValueError
         from cryptography import x509
+        _remaining(deadline)
         cert = x509.load_der_x509_certificate(der)
+        _remaining(deadline)
         def bounded(value, limit=8192):
+            _remaining(deadline)
             value = str(value)
             clean = sanitize_single_line(value, limit)
             if len(value) > limit:
@@ -168,10 +178,15 @@ def _tls_details(sock, source):
         result["subject"] = bounded(cert.subject.rfc4514_string())
         result["issuer"] = bounded(cert.issuer.rfc4514_string())
         try:
+            _remaining(deadline)
             sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-            entries = [str(x.value) for x in sans]
-            result["sans"] = [bounded(x, 253) for x in entries[:100]]
-            result["truncated"] |= len(entries) > 100
+            _remaining(deadline)
+            for entry in sans:
+                _remaining(deadline)
+                if len(result["sans"]) >= 100:
+                    result["truncated"] = True
+                    break
+                result["sans"].append(bounded(entry.value, 253))
         except x509.ExtensionNotFound:
             pass
         from datetime import timezone
@@ -183,7 +198,11 @@ def _tls_details(sock, source):
         result["protocol"] = bounded(sock.version() or "", 256)
         cipher = sock.cipher()
         result["cipher"] = bounded(cipher[0], 256) if cipher else None
+        _remaining(deadline)
+    except (CommandTimeoutError, socket.timeout, TimeoutError):
+        raise
     except Exception:
+        _remaining(deadline)
         if source != "verified_connection":
             result.update(details_source="unavailable", subject=None, issuer=None, sans=[],
                           not_before=None, not_after=None, protocol=None, cipher=None)
@@ -284,20 +303,29 @@ def run_http_check(url, method, timeout_s=10, max_redirects=0, allowed_cidrs=(),
                 sock = plain
                 if scheme == "https":
                     try:
+                        context = _context(True)
                         plain.settimeout(_remaining(deadline))
-                        sock = _context(True).wrap_socket(plain, server_hostname=host)
+                        sock = context.wrap_socket(plain, server_hostname=host)
                     except ssl.SSLCertVerificationError:
                         data["tls"] = {"verification": "verification_failed", "details_source": "unavailable", "subject": None, "issuer": None, "sans": [], "not_before": None, "not_after": None, "protocol": None, "cipher": None, "truncated": False}
                         try:
                             with _connect(ip, connect_port, deadline) as diagnostic:
+                                context = _context(False)
                                 diagnostic.settimeout(_remaining(deadline))
-                                with _context(False).wrap_socket(diagnostic, server_hostname=host) as ds:
-                                    data["tls"] = _tls_details(ds, "unverified_diagnostic_connection")
+                                with context.wrap_socket(diagnostic, server_hostname=host) as ds:
+                                    data["tls"] = _tls_details(ds, "unverified_diagnostic_connection", deadline)
                                     result["truncated"] |= data["tls"]["truncated"]
+                        except (CommandTimeoutError, socket.timeout, TimeoutError):
+                            raise
                         except Exception:
+                            _remaining(deadline)
                             pass
                         raise ValueError("TLS verification failed")
-                    data["tls"] = _tls_details(sock, "verified_connection")
+                    try:
+                        data["tls"] = _tls_details(sock, "verified_connection", deadline)
+                    except BaseException:
+                        sock.close()
+                        raise
                     result["truncated"] |= data["tls"]["truncated"]
                 try:
                     sock.settimeout(_remaining(deadline))
@@ -313,6 +341,9 @@ def run_http_check(url, method, timeout_s=10, max_redirects=0, allowed_cidrs=(),
                 raise ValueError("Invalid redirect")
             location = locations[0]
             if not location or any(ord(c) <= 32 or ord(c) >= 127 for c in location) or "\\" in location or "#" in location:
+                raise ValueError("Invalid redirect")
+            if (re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", location)
+                    and not re.match(r"(?i)^https?://[^/?#]+", location)):
                 raise ValueError("Invalid redirect")
             next_url = urljoin(full, location)
             try:

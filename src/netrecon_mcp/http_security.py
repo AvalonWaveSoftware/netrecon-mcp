@@ -193,7 +193,15 @@ class HttpSecurityMiddleware:
                 await reject(400, "Invalid request")
                 return
             try:
-                document = json.loads(body, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+                def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                    result: dict[str, Any] = {}
+                    for key, value in pairs:
+                        if key in result:
+                            raise ValueError("Duplicate JSON key")
+                        result[key] = value
+                    return result
+                document = json.loads(body, object_pairs_hook=unique_object,
+                                      parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
                 def depth(value: Any) -> int:
                     if isinstance(value, dict):
                         return 1 + max((depth(v) for v in value.values()), default=0)

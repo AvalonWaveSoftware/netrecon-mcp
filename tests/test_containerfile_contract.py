@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTAINERFILE = REPO_ROOT / "Containerfile"
@@ -192,173 +195,657 @@ def test_containerignore_excludes_non_runtime_files() -> None:
     assert "*.txt" not in entries
 
 
-def _parse_quadlet_sections(path: Path = QUADLET_FILE) -> dict[str, list[str]]:
-    assert path.is_file(), f"Quadlet unit must exist at {path}"
-    sections: dict[str, list[str]] = {}
+SINGLE_VALUED_SECURITY_KEYS: frozenset[str] = frozenset(
+    {
+        "Privileged",
+        "DropCapability",
+        "NoNewPrivileges",
+        "ReadOnly",
+        "ReadOnlyTmpfs",
+        "User",
+        "Group",
+        "Network",
+        "SecurityLabelDisable",
+        "Restart",
+        "RestartSec",
+        "StartLimitIntervalSec",
+        "StartLimitBurst",
+        "SuccessExitStatus",
+        "PidsLimit",
+        "Memory",
+        "Image",
+    }
+)
+SINGLE_VALUED_SECURITY_KEYS_LOWER: frozenset[str] = frozenset(
+    key.lower() for key in SINGLE_VALUED_SECURITY_KEYS
+)
+DANGEROUS_BOOLEAN_KEYS_LOWER: frozenset[str] = frozenset(
+    {
+        "privileged",
+        "securitylabeldisable",
+    }
+)
+TRUTHY_BOOLEAN_ALIASES: frozenset[str] = frozenset({"true", "1", "yes", "on", "y", "t"})
+ALLOWED_PODMAN_ARGS: frozenset[str] = frozenset(
+    {
+        "--memory-swap=256m",
+        "--cpus=1",
+        "--init",
+    }
+)
+SINGLE_UNIT_INSTALL_COMMENT_RE = re.compile(
+    r"(?:"
+    r"(?:install|deploy|enable|use)\b.{0,40}\b(?:only\s+one|a\s+single)\b"
+    r"|\bonly\s+(?:install|deploy|enable|use)\s+one\b"
+    r"|\b(?:do\s+not|never)\s+(?:install|deploy|enable|run)\s+both\b"
+    r"|\b(?:install|deploy|enable)\b.{0,80}\b(?:not|never)\s+both\b"
+    r"|\b(?:only\s+one|a\s+single)\b.{0,30}\b(?:unit|quadlet|profile|container)\b"
+    r")",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_SYSTEMD_DURATION_RE = re.compile(
+    r"^\s*(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>ms|s|sec|seconds?|m|min|minutes?|h|hr|hours?)?\s*$",
+    flags=re.IGNORECASE,
+)
+
+
+def _parse_quadlet_text(
+    text: str,
+    *,
+    source: str = "<quadlet>",
+) -> dict[str, list[tuple[str, str]]]:
+    """Strictly parse every non-empty, non-comment Quadlet line into (key, value) pairs."""
+    sections: dict[str, list[tuple[str, str]]] = {}
     current: str | None = None
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith(";"):
             continue
         if line.startswith("[") and line.endswith("]"):
-            current = line[1:-1]
+            section_name = line[1:-1].strip()
+            assert section_name, f"{source}:{lineno}: Empty Quadlet section header"
+            current = section_name
             sections.setdefault(current, [])
             continue
-        assert current is not None, f"Directive outside section: {line}"
-        sections[current].append(line)
+        assert current is not None, f"{source}:{lineno}: Directive outside section: {line}"
+        key, sep, val = line.partition("=")
+        assert sep == "=", f"{source}:{lineno}: Malformed Quadlet directive (missing '='): {line}"
+        key = key.strip()
+        val = val.strip()
+        assert key, f"{source}:{lineno}: Empty directive key in Quadlet line: {line}"
+        assert val, f"{source}:{lineno}: Empty directive value (reset) in Quadlet line: {line}"
+        sections[current].append((key, val))
     return sections
 
 
+def _parse_quadlet_sections(path: Path = QUADLET_FILE) -> dict[str, list[tuple[str, str]]]:
+    assert path.is_file(), f"Quadlet unit must exist at {path}"
+    return _parse_quadlet_text(path.read_text(encoding="utf-8"), source=str(path))
+
+
+def _parse_systemd_seconds(raw: str) -> float:
+    match = _SYSTEMD_DURATION_RE.match(raw)
+    assert match is not None, f"Unsupported systemd duration format: {raw!r}"
+    value = float(match.group("value"))
+    unit = (match.group("unit") or "s").lower()
+    if unit == "ms":
+        return value / 1000.0
+    if unit in {"s", "sec", "second", "seconds"}:
+        return value
+    if unit in {"m", "min", "minute", "minutes"}:
+        return value * 60.0
+    if unit in {"h", "hr", "hour", "hours"}:
+        return value * 3600.0
+    raise AssertionError(f"Unsupported systemd duration unit: {unit!r}")
+
+
+def _get_single_value(
+    entries: list[tuple[str, str]],
+    key: str,
+    *,
+    section: str,
+    source: str,
+) -> str:
+    matches = [val for entry_key, val in entries if entry_key == key]
+    assert len(matches) == 1, (
+        f"{source} [{section}]: Expected exactly one {key!r} directive, found {len(matches)}"
+    )
+    return matches[0]
+
+
+def _parse_environment_entries(
+    container_entries: list[tuple[str, str]],
+    *,
+    source: str,
+) -> dict[str, str]:
+    env_map: dict[str, str] = {}
+    for key, val in container_entries:
+        if key != "Environment":
+            continue
+        try:
+            assignments = shlex.split(val)
+        except ValueError as exc:
+            raise AssertionError(
+                f"{source} [Container]: Malformed Environment directive {val!r}: {exc}"
+            ) from exc
+        assert assignments, f"{source} [Container]: Empty Environment directive"
+        for assignment in assignments:
+            env_key, sep, env_val = assignment.partition("=")
+            assert sep == "=", (
+                f"{source} [Container]: Malformed Environment entry (missing '='): {assignment!r}"
+            )
+            env_key = env_key.strip()
+            env_val = env_val.strip()
+            assert env_key, f"{source} [Container]: Empty Environment variable name: {assignment!r}"
+            assert env_key not in env_map, (
+                f"{source} [Container]: Duplicate Environment key {env_key!r}"
+            )
+            env_map[env_key] = env_val
+    return env_map
+
+
+def _assert_secret_directive(
+    container_entries: list[tuple[str, str]],
+    *,
+    source: str,
+) -> None:
+    secret_vals = [val for key, val in container_entries if key == "Secret"]
+    assert len(secret_vals) == 1, (
+        f"{source} [Container]: Expected exactly one Secret directive, got {secret_vals}"
+    )
+    parts = [part.strip() for part in secret_vals[0].split(",")]
+    assert parts[0] == "netrecon_token", (
+        f"{source} [Container]: Secret must reference netrecon_token, got {secret_vals[0]!r}"
+    )
+    options = set(parts[1:])
+    expected_options = {
+        "type=mount",
+        "target=/run/secrets/netrecon_token",
+        "uid=10001",
+        "gid=10001",
+        "mode=0400",
+    }
+    assert options == expected_options, (
+        f"{source} [Container]: Secret options {options} must equal {expected_options}"
+    )
+
+
+def _validate_quadlet_security_invariants(
+    sections: dict[str, list[tuple[str, str]]],
+    *,
+    source: str,
+) -> None:
+    """Enforce NR-C2-L5 strict key=value, duplicate, boolean-alias, and PodmanArgs invariants."""
+    podman_arg_tokens: list[str] = []
+
+    for section_name, entries in sections.items():
+        seen_single_keys: dict[str, str] = {}
+        for key, val in entries:
+            key_lower = key.lower()
+            if key_lower in SINGLE_VALUED_SECURITY_KEYS_LOWER:
+                assert key_lower not in seen_single_keys, (
+                    f"{source} [{section_name}]: Duplicate single-valued security key "
+                    f"{key!r} (previously seen as {seen_single_keys[key_lower]!r})"
+                )
+                seen_single_keys[key_lower] = key
+
+            assert key_lower != "addcapability", (
+                f"{source} [{section_name}]: Forbidden AddCapability directive: {key}={val}"
+            )
+
+            if key_lower in DANGEROUS_BOOLEAN_KEYS_LOWER:
+                assert val.lower() not in TRUTHY_BOOLEAN_ALIASES, (
+                    f"{source} [{section_name}]: Forbidden truthy value {val!r} "
+                    f"for dangerous key {key!r}"
+                )
+
+            if key_lower == "podmanargs":
+                assert section_name == "Container", (
+                    f"{source} [{section_name}]: PodmanArgs is only permitted in [Container]"
+                )
+                try:
+                    tokens = shlex.split(val)
+                except ValueError as exc:
+                    raise AssertionError(
+                        f"{source} [Container]: Malformed PodmanArgs {val!r}: {exc}"
+                    ) from exc
+                podman_arg_tokens.extend(tokens)
+
+    unexpected_tokens = [tok for tok in podman_arg_tokens if tok not in ALLOWED_PODMAN_ARGS]
+    assert not unexpected_tokens, (
+        f"{source} [Container]: Disallowed PodmanArgs tokens: {unexpected_tokens}; "
+        f"only {sorted(ALLOWED_PODMAN_ARGS)} are allowed"
+    )
+    assert len(podman_arg_tokens) == len(set(podman_arg_tokens)), (
+        f"{source} [Container]: Duplicate PodmanArgs tokens: {podman_arg_tokens}"
+    )
+    assert set(podman_arg_tokens) == ALLOWED_PODMAN_ARGS, (
+        f"{source} [Container]: PodmanArgs tokens {sorted(set(podman_arg_tokens))} "
+        f"must exactly match {sorted(ALLOWED_PODMAN_ARGS)}"
+    )
+
+
+def _assert_start_limit_reachable(
+    start_limit_interval_raw: str,
+    restart_sec_raw: str,
+    start_limit_burst_raw: str,
+    *,
+    source: str,
+) -> None:
+    start_limit_interval_sec = _parse_systemd_seconds(start_limit_interval_raw)
+    restart_sec = _parse_systemd_seconds(restart_sec_raw)
+    start_limit_burst = int(start_limit_burst_raw)
+    assert start_limit_burst > 0, (
+        f"{source}: F-08 StartLimitBurst must be positive, got {start_limit_burst}"
+    )
+    assert restart_sec > 0, f"{source}: F-08 RestartSec must be positive, got {restart_sec}s"
+    assert start_limit_interval_sec > restart_sec * start_limit_burst, (
+        f"{source}: F-08 StartLimitIntervalSec ({start_limit_interval_sec}s) must exceed "
+        f"RestartSec ({restart_sec}s) * StartLimitBurst ({start_limit_burst}) "
+        f"so the restart burst limit is reachable"
+    )
+
+
+def _assert_restart_policy_and_start_limits(
+    sections: dict[str, list[tuple[str, str]]],
+    *,
+    source: str,
+) -> None:
+    """Enforce F-08 restart/start-limit reachability and DEP-A-02 clean SIGTERM exit status."""
+    unit_entries = sections["Unit"]
+    service_entries = sections["Service"]
+
+    start_limit_interval_raw = _get_single_value(
+        unit_entries, "StartLimitIntervalSec", section="Unit", source=source
+    )
+    start_limit_burst_raw = _get_single_value(
+        unit_entries, "StartLimitBurst", section="Unit", source=source
+    )
+    assert start_limit_interval_raw == "60s", (
+        f"{source} [Unit]: F-08 requires StartLimitIntervalSec=60s, got {start_limit_interval_raw!r}"
+    )
+    assert start_limit_burst_raw == "3", (
+        f"{source} [Unit]: F-08 requires StartLimitBurst=3, got {start_limit_burst_raw!r}"
+    )
+
+    restart_val = _get_single_value(service_entries, "Restart", section="Service", source=source)
+    restart_sec_raw = _get_single_value(
+        service_entries, "RestartSec", section="Service", source=source
+    )
+    success_exit_status = _get_single_value(
+        service_entries, "SuccessExitStatus", section="Service", source=source
+    )
+    assert restart_val == "on-failure", (
+        f"{source} [Service]: F-08 requires Restart=on-failure, got {restart_val!r}"
+    )
+    assert restart_sec_raw == "5s", (
+        f"{source} [Service]: F-08 requires RestartSec=5s, got {restart_sec_raw!r}"
+    )
+    assert success_exit_status == "143", (
+        f"{source} [Service]: DEP-A-02 requires SuccessExitStatus=143, got {success_exit_status!r}"
+    )
+
+    _assert_start_limit_reachable(
+        start_limit_interval_raw,
+        restart_sec_raw,
+        start_limit_burst_raw,
+        source=source,
+    )
+
+
+def _assert_single_unit_operator_comment(raw_text: str, *, source: str) -> None:
+    """Enforce DEP-A-01 operator comment instructing to install only one unit."""
+    comment_text = "\n".join(
+        line.lstrip("#; ").strip()
+        for line in raw_text.splitlines()
+        if line.lstrip().startswith(("#", ";"))
+    )
+    assert SINGLE_UNIT_INSTALL_COMMENT_RE.search(comment_text), (
+        f"{source}: DEP-A-01 requires a comment instructing operators to install only one unit"
+    )
+
+
 def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
+    source = str(QUADLET_BRIDGED_FILE)
+    raw_text = QUADLET_BRIDGED_FILE.read_text(encoding="utf-8")
     sections = _parse_quadlet_sections(QUADLET_BRIDGED_FILE)
     assert {"Unit", "Container", "Service", "Install"}.issubset(sections.keys())
+    _validate_quadlet_security_invariants(sections, source=source)
 
-    unit_lines = sections["Unit"]
-    assert any(line.startswith("Description=") for line in unit_lines)
-    assert "After=network-online.target" in unit_lines
-    assert "Wants=network-online.target" in unit_lines
+    unit_entries = sections["Unit"]
+    assert any(key == "Description" and val for key, val in unit_entries)
+    assert ("After", "network-online.target") in unit_entries
+    assert ("Wants", "network-online.target") in unit_entries
 
-    container_lines = sections["Container"]
-    for required_directive in (
-        "Image=localhost/netrecon-mcp:0.1.0",
-        "PublishPort=127.0.0.1:8080:8080",
-        "User=10001",
-        "Group=10001",
-        "ReadOnly=true",
-        "ReadOnlyTmpfs=false",
-        "Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
-        "NoNewPrivileges=true",
-        "DropCapability=ALL",
-        "PidsLimit=128",
-        "Memory=256m",
-        "PodmanArgs=--memory-swap=256m --cpus=1 --init",
-        "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,uid=10001,gid=10001,mode=0400",
-        "Environment=MCP_TRANSPORT=streamable-http",
-        "Environment=MCP_BIND_HOST=0.0.0.0",
-        "Environment=MCP_BIND_PORT=8080",
-    ):
-        assert required_directive in container_lines, (
-            f"Missing required bridged Quadlet [Container] directive: {required_directive}"
+    conflict_tokens = [
+        tok for key, val in unit_entries if key == "Conflicts" for tok in val.split()
+    ]
+    assert "netrecon-mcp-host.service" in conflict_tokens, (
+        "DEP-A-01: Bridged Quadlet [Unit] must declare Conflicts=netrecon-mcp-host.service"
+    )
+    _assert_single_unit_operator_comment(raw_text, source=source)
+    _assert_restart_policy_and_start_limits(sections, source=source)
+
+    container_entries = sections["Container"]
+    expected_single = {
+        "Image": "localhost/netrecon-mcp:0.1.0",
+        "User": "10001",
+        "Group": "10001",
+        "ReadOnly": "true",
+        "ReadOnlyTmpfs": "false",
+        "NoNewPrivileges": "true",
+        "DropCapability": "ALL",
+        "PidsLimit": "128",
+        "Memory": "256m",
+    }
+    for key, expected_val in expected_single.items():
+        actual_val = _get_single_value(container_entries, key, section="Container", source=source)
+        assert actual_val == expected_val, (
+            f"Bridged Quadlet [Container] {key} expected {expected_val!r}, got {actual_val!r}"
         )
 
-    add_cap_lines = [line for line in container_lines if line.startswith("AddCapability=")]
-    assert add_cap_lines == [], f"Bridged Quadlet must not activate AddCapability: {add_cap_lines}"
+    assert ("PublishPort", "127.0.0.1:8080:8080") in container_entries
+    assert ("Tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m") in container_entries
+    _assert_secret_directive(container_entries, source=source)
 
-    raw_text = QUADLET_BRIDGED_FILE.read_text(encoding="utf-8")
-    assert not re.search(r"AddCapability\s*=\s*NET_RAW\b", raw_text, flags=re.IGNORECASE), (
-        "NR-C2-L3: Bridged Quadlet must not contain AddCapability=NET_RAW anywhere (even commented)"
+    env_map = _parse_environment_entries(container_entries, source=source)
+    assert env_map.get("MCP_TRANSPORT") == "streamable-http"
+    assert env_map.get("MCP_BIND_HOST") == "0.0.0.0"
+    assert env_map.get("MCP_BIND_PORT") == "8080"
+
+    assert not re.search(r"\b(?:CAP_)?NET_RAW\b", raw_text, flags=re.IGNORECASE), (
+        "NR-C2-L3: Bridged Quadlet must not mention NET_RAW anywhere (even commented)"
+    )
+    assert not re.search(r"\bAddCapability\s*=", raw_text, flags=re.IGNORECASE), (
+        "NR-C2-L3: Bridged Quadlet must not contain AddCapability= anywhere (even commented)"
     )
 
-    service_lines = sections["Service"]
-    assert "Restart=on-failure" in service_lines
-
-    install_lines = sections["Install"]
-    assert any(
-        line.startswith("WantedBy=")
-        and "multi-user.target" in line
-        and "default.target" in line
-        for line in install_lines
-    )
+    install_entries = sections["Install"]
+    wanted_by_tokens = [
+        tok for key, val in install_entries if key == "WantedBy" for tok in val.split()
+    ]
+    assert "multi-user.target" in wanted_by_tokens
+    assert "default.target" in wanted_by_tokens
 
 
 def test_bridged_quadlet_unit_forbids_host_network_privileged_and_extra_caps() -> None:
+    source = str(QUADLET_BRIDGED_FILE)
     sections = _parse_quadlet_sections(QUADLET_BRIDGED_FILE)
-    active_lines = [line for lines in sections.values() for line in lines]
+    _validate_quadlet_security_invariants(sections, source=source)
+
+    for key, val in sections["Container"]:
+        if key.lower() == "network":
+            assert val.lower() != "host", "Bridged Quadlet must not use Network=host"
+
+    active_lines = [f"{k}={v}" for entries in sections.values() for k, v in entries]
     active_text = "\n".join(active_lines)
 
     forbidden_patterns = [
         r"\bNetwork\s*=\s*host\b",
         r"\bprivileged\b",
-        r"\bPrivileged\s*=\s*true\b",
-        r"AddCapability\s*=\s*NET_RAW\b",
+        r"\bPrivileged\s*=\s*(?:true|1|yes|on|y|t)\b",
+        r"\bAddCapability\s*=",
         r"--cap-add\b",
+        r"\b(?:CAP_)?NET_RAW\b",
         r"\b(?:CAP_)?NET_ADMIN\b",
         r"\b(?:CAP_)?SYS_ADMIN\b",
-        r"SecurityLabelDisable\s*=\s*true",
-        r"MCP_TOKEN\s*=",
-        r"BEARER_TOKEN\s*=",
+        r"\bSecurityLabelDisable\s*=\s*(?:true|1|yes|on|y|t)\b",
+        r"\bMCP_TOKEN\s*=",
+        r"\bBEARER_TOKEN\s*=",
     ]
     for pattern in forbidden_patterns:
         assert not re.search(pattern, active_text, flags=re.IGNORECASE), (
             f"Forbidden active directive matched in bridged Quadlet unit: {pattern}"
         )
-    for line in sections["Container"]:
-        if line.startswith("PodmanArgs="):
-            assert "--cap-add" not in line.lower(), (
-                f"Bridged Quadlet PodmanArgs must not include --cap-add: {line}"
-            )
 
 
 def test_quadlet_unit_enforces_hardening_guardrails() -> None:
-    sections = _parse_quadlet_sections()
+    source = str(QUADLET_FILE)
+    raw_text = QUADLET_FILE.read_text(encoding="utf-8")
+    sections = _parse_quadlet_sections(QUADLET_FILE)
     assert {"Unit", "Container", "Service", "Install"}.issubset(sections.keys())
+    _validate_quadlet_security_invariants(sections, source=source)
 
-    unit_lines = sections["Unit"]
-    assert any(line.startswith("Description=") for line in unit_lines)
-    assert "After=network-online.target" in unit_lines
-    assert "Wants=network-online.target" in unit_lines
+    unit_entries = sections["Unit"]
+    assert any(key == "Description" and val for key, val in unit_entries)
+    assert ("After", "network-online.target") in unit_entries
+    assert ("Wants", "network-online.target") in unit_entries
 
-    container_lines = sections["Container"]
-    for required_directive in (
-        "Image=localhost/netrecon-mcp:0.1.0",
-        "Network=host",
-        "User=10001",
-        "Group=10001",
-        "ReadOnly=true",
-        "ReadOnlyTmpfs=false",
-        "Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
-        "NoNewPrivileges=true",
-        "DropCapability=ALL",
-        "PidsLimit=64",
-        "Memory=256m",
-        "PodmanArgs=--memory-swap=256m --cpus=1 --init",
-        "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,mode=0400,uid=10001,gid=10001",
-        "Environment=MCP_TRANSPORT=streamable-http",
-        "Environment=MCP_BIND_HOST=127.0.0.1",
-        "Environment=MCP_BIND_PORT=8080",
-        "Environment=MCP_ALLOWED_HOSTS=127.0.0.1:8080,localhost:8080",
-    ):
-        assert required_directive in container_lines, (
-            f"Missing required Quadlet [Container] directive: {required_directive}"
+    conflict_tokens = [
+        tok for key, val in unit_entries if key == "Conflicts" for tok in val.split()
+    ]
+    assert "netrecon-mcp.service" in conflict_tokens, (
+        "DEP-A-01: Host-network Quadlet [Unit] must declare Conflicts=netrecon-mcp.service"
+    )
+    _assert_single_unit_operator_comment(raw_text, source=source)
+    _assert_restart_policy_and_start_limits(sections, source=source)
+
+    container_entries = sections["Container"]
+    expected_single = {
+        "Image": "localhost/netrecon-mcp:0.1.0",
+        "Network": "host",
+        "User": "10001",
+        "Group": "10001",
+        "ReadOnly": "true",
+        "ReadOnlyTmpfs": "false",
+        "NoNewPrivileges": "true",
+        "DropCapability": "ALL",
+        "PidsLimit": "64",
+        "Memory": "256m",
+    }
+    for key, expected_val in expected_single.items():
+        actual_val = _get_single_value(container_entries, key, section="Container", source=source)
+        assert actual_val == expected_val, (
+            f"Host Quadlet [Container] {key} expected {expected_val!r}, got {actual_val!r}"
         )
 
-    add_cap_lines = [line for line in container_lines if line.startswith("AddCapability=")]
-    assert add_cap_lines == [], f"Host-network Quadlet must not activate AddCapability: {add_cap_lines}"
+    assert ("Tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m") in container_entries
+    _assert_secret_directive(container_entries, source=source)
 
-    service_lines = sections["Service"]
-    assert "Restart=on-failure" in service_lines
+    env_map = _parse_environment_entries(container_entries, source=source)
+    assert env_map.get("MCP_TRANSPORT") == "streamable-http"
+    assert env_map.get("MCP_BIND_HOST") == "127.0.0.1"
+    assert env_map.get("MCP_BIND_PORT") == "8080"
+    assert env_map.get("MCP_ALLOWED_HOSTS") == "127.0.0.1:8080,localhost:8080"
 
-    install_lines = sections["Install"]
-    assert any(
-        line.startswith("WantedBy=") and "multi-user.target" in line
-        for line in install_lines
-    )
+    install_entries = sections["Install"]
+    wanted_by_tokens = [
+        tok for key, val in install_entries if key == "WantedBy" for tok in val.split()
+    ]
+    assert "multi-user.target" in wanted_by_tokens
 
 
 def test_quadlet_unit_forbids_dangerous_capabilities_and_wildcard_binds() -> None:
-    sections = _parse_quadlet_sections()
-    active_lines = [line for lines in sections.values() for line in lines]
+    source = str(QUADLET_FILE)
+    sections = _parse_quadlet_sections(QUADLET_FILE)
+    _validate_quadlet_security_invariants(sections, source=source)
+
+    env_map = _parse_environment_entries(sections["Container"], source=source)
+    assert env_map.get("MCP_BIND_HOST") not in {"0.0.0.0", "::", "*", ""}
+
+    active_lines = [f"{k}={v}" for entries in sections.values() for k, v in entries]
     active_text = "\n".join(active_lines)
 
     forbidden_patterns = [
-        r"AddCapability\s*=\s*NET_RAW\b",
+        r"\bAddCapability\s*=",
         r"--cap-add\b",
+        r"\b(?:CAP_)?NET_RAW\b",
         r"\b(?:CAP_)?NET_ADMIN\b",
         r"\b(?:CAP_)?SYS_ADMIN\b",
-        r"\bPrivileged\s*=\s*true\b",
-        r"--privileged",
-        r"SecurityLabelDisable\s*=\s*true",
-        r"MCP_BIND_HOST\s*=\s*0\.0\.0\.0\b",
-        r"MCP_BIND_HOST\s*=\s*::(?:\s|$)",
-        r"MCP_TOKEN\s*=",
-        r"BEARER_TOKEN\s*=",
+        r"\bPrivileged\s*=\s*(?:true|1|yes|on|y|t)\b",
+        r"--privileged\b",
+        r"\bSecurityLabelDisable\s*=\s*(?:true|1|yes|on|y|t)\b",
+        r"\bMCP_BIND_HOST\s*=\s*0\.0\.0\.0\b",
+        r"\bMCP_BIND_HOST\s*=\s*::(?:\s|$)",
+        r"\bMCP_TOKEN\s*=",
+        r"\bBEARER_TOKEN\s*=",
     ]
     for pattern in forbidden_patterns:
         assert not re.search(pattern, active_text, flags=re.IGNORECASE), (
             f"Forbidden active directive matched in Quadlet unit: {pattern}"
         )
-    for line in sections["Container"]:
-        if line.startswith("PodmanArgs="):
-            assert "--cap-add" not in line.lower(), (
-                f"Host Quadlet PodmanArgs must not include --cap-add: {line}"
-            )
+
+
+def _minimal_valid_quadlet_text() -> str:
+    return "\n".join(
+        [
+            "[Unit]",
+            "Description=test",
+            "Conflicts=other.service",
+            "StartLimitIntervalSec=60s",
+            "StartLimitBurst=3",
+            "",
+            "[Container]",
+            "Image=localhost/netrecon-mcp:0.1.0",
+            "User=10001",
+            "Group=10001",
+            "ReadOnly=true",
+            "ReadOnlyTmpfs=false",
+            "NoNewPrivileges=true",
+            "DropCapability=ALL",
+            "PidsLimit=64",
+            "Memory=256m",
+            "PodmanArgs=--memory-swap=256m --cpus=1 --init",
+            "",
+            "[Service]",
+            "Restart=on-failure",
+            "RestartSec=5s",
+            "SuccessExitStatus=143",
+        ]
+    )
+
+
+def test_quadlet_parser_rejects_malformed_lines_and_duplicate_security_keys() -> None:
+    with pytest.raises(AssertionError, match="missing '='"):
+        _parse_quadlet_text("[Container]\nReadOnly true\n")
+
+    with pytest.raises(AssertionError, match="Empty directive key"):
+        _parse_quadlet_text("[Container]\n=true\n")
+
+    with pytest.raises(AssertionError, match="Empty directive value"):
+        _parse_quadlet_text("[Container]\nDropCapability=\n")
+
+    base = _minimal_valid_quadlet_text()
+    duplicate_cases = [
+        ("[Container]", "ReadOnly = false"),
+        ("[Container]", "DropCapability = NONE"),
+        ("[Container]", "NoNewPrivileges = false"),
+        ("[Container]", "ReadOnlyTmpfs = true"),
+        ("[Container]", "User = 0"),
+        ("[Container]", "Group = 0"),
+        ("[Container]", "PidsLimit = 9999"),
+        ("[Container]", "Memory = 8g"),
+        ("[Unit]", "StartLimitIntervalSec = 10s"),
+        ("[Unit]", "StartLimitBurst = 99"),
+        ("[Service]", "Restart = always"),
+        ("[Service]", "RestartSec = 60s"),
+        ("[Service]", "SuccessExitStatus = 0"),
+    ]
+    for section, extra_line in duplicate_cases:
+        mutated = base + f"\n{section}\n{extra_line}\n"
+        parsed = _parse_quadlet_text(mutated)
+        with pytest.raises(AssertionError, match="Duplicate single-valued security key"):
+            _validate_quadlet_security_invariants(parsed, source="<duplicate-test>")
+
+    for key, first_val, second_val in (
+        ("Network", "slirp4netns", "host"),
+        ("Privileged", "false", "false"),
+        ("SecurityLabelDisable", "false", "false"),
+    ):
+        mutated = base + f"\n[Container]\n{key}={first_val}\n{key} = {second_val}\n"
+        parsed = _parse_quadlet_text(mutated)
+        with pytest.raises(AssertionError, match="Duplicate single-valued security key"):
+            _validate_quadlet_security_invariants(parsed, source="<duplicate-test>")
+
+    dup_env = (
+        base
+        + "\n[Container]\nEnvironment=MCP_BIND_HOST=127.0.0.1\nEnvironment=MCP_BIND_HOST=0.0.0.0\n"
+    )
+    parsed_dup_env = _parse_quadlet_text(dup_env)
+    with pytest.raises(AssertionError, match="Duplicate Environment key"):
+        _parse_environment_entries(parsed_dup_env["Container"], source="<dup-env-test>")
+
+
+@pytest.mark.parametrize("key", ["Privileged", "privileged", "SecurityLabelDisable"])
+@pytest.mark.parametrize("alias", ["true", "TRUE", "1", "yes", "YES", "on", "On"])
+def test_quadlet_validator_rejects_truthy_dangerous_boolean_aliases(
+    key: str,
+    alias: str,
+) -> None:
+    mutated = _minimal_valid_quadlet_text() + f"\n[Container]\n{key} = {alias}\n"
+    parsed = _parse_quadlet_text(mutated)
+    with pytest.raises(AssertionError, match="Forbidden truthy value"):
+        _validate_quadlet_security_invariants(parsed, source="<bool-alias-test>")
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        "[Container]\nAddCapability=NET_RAW\n",
+        "[Container]\nAddCapability = NET_RAW\n",
+        "[Container]\naddcapability = SYS_ADMIN\n",
+        "[Service]\nAddCapability = NET_ADMIN\n",
+    ],
+)
+def test_quadlet_validator_rejects_add_capability_anywhere(directive: str) -> None:
+    mutated = _minimal_valid_quadlet_text() + "\n" + directive
+    parsed = _parse_quadlet_text(mutated)
+    with pytest.raises(AssertionError, match="Forbidden AddCapability"):
+        _validate_quadlet_security_invariants(parsed, source="<add-cap-test>")
+
+
+@pytest.mark.parametrize(
+    "bad_podman_args",
+    [
+        "--memory-swap=256m --cpus=1 --init --cap-add=NET_RAW",
+        "--memory-swap=256m --cpus=1 --init --cap-add NET_RAW",
+        "--memory-swap=256m --cpus=1 --init --privileged",
+        "--memory-swap=256m --cpus=1 --init --user=0",
+        "--memory-swap=256m --cpus=1 --init --pid=host",
+        "--memory-swap=256m --cpus=1 --init --security-opt=seccomp=unconfined",
+        "--memory-swap=256m --cpus=1 --init --network=host",
+        "--memory-swap=256m --cpus=1",
+        "--memory-swap=256m --cpus=1 --init --init",
+    ],
+)
+def test_quadlet_validator_enforces_strict_podman_args_allowlist(bad_podman_args: str) -> None:
+    mutated = _minimal_valid_quadlet_text().replace(
+        "PodmanArgs=--memory-swap=256m --cpus=1 --init",
+        f"PodmanArgs={bad_podman_args}",
+    )
+    parsed = _parse_quadlet_text(mutated)
+    with pytest.raises(AssertionError, match="PodmanArgs"):
+        _validate_quadlet_security_invariants(parsed, source="<podman-args-test>")
+
+
+def test_quadlet_validator_rejects_extra_podman_args_line() -> None:
+    mutated = _minimal_valid_quadlet_text() + "\n[Container]\nPodmanArgs=--privileged\n"
+    parsed = _parse_quadlet_text(mutated)
+    with pytest.raises(AssertionError, match="Disallowed PodmanArgs"):
+        _validate_quadlet_security_invariants(parsed, source="<split-podman-args-test>")
+
+
+def test_start_limit_reachability_invariant_rejects_unreachable_limits() -> None:
+    valid_sections = _parse_quadlet_text(_minimal_valid_quadlet_text())
+    _assert_restart_policy_and_start_limits(valid_sections, source="<valid>")
+
+    for interval, restart_sec, burst in (
+        ("15s", "5s", "3"),
+        ("10s", "5s", "3"),
+        ("60s", "20s", "3"),
+        ("60s", "5s", "12"),
+    ):
+        with pytest.raises(AssertionError, match="must exceed"):
+            _assert_start_limit_reachable(interval, restart_sec, burst, source="<unreachable>")
+
+
+def test_single_unit_operator_comment_check() -> None:
+    for valid_comment in (
+        "# Install only one unit (bridged or host).\n[Unit]\n",
+        "# Do not install both netrecon-mcp units on the same host.\n[Unit]\n",
+        "# Mutually exclusive profiles: only one Quadlet unit should be enabled.\n[Unit]\n",
+    ):
+        _assert_single_unit_operator_comment(valid_comment, source="<comment-valid>")
+
+    with pytest.raises(AssertionError, match="DEP-A-01"):
+        _assert_single_unit_operator_comment("# Default bridged profile.\n[Unit]\n", source="<miss>")

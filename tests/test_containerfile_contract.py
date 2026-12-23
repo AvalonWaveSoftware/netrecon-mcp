@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import shlex
 from pathlib import Path
@@ -14,10 +15,32 @@ CONTAINERFILE = REPO_ROOT / "Containerfile"
 CONTAINERIGNORE = REPO_ROOT / ".containerignore"
 QUADLET_BRIDGED_FILE = REPO_ROOT / "deploy" / "netrecon-mcp.container"
 QUADLET_FILE = REPO_ROOT / "deploy" / "netrecon-mcp-host.container"
+NOTICE_FILE = REPO_ROOT / "NOTICE"
+SOURCE_POINTERS_FILE = REPO_ROOT / "SOURCE-POINTERS.txt"
+THIRD_PARTY_LICENSES_FILE = REPO_ROOT / "THIRD-PARTY-LICENSES"
+RPM_MANIFEST_FILE = REPO_ROOT / "rpm-manifest.txt"
+FCOS_POLICY_FILE = REPO_ROOT / "deploy" / "fcos" / "policy.json"
+FCOS_REGISTRIES_FILE = REPO_ROOT / "deploy" / "fcos" / "registries.d" / "netrecon-mcp.yaml"
+COSIGN_PUB_FILE = REPO_ROOT / "deploy" / "cosign.pub"
 
 EXPECTED_BASE_IMAGE = (
     "registry.fedoraproject.org/fedora:44"
     "@sha256:b41ade077b5e1c683a42508e6a5735a85a07f22fd9840fa5738df83a2e77acba"
+)
+EXPECTED_BASE_DIGEST = "sha256:b41ade077b5e1c683a42508e6a5735a85a07f22fd9840fa5738df83a2e77acba"
+
+EXPECTED_DISTRIBUTION_NOTICE_SHORT = (
+    "netrecon-mcp and its container image cannot be shipped as a product or commercial product "
+    "as is; internal use only unless you purchase an Nmap OEM license (https://nmap.org/oem/); "
+    "BSD-3-Clause covers only netrecon-mcp's own code."
+)
+
+EXPECTED_DISTRIBUTION_NOTICE_VERBATIM = (
+    "`netrecon-mcp`, including its container image, cannot be shipped as a product or commercial "
+    "product as is. It is for internal use only unless you purchase a commercial Nmap license "
+    "(Nmap OEM, https://nmap.org/oem/) from the Nmap project. The container image bundles Fedora's "
+    "`nmap` package, which carries the Nmap license (`LicenseRef-Nmap`) and does not permit this "
+    "as is. The `BSD-3-Clause` license covers only `netrecon-mcp`'s own code."
 )
 
 
@@ -58,21 +81,75 @@ def test_base_image_is_pinned_fedora_44_digest() -> None:
 
 def test_oci_labels_present() -> None:
     content = _read_containerfile()
+    assert re.search(r"^ARG\s+VCS_REF(?:=.*)?$", content, flags=re.MULTILINE), (
+        "Containerfile must declare ARG VCS_REF"
+    )
+    assert re.search(r"^ARG\s+BUILD_DATE(?:=.*)?$", content, flags=re.MULTILINE), (
+        "Containerfile must declare ARG BUILD_DATE"
+    )
+
+    expected_description = (
+        f"Hardened read-only network reconnaissance MCP server. "
+        f"{EXPECTED_DISTRIBUTION_NOTICE_SHORT}"
+    )
     for label_key in (
         'org.opencontainers.image.title="netrecon-mcp"',
         'org.opencontainers.image.version="0.1.0"',
-        "org.opencontainers.image.description=",
+        f'org.opencontainers.image.description="{expected_description}"',
+        f'com.avalonwavesoftware.notice.distribution="{EXPECTED_DISTRIBUTION_NOTICE_SHORT}"',
+        'org.opencontainers.image.url="https://github.com/AvalonWaveSoftware/netrecon-mcp"',
+        'org.opencontainers.image.vendor="AvalonWave Software"',
+        'org.opencontainers.image.source="https://github.com/AvalonWaveSoftware/netrecon-mcp"',
+        'org.opencontainers.image.documentation="https://github.com/AvalonWaveSoftware/netrecon-mcp#readme"',
+        'org.opencontainers.image.revision="${VCS_REF}"',
+        'org.opencontainers.image.created="${BUILD_DATE}"',
         f'org.opencontainers.image.licenses="{EXPECTED_SPDX_LICENSES}"',
-        "org.opencontainers.image.base.digest=",
+        'org.opencontainers.image.base.name="registry.fedoraproject.org/fedora:44"',
+        f'org.opencontainers.image.base.digest="{EXPECTED_BASE_DIGEST}"',
     ):
-        assert label_key in content
+        assert label_key in content, f"Missing exact OCI label: {label_key}"
+
     assert "see rpm-manifest.txt" not in content
-    assert re.search(
-        r"^COPY\s+.*rpm-manifest\.txt\s+/app/rpm-manifest\.txt\s*$",
+    # §14: /app/rpm-manifest.txt must be generated live during image build, not statically copied.
+    assert not re.search(
+        r"^COPY\s+.*rpm-manifest\.txt\b",
         content,
         flags=re.MULTILINE,
-    ), "Containerfile must copy rpm-manifest.txt into /app/rpm-manifest.txt"
-    assert (REPO_ROOT / "rpm-manifest.txt").is_file(), "rpm-manifest.txt must exist at repo root"
+    ), "Containerfile must generate /app/rpm-manifest.txt live rather than COPYing a static file"
+    assert (
+        "rpm -qa --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\t%{SOURCERPM}\\t%{LICENSE}\\n'"
+        " | LC_ALL=C sort > /app/rpm-manifest.txt"
+    ) in content
+    assert "test -s /app/rpm-manifest.txt" in content
+
+    # §14: In-image license, notice, source-pointer, and RPM license-file inventory files.
+    assert "test -s /usr/share/licenses/nmap/LICENSE" in content
+    assert "test -s /usr/share/licenses/nmap-ncat/LICENSE" in content
+    assert (
+        "install -o 0 -g 0 -m 0444 /usr/share/licenses/nmap/LICENSE /app/licenses/NMAP-LICENSE.txt"
+        in content
+    )
+    assert (
+        "rpm -qa -L | grep -v '^(contains no files)$' | LC_ALL=C sort -u "
+        "> /app/licenses/rpm-license-files.txt"
+    ) in content
+    assert "test -s /app/licenses/rpm-license-files.txt" in content
+    assert re.search(
+        r"^COPY\s+--chown=0:0\s+--chmod=0444\s+LICENSE\s+/app/LICENSE\s*$",
+        content,
+        flags=re.MULTILINE,
+    ), "Containerfile must install /app/LICENSE with 0444"
+    assert re.search(
+        r"^COPY\s+--chown=0:0\s+--chmod=0444\s+NOTICE\s+/app/licenses/NOTICE\s*$",
+        content,
+        flags=re.MULTILINE,
+    ), "Containerfile must install /app/licenses/NOTICE with 0444"
+    assert re.search(
+        r"^COPY\s+--chown=0:0\s+--chmod=0444\s+SOURCE-POINTERS\.txt\s+/app/licenses/SOURCE-POINTERS\.txt\s*$",
+        content,
+        flags=re.MULTILINE,
+    ), "Containerfile must install /app/licenses/SOURCE-POINTERS.txt with 0444"
+    assert RPM_MANIFEST_FILE.is_file(), "rpm-manifest.txt must exist at repo root"
 
 
 def test_dnf_install_hardened_and_minimal_packages() -> None:
@@ -106,6 +183,10 @@ def test_non_root_user_and_readonly_permissions() -> None:
 
     assert "0555" in content
     assert "0444" in content
+    assert re.search(
+        r"mkdir\s+-p\s+/etc/netrecon\s*&&\s*chmod\s+0555\s+/etc/netrecon",
+        content,
+    ), "DEP-B-01: Containerfile must create /etc/netrecon with chmod 0555"
     assert "WORKDIR /app" in content
     assert "EXPOSE 8080" in content
 
@@ -344,8 +425,70 @@ def _parse_environment_entries(
     return env_map
 
 
+def _parse_secret_options(secret_val: str, *, source: str) -> tuple[str, dict[str, str]]:
+    parts = [part.strip() for part in secret_val.split(",") if part.strip()]
+    assert parts, f"{source} [Container]: Empty Secret directive"
+    secret_name = parts[0]
+    opts: dict[str, str] = {}
+    for item in parts[1:]:
+        opt_key, sep, opt_val = item.partition("=")
+        assert sep == "=", (
+            f"{source} [Container]: Malformed Secret option {item!r} in {secret_val!r}"
+        )
+        opt_key = opt_key.strip()
+        opt_val = opt_val.strip()
+        assert opt_key not in opts, (
+            f"{source} [Container]: Duplicate Secret option {opt_key!r} in {secret_val!r}"
+        )
+        opts[opt_key] = opt_val
+    return secret_name, opts
+
+
+def _is_under_run(path: str) -> bool:
+    normalized = posixpath.normpath(path)
+    return normalized == "/run" or normalized.startswith("/run/")
+
+
+def _assert_secret_and_token_file_match(
+    container_entries: list[tuple[str, str]],
+    env_map: dict[str, str],
+    *,
+    source: str,
+) -> None:
+    """DEP-B-01: Enforce ReadOnly=true vs /run Secret target and Secret target == MCP_TOKEN_FILE."""
+    readonly_vals = [val for key, val in container_entries if key.lower() == "readonly"]
+    is_readonly = any(val.lower() in TRUTHY_BOOLEAN_ALIASES for val in readonly_vals)
+
+    secret_vals = [val for key, val in container_entries if key.lower() == "secret"]
+    secret_targets: list[str] = []
+    for secret_val in secret_vals:
+        secret_name, opts = _parse_secret_options(secret_val, source=source)
+        target = opts.get("target")
+        if is_readonly:
+            if target is None:
+                raise AssertionError(
+                    f"{source} [Container]: DEP-B-01 ReadOnly=true cannot be combined with "
+                    f"default /run/secrets target for Secret={secret_name!r}"
+                )
+            if _is_under_run(target):
+                raise AssertionError(
+                    f"{source} [Container]: DEP-B-01 ReadOnly=true cannot be combined with "
+                    f"Secret target under /run: {target!r}"
+                )
+        if target is not None:
+            secret_targets.append(target)
+
+    token_file = env_map.get("MCP_TOKEN_FILE")
+    if secret_targets and token_file is not None:
+        assert token_file in secret_targets, (
+            f"{source} [Container]: DEP-B-01 MCP_TOKEN_FILE={token_file!r} does not match "
+            f"Secret target(s) {secret_targets!r}"
+        )
+
+
 def _assert_secret_directive(
     container_entries: list[tuple[str, str]],
+    env_map: dict[str, str],
     *,
     source: str,
 ) -> None:
@@ -353,21 +496,25 @@ def _assert_secret_directive(
     assert len(secret_vals) == 1, (
         f"{source} [Container]: Expected exactly one Secret directive, got {secret_vals}"
     )
-    parts = [part.strip() for part in secret_vals[0].split(",")]
-    assert parts[0] == "netrecon_token", (
+    secret_name, opts = _parse_secret_options(secret_vals[0], source=source)
+    assert secret_name == "netrecon_token", (
         f"{source} [Container]: Secret must reference netrecon_token, got {secret_vals[0]!r}"
     )
-    options = set(parts[1:])
-    expected_options = {
-        "type=mount",
-        "target=/run/secrets/netrecon_token",
-        "uid=10001",
-        "gid=10001",
-        "mode=0400",
+    expected_opts = {
+        "type": "mount",
+        "target": "/etc/netrecon/token",
+        "uid": "10001",
+        "gid": "10001",
+        "mode": "0400",
     }
-    assert options == expected_options, (
-        f"{source} [Container]: Secret options {options} must equal {expected_options}"
+    assert opts == expected_opts, (
+        f"{source} [Container]: Secret options {opts} must equal {expected_opts}"
     )
+    assert env_map.get("MCP_TOKEN_FILE") == "/etc/netrecon/token", (
+        f"{source} [Container]: DEP-B-01 requires Environment=MCP_TOKEN_FILE=/etc/netrecon/token "
+        f"matching Secret target=/etc/netrecon/token, got {env_map.get('MCP_TOKEN_FILE')!r}"
+    )
+    _assert_secret_and_token_file_match(container_entries, env_map, source=source)
 
 
 def _validate_quadlet_security_invariants(
@@ -423,6 +570,11 @@ def _validate_quadlet_security_invariants(
         f"{source} [Container]: PodmanArgs tokens {sorted(set(podman_arg_tokens))} "
         f"must exactly match {sorted(ALLOWED_PODMAN_ARGS)}"
     )
+
+    if "Container" in sections:
+        container_entries = sections["Container"]
+        env_map = _parse_environment_entries(container_entries, source=source)
+        _assert_secret_and_token_file_match(container_entries, env_map, source=source)
 
 
 def _assert_start_limit_reachable(
@@ -514,8 +666,10 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
 
     unit_entries = sections["Unit"]
     assert any(key == "Description" and val for key, val in unit_entries)
-    assert ("After", "network-online.target") in unit_entries
-    assert ("Wants", "network-online.target") in unit_entries
+    assert not any(
+        key in {"After", "Wants"} and "network-online.target" in val.split()
+        for key, val in unit_entries
+    ), "DEP-B-02: Bridged Quadlet must not declare After= or Wants=network-online.target"
 
     conflict_tokens = [
         tok for key, val in unit_entries if key == "Conflicts" for tok in val.split()
@@ -546,9 +700,10 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
 
     assert ("PublishPort", "127.0.0.1:8080:8080") in container_entries
     assert ("Tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m") in container_entries
-    _assert_secret_directive(container_entries, source=source)
 
     env_map = _parse_environment_entries(container_entries, source=source)
+    _assert_secret_directive(container_entries, env_map, source=source)
+    assert env_map.get("MCP_TOKEN_FILE") == "/etc/netrecon/token"
     assert env_map.get("MCP_TRANSPORT") == "streamable-http"
     assert env_map.get("MCP_BIND_HOST") == "0.0.0.0"
     assert env_map.get("MCP_BIND_PORT") == "8080"
@@ -609,8 +764,10 @@ def test_quadlet_unit_enforces_hardening_guardrails() -> None:
 
     unit_entries = sections["Unit"]
     assert any(key == "Description" and val for key, val in unit_entries)
-    assert ("After", "network-online.target") in unit_entries
-    assert ("Wants", "network-online.target") in unit_entries
+    assert not any(
+        key in {"After", "Wants"} and "network-online.target" in val.split()
+        for key, val in unit_entries
+    ), "DEP-B-02: Host Quadlet must not declare After= or Wants=network-online.target"
 
     conflict_tokens = [
         tok for key, val in unit_entries if key == "Conflicts" for tok in val.split()
@@ -641,9 +798,10 @@ def test_quadlet_unit_enforces_hardening_guardrails() -> None:
         )
 
     assert ("Tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m") in container_entries
-    _assert_secret_directive(container_entries, source=source)
 
     env_map = _parse_environment_entries(container_entries, source=source)
+    _assert_secret_directive(container_entries, env_map, source=source)
+    assert env_map.get("MCP_TOKEN_FILE") == "/etc/netrecon/token"
     assert env_map.get("MCP_TRANSPORT") == "streamable-http"
     assert env_map.get("MCP_BIND_HOST") == "127.0.0.1"
     assert env_map.get("MCP_BIND_PORT") == "8080"
@@ -850,3 +1008,239 @@ def test_single_unit_operator_comment_check() -> None:
 
     with pytest.raises(AssertionError, match="DEP-A-01"):
         _assert_single_unit_operator_comment("# Default bridged profile.\n[Unit]\n", source="<miss>")
+
+
+@pytest.mark.parametrize(
+    "bad_secret_line",
+    [
+        "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,uid=10001,gid=10001,mode=0400",
+        "Secret=netrecon_token,type=mount,target=/run/netrecon/token,uid=10001,gid=10001,mode=0400",
+        "Secret=netrecon_token,type=mount,target=/run,uid=10001,gid=10001,mode=0400",
+        "Secret=netrecon_token,type=mount,target=/etc/../run/secrets/netrecon_token,uid=10001,gid=10001,mode=0400",
+        "Secret=netrecon_token,type=mount,uid=10001,gid=10001,mode=0400",
+    ],
+)
+def test_quadlet_validator_rejects_readonly_with_run_secret_target(bad_secret_line: str) -> None:
+    """DEP-B-01 negative self-test: ReadOnly=true with Secret target under /run must fail."""
+    mutated = _minimal_valid_quadlet_text() + f"\n[Container]\n{bad_secret_line}\n"
+    parsed = _parse_quadlet_text(mutated)
+    with pytest.raises(AssertionError, match="DEP-B-01"):
+        _validate_quadlet_security_invariants(parsed, source="<readonly-run-secret>")
+
+
+@pytest.mark.parametrize(
+    ("secret_target", "env_token_file"),
+    [
+        ("/etc/netrecon/token", "/run/secrets/netrecon_token"),
+        ("/etc/netrecon/token", "/etc/netrecon/other_token"),
+        ("/etc/netrecon/alt_token", "/etc/netrecon/token"),
+    ],
+)
+def test_quadlet_validator_rejects_mismatched_secret_target_and_token_file(
+    secret_target: str,
+    env_token_file: str,
+) -> None:
+    """DEP-B-01 negative self-test: mismatched Secret target vs MCP_TOKEN_FILE must fail."""
+    mutated = (
+        _minimal_valid_quadlet_text()
+        + "\n[Container]\n"
+        + f"Secret=netrecon_token,type=mount,target={secret_target},uid=10001,gid=10001,mode=0400\n"
+        + f"Environment=MCP_TOKEN_FILE={env_token_file}\n"
+    )
+    parsed = _parse_quadlet_text(mutated)
+    with pytest.raises(AssertionError, match="DEP-B-01"):
+        _validate_quadlet_security_invariants(parsed, source="<mismatch-token-file>")
+
+
+def _parse_rpm_manifest(text: str) -> list[tuple[str, str, str]]:
+    rows: list[tuple[str, str, str]] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        cols = line.split("\t")
+        assert len(cols) == 3, f"rpm-manifest.txt:{lineno}: Expected 3 tab-separated columns"
+        rows.append((cols[0], cols[1], cols[2]))
+    return rows
+
+
+def _parse_third_party_licenses_rows(text: str) -> list[tuple[str, str]]:
+    lines = text.splitlines()
+    try:
+        header_idx = lines.index("NEVRA\tLICENSE")
+    except ValueError as exc:
+        raise AssertionError("THIRD-PARTY-LICENSES missing 'NEVRA\\tLICENSE' header") from exc
+    rows: list[tuple[str, str]] = []
+    for lineno, line in enumerate(lines[header_idx + 1 :], start=header_idx + 2):
+        if not line.strip():
+            continue
+        cols = line.split("\t")
+        assert len(cols) == 2, f"THIRD-PARTY-LICENSES:{lineno}: Expected 2 tab-separated columns"
+        rows.append((cols[0], cols[1]))
+    return rows
+
+
+def _validate_source_pointers_match_manifest(
+    source_pointers_text: str,
+    manifest_rows: list[tuple[str, str, str]],
+) -> None:
+    """§14: Verify every bundled Nmap NEVRA and SRPM in SOURCE-POINTERS.txt matches rpm-manifest.txt."""
+    manifest_by_nevra = {nevra: srpm for nevra, srpm, _lic in manifest_rows}
+    nmap_rows = {
+        nevra: srpm
+        for nevra, srpm, _lic in manifest_rows
+        if nevra.startswith(("nmap-", "nmap-ncat-"))
+    }
+    assert len(nmap_rows) >= 2, "rpm-manifest.txt must list nmap and nmap-ncat packages"
+
+    for nevra in nmap_rows:
+        assert nevra in source_pointers_text, (
+            f"SOURCE-POINTERS.txt missing bundled Nmap NEVRA from rpm-manifest.txt: {nevra}"
+        )
+
+    referenced_srpms = re.findall(r"\b(nmap-[^\s/]+\.src\.rpm)\b", source_pointers_text)
+    assert referenced_srpms, "SOURCE-POINTERS.txt must reference the matching Nmap SRPM filename"
+    expected_srpms = set(nmap_rows.values())
+    for ref_srpm in referenced_srpms:
+        assert ref_srpm in expected_srpms, (
+            f"SOURCE-POINTERS.txt SRPM {ref_srpm!r} does not match rpm-manifest.txt {sorted(expected_srpms)!r}"
+        )
+
+    referenced_nevras = re.findall(
+        r"\b(nmap(?:-ncat)?-\d+:[^\s]+\.(?:x86_64|noarch|aarch64))\b",
+        source_pointers_text,
+    )
+    assert referenced_nevras, "SOURCE-POINTERS.txt must list bundled Nmap package NEVRAs"
+    for ref_nevra in referenced_nevras:
+        assert ref_nevra in manifest_by_nevra, (
+            f"SOURCE-POINTERS.txt NEVRA {ref_nevra!r} does not match rpm-manifest.txt"
+        )
+
+
+def test_notice_contains_exact_distribution_notice() -> None:
+    """§14 / §6.1: NOTICE file must exist and carry the verbatim distribution notice with backticks."""
+    assert NOTICE_FILE.is_file(), "NOTICE must exist at repository root"
+    text = NOTICE_FILE.read_text(encoding="utf-8")
+    assert EXPECTED_DISTRIBUTION_NOTICE_VERBATIM in text
+    assert "/app/licenses/NMAP-LICENSE.txt" in text
+    assert "/app/licenses/SOURCE-POINTERS.txt" in text
+
+
+def test_source_pointers_contract_and_manifest_consistency() -> None:
+    """§14: SOURCE-POINTERS.txt lists upstream pointers, caveats, and matches rpm-manifest.txt."""
+    assert SOURCE_POINTERS_FILE.is_file(), "SOURCE-POINTERS.txt must exist at repository root"
+    assert RPM_MANIFEST_FILE.is_file(), "rpm-manifest.txt must exist at repository root"
+    text = SOURCE_POINTERS_FILE.read_text(encoding="utf-8")
+    manifest_rows = _parse_rpm_manifest(RPM_MANIFEST_FILE.read_text(encoding="utf-8"))
+
+    for required in (
+        "https://github.com/AvalonWaveSoftware/netrecon-mcp",
+        "org.opencontainers.image.revision",
+        "LicenseRef-Nmap",
+        "/app/licenses/NMAP-LICENSE.txt",
+        "https://kojipkgs.fedoraproject.org/packages/nmap/",
+        "https://nmap.org/dist/nmap-",
+        "/usr/share/nmap/scripts",
+        "/app/LICENSE",
+        "/app/licenses/NOTICE",
+        "/app/rpm-manifest.txt",
+        "/app/licenses/rpm-license-files.txt",
+        "corresponding-source",
+    ):
+        assert required in text, f"SOURCE-POINTERS.txt missing required reference: {required!r}"
+
+    _validate_source_pointers_match_manifest(text, manifest_rows)
+
+
+def test_source_pointers_validator_catches_mismatched_srpm_nevra() -> None:
+    """§14 negative test: mismatched SRPM or binary NEVRA between SOURCE-POINTERS.txt and rpm-manifest.txt fails."""
+    text = SOURCE_POINTERS_FILE.read_text(encoding="utf-8")
+    manifest_rows = _parse_rpm_manifest(RPM_MANIFEST_FILE.read_text(encoding="utf-8"))
+
+    mutated_srpm = text.replace("nmap-7.92-11.fc44.src.rpm", "nmap-7.95-1.fc44.src.rpm")
+    assert mutated_srpm != text
+    with pytest.raises(AssertionError, match="does not match rpm-manifest.txt"):
+        _validate_source_pointers_match_manifest(mutated_srpm, manifest_rows)
+
+    mutated_nevra = text.replace("nmap-4:7.92-11.fc44.x86_64", "nmap-4:7.95-1.fc44.x86_64")
+    assert mutated_nevra != text
+    with pytest.raises(AssertionError, match="missing bundled Nmap NEVRA"):
+        _validate_source_pointers_match_manifest(mutated_nevra, manifest_rows)
+
+
+def test_fcos_policy_json_enforces_fail_closed_sigstore_verification() -> None:
+    """§14: deploy/fcos/policy.json rejects by default and enforces exactRepository sigstoreSigned."""
+    assert FCOS_POLICY_FILE.is_file(), "deploy/fcos/policy.json must exist"
+    raw = FCOS_POLICY_FILE.read_text(encoding="utf-8")
+    assert "insecureAcceptAnything" not in raw
+
+    policy = json.loads(raw)
+    assert policy["default"] == [{"type": "reject"}]
+    docker_rules = policy["transports"]["docker"]
+    repo = "ghcr.io/avalonwavesoftware/netrecon-mcp"
+    assert repo in docker_rules
+    rules = docker_rules[repo]
+    assert len(rules) == 1
+    rule = rules[0]
+    assert rule["type"] == "sigstoreSigned"
+    assert rule["keyPath"] == "/etc/containers/keys/netrecon-mcp-cosign.pub"
+    assert rule["signedIdentity"] == {
+        "type": "exactRepository",
+        "dockerRepository": repo,
+    }
+
+
+def test_fcos_registries_d_enables_sigstore_attachments() -> None:
+    """§14: deploy/fcos/registries.d/netrecon-mcp.yaml enables use-sigstore-attachments."""
+    assert FCOS_REGISTRIES_FILE.is_file(), (
+        "deploy/fcos/registries.d/netrecon-mcp.yaml must exist"
+    )
+    lines = [
+        line.rstrip()
+        for line in FCOS_REGISTRIES_FILE.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert lines == [
+        "docker:",
+        "  ghcr.io/avalonwavesoftware/netrecon-mcp:",
+        "    use-sigstore-attachments: true",
+    ]
+
+
+def test_cosign_pub_is_placeholder_test_key_with_no_private_key() -> None:
+    """§14: deploy/cosign.pub must be a placeholder TEST public key and never contain a private key."""
+    assert COSIGN_PUB_FILE.is_file(), "deploy/cosign.pub must exist"
+    text = COSIGN_PUB_FILE.read_text(encoding="utf-8")
+    assert "PLACEHOLDER" in text
+    assert "TEST" in text
+    assert "DO NOT USE IN PRODUCTION" in text
+    assert "-----BEGIN PUBLIC KEY-----" in text
+    assert "-----END PUBLIC KEY-----" in text
+    assert "PRIVATE KEY" not in text
+    non_comment = _strip_comments(text)
+    assert "PRIVATE KEY" not in non_comment.upper()
+    assert not re.search(r"BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY", text, flags=re.IGNORECASE)
+
+
+def test_third_party_licenses_matches_rpm_manifest_199_entries_and_notice() -> None:
+    """§14: THIRD-PARTY-LICENSES carries exact §6.1 notice and matches all 199 rpm-manifest.txt entries."""
+    assert THIRD_PARTY_LICENSES_FILE.is_file(), "THIRD-PARTY-LICENSES must exist at repo root"
+    assert RPM_MANIFEST_FILE.is_file(), "rpm-manifest.txt must exist at repo root"
+
+    manifest_text = RPM_MANIFEST_FILE.read_text(encoding="utf-8")
+    manifest_rows = _parse_rpm_manifest(manifest_text)
+    assert len(manifest_rows) == 199, f"Expected 199 RPM manifest entries, got {len(manifest_rows)}"
+
+    manifest_lines = [line for line in manifest_text.splitlines() if line.strip()]
+    assert manifest_lines == sorted(manifest_lines, key=lambda s: s.encode("utf-8")), (
+        "rpm-manifest.txt must be sorted in LC_ALL=C byte order"
+    )
+
+    tpl_text = THIRD_PARTY_LICENSES_FILE.read_text(encoding="utf-8")
+    assert EXPECTED_DISTRIBUTION_NOTICE_VERBATIM in tpl_text
+    tpl_rows = _parse_third_party_licenses_rows(tpl_text)
+    assert len(tpl_rows) == 199, f"Expected 199 THIRD-PARTY-LICENSES entries, got {len(tpl_rows)}"
+
+    expected_pairs = [(nevra, lic) for nevra, _srpm, lic in manifest_rows]
+    assert tpl_rows == expected_pairs, (
+        "THIRD-PARTY-LICENSES entries must exactly match rpm-manifest.txt (NEVRA, LICENSE) pairs"
+    )

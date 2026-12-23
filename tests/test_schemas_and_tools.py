@@ -16,6 +16,7 @@ from netrecon_mcp.runner import CommandResult, CommandTimeoutError, ConcurrencyL
 from netrecon_mcp.schemas import (
     DIG_RECORD_TYPES,
     ERROR_CODES,
+    HTTP_CHECK_OUTPUT_SCHEMA,
     TOOL_INPUT_SCHEMAS,
     TOOL_NAMES,
     TOOL_OUTPUT_SCHEMA,
@@ -66,11 +67,23 @@ def _valid_args(tool_name: str, target_value: str | None = None) -> dict[str, An
         return {tkey: target_value if target_value is not None else "example.com"}
     if tool_name == "tracepath":
         return {tkey: target_value if target_value is not None else "93.184.216.34"}
+    if tool_name == "http_check":
+        return {
+            tkey: target_value if target_value is not None else "https://example.com/",
+            "method": "GET",
+        }
     raise AssertionError(f"Unexpected tool: {tool_name}")
 
 
 def test_schema_constants_and_strict_bounds() -> None:
-    assert TOOL_NAMES == ("ping", "nmap_scan", "dig_lookup", "whois_lookup", "tracepath")
+    assert TOOL_NAMES == (
+        "ping",
+        "nmap_scan",
+        "dig_lookup",
+        "whois_lookup",
+        "tracepath",
+        "http_check",
+    )
     assert ERROR_CODES == (
         "INVALID_INPUT",
         "TARGET_DENIED",
@@ -101,7 +114,23 @@ def test_schema_constants_and_strict_bounds() -> None:
         tkey = _target_key(tool_name)
         tprop = schema["properties"][tkey]
         assert tprop["minLength"] == 1
-        assert tprop["maxLength"] == 253
+        expected_max_len = 2048 if tool_name == "http_check" else 253
+        assert tprop["maxLength"] == expected_max_len
+
+    http_props = TOOL_INPUT_SCHEMAS["http_check"]["properties"]
+    assert http_props["method"]["enum"] == ["GET", "HEAD"]
+    assert http_props["timeout_s"] == {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 10,
+    }
+    assert http_props["max_redirects"] == {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 3,
+        "default": 0,
+    }
 
     ports_prop = TOOL_INPUT_SCHEMAS["nmap_scan"]["properties"]["ports"]
     assert ports_prop["type"] == "array"
@@ -126,6 +155,9 @@ def test_schema_constants_and_strict_bounds() -> None:
         "error",
     }
     assert expected_output_fields.issubset(set(TOOL_OUTPUT_SCHEMA["properties"].keys()))
+    assert (expected_output_fields | {"data"}).issubset(
+        set(HTTP_CHECK_OUTPUT_SCHEMA["properties"].keys())
+    )
 
 
 @pytest.mark.parametrize("tool_name", TOOL_NAMES)
@@ -148,7 +180,8 @@ def test_validate_tool_input_rejects_extra_properties_and_bad_shapes(
         validate_tool_input(tool_name, args_with_extra)
 
     tkey = _target_key(tool_name)
-    for bad_len in ("", "a" * 254):
+    max_len = TOOL_INPUT_SCHEMAS[tool_name]["properties"][tkey]["maxLength"]
+    for bad_len in ("", "a" * (max_len + 1)):
         bad_args = _valid_args(tool_name, bad_len)
         with pytest.raises(InputValidationError):
             validate_tool_input(tool_name, bad_args)

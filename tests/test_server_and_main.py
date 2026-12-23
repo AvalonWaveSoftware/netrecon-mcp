@@ -21,7 +21,12 @@ import pytest
 from netrecon_mcp import __main__ as cli_main
 from netrecon_mcp.config import load_config
 from netrecon_mcp.http_security import HttpSecurityMiddleware
-from netrecon_mcp.schemas import TOOL_INPUT_SCHEMAS, TOOL_NAMES, TOOL_OUTPUT_SCHEMA
+from netrecon_mcp.schemas import (
+    HTTP_CHECK_OUTPUT_SCHEMA,
+    TOOL_INPUT_SCHEMAS,
+    TOOL_NAMES,
+    TOOL_OUTPUT_SCHEMA,
+)
 
 _MCP_ENV_VARS = (
     "MCP_TRANSPORT",
@@ -358,7 +363,7 @@ def test_main_dispatches_streamable_http_and_stdio(
 def test_create_server_registers_all_tools_and_enforces_execution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """NR-M9: server.create_server registers all 5 tools with strict schemas and executes cleanly."""
+    """NR-M9: server.create_server registers all 6 tools with strict schemas and executes cleanly."""
     # Works against real mcp when installed, or stubbed mcp on hosts without mcp.
     server_mod, _, _ = _load_server_module(monkeypatch, force_stub_mcp=False)
     cfg = load_config({})
@@ -373,10 +378,15 @@ def test_create_server_registers_all_tools_and_enforces_execution(
     assert stub_srv.validate_input is False
 
     tools = asyncio.run(stub_srv.list_tools_handler())
+    assert len(tools) == 6
     assert tuple(t.name for t in tools) == TOOL_NAMES
+    assert "http_check" in TOOL_NAMES
     for tool in tools:
         assert tool.inputSchema == TOOL_INPUT_SCHEMAS[tool.name]
-        assert tool.outputSchema == TOOL_OUTPUT_SCHEMA
+        expected_output = (
+            HTTP_CHECK_OUTPUT_SCHEMA if tool.name == "http_check" else TOOL_OUTPUT_SCHEMA
+        )
+        assert tool.outputSchema == expected_output
 
     denied_res = asyncio.run(stub_srv.call_tool_handler("ping", {"target": "127.0.0.1"}))
     assert denied_res.isError is True
@@ -385,6 +395,23 @@ def test_create_server_registers_all_tools_and_enforces_execution(
     assert denied_res.structuredContent["untrusted_output"] is True
     assert denied_res.structuredContent["error"]["code"] == "TARGET_DENIED"
     assert json.loads(denied_res.content[0].text) == denied_res.structuredContent
+
+    http_denied = asyncio.run(
+        stub_srv.call_tool_handler(
+            "http_check", {"url": "http://169.254.169.254/latest/meta-data/", "method": "GET"}
+        )
+    )
+    assert http_denied.isError is True
+    assert http_denied.structuredContent is not None
+    assert http_denied.structuredContent["ok"] is False
+    assert http_denied.structuredContent["tool"] == "http_check"
+    assert http_denied.structuredContent["exit_code"] is None
+    assert http_denied.structuredContent["stdout"] == ""
+    assert http_denied.structuredContent["stderr"] == ""
+    assert http_denied.structuredContent["untrusted_output"] is True
+    assert http_denied.structuredContent["error"]["code"] == "TARGET_DENIED"
+    assert isinstance(http_denied.structuredContent["data"], dict)
+    assert json.loads(http_denied.content[0].text) == http_denied.structuredContent
 
 
 def test_run_stdio_invokes_stdio_server_and_runs_mcp_server(

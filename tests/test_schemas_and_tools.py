@@ -325,6 +325,8 @@ def test_fixed_argv_templates() -> None:
     trace_argv = build_tracepath_argv("93.184.216.34")
     assert os.path.isabs(trace_argv[0]) and os.path.basename(trace_argv[0]) == "tracepath"
     assert "-n" in trace_argv
+    assert "-m" in trace_argv
+    assert trace_argv[trace_argv.index("-m") + 1] == "12"
     assert trace_argv[-1] == "93.184.216.34"
 
 
@@ -360,6 +362,8 @@ def test_ping_capability_unavailable_detection_vs_success() -> None:
     assert denied["error"] is not None
     assert denied["error"]["code"] == "CAPABILITY_UNAVAILABLE"
     assert "NET_RAW" in denied["error"]["message"]
+    assert "Network=host" in denied["error"]["message"]
+    assert "--cap-drop=ALL" in denied["error"]["message"]
 
     async def ok_runner(*args: Any, **kwargs: Any) -> CommandResult:
         return CommandResult(
@@ -582,3 +586,100 @@ def test_execute_tool_slow_dns_resolver_times_out_cleanly() -> None:
     assert res["untrusted_output"] is True
     assert res["error"] is not None
     assert res["error"]["code"] == "TIMEOUT"
+
+
+def test_literal_ip_ping_completes_immediately_when_dns_executor_saturated() -> None:
+    """QA-S4-03: Saturating all 4 _DNS_EXECUTOR workers does not block a literal-IP ping."""
+    from netrecon_mcp.tools import _DNS_EXECUTOR
+
+    started_events = [threading.Event() for _ in range(4)]
+    release = threading.Event()
+
+    def block_worker(idx: int) -> None:
+        started_events[idx].set()
+        release.wait(timeout=10.0)
+
+    futures = [_DNS_EXECUTOR.submit(block_worker, i) for i in range(4)]
+    try:
+        for ev in started_events:
+            assert ev.wait(timeout=2.0), "DNS executor worker did not start"
+
+        cfg = load_config({})
+        limiter = ConcurrencyLimiter()
+
+        async def fast_runner(argv: list[str], **kwargs: Any) -> CommandResult:
+            return CommandResult(exit_code=0, stdout="ok\n", stderr="", truncated=False)
+
+        started = time.monotonic()
+        res = asyncio.run(
+            execute_tool(
+                "ping",
+                _valid_args("ping", "93.184.216.34"),
+                cfg,
+                limiter,
+                runner=fast_runner,
+            )
+        )
+        elapsed = time.monotonic() - started
+        assert res["ok"] is True
+        assert elapsed < 1.0
+    finally:
+        release.set()
+        for fut in futures:
+            fut.result(timeout=5.0)
+
+
+@pytest.mark.parametrize("underscore_name", ["_dmarc.example.com", "_sip._tcp.example.com"])
+def test_dig_lookup_accepts_underscore_labels_while_host_probes_reject(
+    underscore_name: str,
+) -> None:
+    """QA-S4-04: dig_lookup accepts underscore DNS labels while ping/nmap_scan/tracepath reject them."""
+    cfg = load_config({})
+    limiter = ConcurrencyLimiter()
+    captured_argv: list[str] = []
+
+    async def spy_runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        captured_argv.extend(argv)
+        return CommandResult(exit_code=0, stdout="ok\n", stderr="", truncated=False)
+
+    dig_res = asyncio.run(
+        execute_tool(
+            "dig_lookup",
+            _valid_args("dig_lookup", underscore_name),
+            cfg,
+            limiter,
+            runner=spy_runner,
+        )
+    )
+    assert dig_res["ok"] is True
+    assert underscore_name in captured_argv
+
+    for host_tool in ("ping", "nmap_scan", "tracepath"):
+        captured_argv.clear()
+        res = asyncio.run(
+            execute_tool(
+                host_tool,
+                _valid_args(host_tool, underscore_name),
+                cfg,
+                limiter,
+                runner=spy_runner,
+                resolver=lambda _: ["93.184.216.34"],
+            )
+        )
+        assert captured_argv == []
+        assert res["ok"] is False
+        assert res["error"] is not None
+        assert res["error"]["code"] == "INVALID_INPUT"
+
+
+def test_execute_tool_unknown_name_returns_unknown_without_echoing() -> None:
+    """QA-S4-08: execute_tool with unknown name sets result['tool'] == 'unknown' and never echoes input."""
+    cfg = load_config({})
+    limiter = ConcurrencyLimiter()
+    res = asyncio.run(execute_tool("evil_tool", {}, cfg, limiter))
+    assert res["ok"] is False
+    assert res["tool"] == "unknown"
+    assert "evil_tool" not in json.dumps(res)
+    assert res["untrusted_output"] is True
+    assert res["error"] is not None
+    assert res["error"]["code"] == "INVALID_INPUT"

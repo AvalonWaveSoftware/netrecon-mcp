@@ -299,6 +299,59 @@ def test_load_bearer_token_digest_rejects_low_diversity_tokens(
     assert weak_token[:16] not in str(exc_info.value)
 
 
+def test_load_bearer_token_digest_rejects_low_shannon_entropy_token(
+    tmp_path: Path,
+) -> None:
+    """NR-L3: Token with 12 distinct chars but Shannon entropy < 3.0 bits/byte is rejected."""
+    low_entropy_token = "a" * 32 + "bcdefghijkl"
+    assert len(low_entropy_token) == 43
+    assert len(set(low_entropy_token)) == 12
+    tok_path = tmp_path / "low_entropy_tok"
+    tok_path.write_text(low_entropy_token, encoding="ascii")
+    os.chmod(tok_path, 0o600)
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_bearer_token_digest(str(tok_path))
+    assert low_entropy_token[:16] not in str(exc_info.value)
+
+
+def test_load_bearer_token_digest_rejects_wrong_owner_uid(
+    tmp_path: Path,
+    ephemeral_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NR-D4: Token files whose owner st_uid != os.geteuid() are rejected."""
+    tok_path = tmp_path / "wrong_owner_tok"
+    tok_path.write_text(ephemeral_token, encoding="ascii")
+    os.chmod(tok_path, 0o600)
+
+    real_fstat = os.fstat
+    wrong_uid = os.geteuid() + 1
+
+    def fake_fstat(fd: int) -> os.stat_result:
+        st = real_fstat(fd)
+        return os.stat_result(
+            (
+                st.st_mode,
+                st.st_ino,
+                st.st_dev,
+                st.st_nlink,
+                wrong_uid,
+                st.st_gid,
+                st.st_size,
+                st.st_atime,
+                st.st_mtime,
+                st.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_bearer_token_digest(str(tok_path))
+    assert ephemeral_token[:16] not in str(exc_info.value)
+
+
 @pytest.mark.parametrize(
     "mutator",
     [

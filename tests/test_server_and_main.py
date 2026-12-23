@@ -86,10 +86,11 @@ def _install_fake_mcp(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             return decorator
 
         def create_initialization_options(self) -> dict[str, Any]:
-            return {}
+            return {"init": "ok"}
 
         async def run(self, read: Any, write: Any, options: Any) -> None:
             captured["stdio_ran"] = True
+            captured["stdio_args"] = (read, write, options)
 
     @dataclass
     class FakeTransportSecuritySettings:
@@ -112,17 +113,23 @@ def _install_fake_mcp(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             self.security_settings = security_settings
             self.run_entered = False
             self.run_exited = False
+            self.handled_requests = 0
             captured["session_manager"] = self
 
         @asynccontextmanager
         async def run(self) -> Any:
             self.run_entered = True
+            if captured.get("fail_on_startup"):
+                raise RuntimeError(captured["fail_on_startup"])
             try:
                 yield
             finally:
                 self.run_exited = True
+                if captured.get("fail_on_shutdown"):
+                    raise RuntimeError(captured["fail_on_shutdown"])
 
         async def handle_request(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            self.handled_requests += 1
             body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode("utf-8")
             await send(
                 {
@@ -135,7 +142,7 @@ def _install_fake_mcp(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     @asynccontextmanager
     async def fake_stdio_server() -> Any:
-        yield (None, None)
+        yield ("fake_read", "fake_write")
 
     mcp_mod = types.ModuleType("mcp")
     mcp_server_mod = types.ModuleType("mcp.server")
@@ -380,12 +387,26 @@ def test_create_server_registers_all_tools_and_enforces_execution(
     assert json.loads(denied_res.content[0].text) == denied_res.structuredContent
 
 
+def test_run_stdio_invokes_stdio_server_and_runs_mcp_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NR-M9: server.run_stdio creates the MCP server and runs it over stdio_server."""
+    stub_mod, mcp_cap, _ = _load_server_module(monkeypatch, force_stub_mcp=True)
+    cfg = load_config({"MCP_TRANSPORT": "stdio"})
+
+    asyncio.run(stub_mod.run_stdio(cfg))
+
+    assert mcp_cap["stdio_ran"] is True
+    assert mcp_cap["stdio_args"] == ("fake_read", "fake_write", {"init": "ok"})
+    assert mcp_cap["server"].name == "netrecon-mcp"
+
+
 def test_create_http_app_wraps_middleware_and_handles_lifespan(
     monkeypatch: pytest.MonkeyPatch,
     ephemeral_token: str,
 ) -> None:
     """NR-M9: server.create_http_app wires HttpSecurityMiddleware, security settings, and lifespan."""
-    server_mod, mcp_cap, _ = _load_server_module(monkeypatch, force_stub_mcp=False)
+    server_mod, _, _ = _load_server_module(monkeypatch, force_stub_mcp=False)
     cfg = load_config(
         {
             "MCP_ALLOWED_HOSTS": "127.0.0.1:8080,localhost:8080",
@@ -393,19 +414,28 @@ def test_create_http_app_wraps_middleware_and_handles_lifespan(
         }
     )
     digest = hashlib.sha256(ephemeral_token.encode("ascii")).digest()
+
+    captured_mgr_kwargs: dict[str, Any] = {}
+    orig_mgr_cls = server_mod.StreamableHTTPSessionManager
+
+    def spy_mgr(*args: Any, **kwargs: Any) -> Any:
+        captured_mgr_kwargs.update(kwargs)
+        return orig_mgr_cls(*args, **kwargs)
+
+    monkeypatch.setattr(server_mod, "StreamableHTTPSessionManager", spy_mgr)
     app = server_mod.create_http_app(cfg, digest)
 
     assert isinstance(app, HttpSecurityMiddleware)
     assert app.config == cfg
     assert app.token_digest == digest
 
-    if "session_manager" in mcp_cap:
-        mgr = mcp_cap["session_manager"]
-        assert mgr.json_response is True
-        assert mgr.stateless is True
-        assert mgr.security_settings.enable_dns_rebinding_protection is True
-        assert mgr.security_settings.allowed_hosts == list(cfg.allowed_hosts)
-        assert mgr.security_settings.allowed_origins == list(cfg.allowed_origins)
+    # Unconditionally assert TransportSecuritySettings even when real python3-mcp is installed.
+    assert captured_mgr_kwargs["json_response"] is True
+    assert captured_mgr_kwargs["stateless"] is True
+    sec = captured_mgr_kwargs["security_settings"]
+    assert sec.enable_dns_rebinding_protection is True
+    assert sec.allowed_hosts == list(cfg.allowed_hosts)
+    assert sec.allowed_origins == list(cfg.allowed_origins)
 
     # Verify ASGI lifespan startup/shutdown completes cleanly.
     async def run_lifespan() -> list[dict[str, Any]]:
@@ -455,6 +485,133 @@ def test_create_http_app_wraps_middleware_and_handles_lifespan(
     assert asyncio.run(send_unauth()) == 401
 
 
+def test_create_http_app_authenticated_post_reaches_manager_handle_request(
+    monkeypatch: pytest.MonkeyPatch,
+    ephemeral_token: str,
+) -> None:
+    """NR-M9: Authenticated POST /mcp through create_http_app() reaches manager.handle_request."""
+    stub_mod, mcp_cap, _ = _load_server_module(monkeypatch, force_stub_mcp=True)
+    cfg = load_config({"MCP_ALLOWED_HOSTS": "127.0.0.1:8080,localhost:8080"})
+    digest = hashlib.sha256(ephemeral_token.encode("ascii")).digest()
+    app = stub_mod.create_http_app(cfg, digest)
+
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode(
+        "utf-8"
+    )
+
+    async def send_auth() -> tuple[int, bytes]:
+        status = 0
+        resp_body = bytearray()
+        delivered = False
+
+        async def receive() -> dict[str, Any]:
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg: dict[str, Any]) -> None:
+            nonlocal status
+            if msg["type"] == "http.response.start":
+                status = int(msg["status"])
+            elif msg["type"] == "http.response.body":
+                resp_body.extend(msg.get("body", b""))
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "raw_path": b"/mcp",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"127.0.0.1:8080"),
+                (b"authorization", f"Bearer {ephemeral_token}".encode("ascii")),
+                (b"content-type", b"application/json"),
+                (b"accept", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+            "client": ("127.0.0.1", 50001),
+        }
+        await app(scope, receive, send)
+        return status, bytes(resp_body)
+
+    status, resp_bytes = asyncio.run(send_auth())
+    assert status == 200
+    assert mcp_cap["session_manager"].handled_requests == 1
+    assert json.loads(resp_bytes)["result"]["ok"] is True
+
+
+def test_create_http_app_lifespan_startup_and_shutdown_failures_sanitized(
+    monkeypatch: pytest.MonkeyPatch,
+    ephemeral_token: str,
+) -> None:
+    """NR-M9: Lifespan startup and shutdown failures emit generic sanitized messages."""
+    cfg = load_config({})
+    digest = hashlib.sha256(ephemeral_token.encode("ascii")).digest()
+
+    # 1. Startup failure emits lifespan.startup.failed with generic message (no secret leak).
+    stub_mod, mcp_cap, _ = _load_server_module(monkeypatch, force_stub_mcp=True)
+    mcp_cap["fail_on_startup"] = f"SensitiveStartupSecret token={ephemeral_token}"
+    app_start = stub_mod.create_http_app(cfg, digest)
+
+    sent_startup: list[dict[str, Any]] = []
+
+    async def run_failing_startup() -> None:
+        incoming = iter([{"type": "lifespan.startup"}])
+
+        async def receive() -> dict[str, Any]:
+            return next(incoming)
+
+        async def send(msg: dict[str, Any]) -> None:
+            sent_startup.append(msg)
+
+        await app_start({"type": "lifespan"}, receive, send)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(run_failing_startup())
+
+    startup_failed = [e for e in sent_startup if e.get("type") == "lifespan.startup.failed"]
+    assert len(startup_failed) == 1
+    assert not any(e.get("type") == "lifespan.startup.complete" for e in sent_startup)
+    start_msg = str(startup_failed[0].get("message", ""))
+    assert start_msg != ""
+    assert "SensitiveStartupSecret" not in start_msg
+    assert ephemeral_token not in start_msg
+    assert "Traceback" not in start_msg
+
+    # 2. Shutdown failure emits lifespan.shutdown.failed with generic message (no secret leak).
+    stub_mod2, mcp_cap2, _ = _load_server_module(monkeypatch, force_stub_mcp=True)
+    mcp_cap2["fail_on_shutdown"] = f"SensitiveShutdownSecret token={ephemeral_token}"
+    app_stop = stub_mod2.create_http_app(cfg, digest)
+
+    sent_shutdown: list[dict[str, Any]] = []
+
+    async def run_failing_shutdown() -> None:
+        incoming = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
+
+        async def receive() -> dict[str, Any]:
+            return next(incoming)
+
+        async def send(msg: dict[str, Any]) -> None:
+            sent_shutdown.append(msg)
+
+        await app_stop({"type": "lifespan"}, receive, send)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(run_failing_shutdown())
+
+    assert {"type": "lifespan.startup.complete"} in sent_shutdown
+    shutdown_failed = [e for e in sent_shutdown if e.get("type") == "lifespan.shutdown.failed"]
+    assert len(shutdown_failed) == 1
+    assert not any(e.get("type") == "lifespan.shutdown.complete" for e in sent_shutdown)
+    stop_msg = str(shutdown_failed[0].get("message", ""))
+    assert stop_msg != ""
+    assert "SensitiveShutdownSecret" not in stop_msg
+    assert ephemeral_token not in stop_msg
+    assert "Traceback" not in stop_msg
+
+
 def test_run_http_configures_hardened_uvicorn_settings(
     monkeypatch: pytest.MonkeyPatch,
     ephemeral_token: str,
@@ -475,5 +632,8 @@ def test_run_http_configures_hardened_uvicorn_settings(
     assert kwargs["h11_max_incomplete_event_size"] == 16384
     assert kwargs["timeout_keep_alive"] == 5
     assert kwargs["server_header"] is False
+    assert kwargs["date_header"] is False
     assert kwargs["proxy_headers"] is False
     assert kwargs["access_log"] is False
+    assert kwargs["limit_concurrency"] == 16
+    assert kwargs["ws"] == "none"

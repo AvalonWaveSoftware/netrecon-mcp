@@ -82,6 +82,10 @@ BLOCKED_DEFAULT_IPS = [
     "0.0.0.1",
     # Deprecated IPv4-compatible IPv6 (::/96) even with public IPv4 tail
     "::93.184.216.34",
+    # Deprecated IPv6 site-local (fec0::/10)
+    "fec0::1",
+    "fec0:0:0:ffff::1",
+    "feff::1",
 ]
 
 
@@ -373,3 +377,40 @@ def test_execute_tool_denies_ssrf_hostname_without_running_child() -> None:
     assert ran is False
     assert res["ok"] is False
     assert res["error"]["code"] == "TARGET_DENIED"
+
+
+@pytest.mark.parametrize("site_local_ip", ["fec0::1", "fec0:0:0:ffff::1", "feff::1"])
+def test_deprecated_ipv6_site_local_denied_by_default_and_allowed_via_cidrs(
+    site_local_ip: str,
+) -> None:
+    """QA-S4-02: Deprecated IPv6 site-local fec0::/10 is denied by default and allowed only via allowed_cidrs."""
+    ip = validate_ip_literal(site_local_ip)
+    with pytest.raises(TargetDeniedError):
+        check_ip_allowed(ip)
+
+    allowed = (ipaddress.ip_network("fec0::/10"),)
+    check_ip_allowed(ip, allowed_cidrs=allowed)
+
+
+@pytest.mark.parametrize("underscore_name", ["_dmarc.example.com", "_sip._tcp.example.com"])
+def test_validate_hostname_underscore_labels_opt_in_only(underscore_name: str) -> None:
+    """QA-S4-04: Underscore DNS labels succeed with allow_underscores=True and fail by default."""
+    assert validate_hostname(underscore_name, allow_underscores=True) == underscore_name
+
+    with pytest.raises(TargetValidationError):
+        validate_hostname(underscore_name)
+
+    with pytest.raises(TargetValidationError):
+        validate_hostname(underscore_name, allow_underscores=False)
+
+
+def test_validate_hostname_allows_0x0_st_while_rejecting_hex_ips() -> None:
+    """QA-S4-08: Real 0x-prefixed domain 0x0.st succeeds while hex/mixed-radix IPs remain rejected."""
+    assert validate_hostname("0x0.st") == "0x0.st"
+    assert resolve_and_pin_target("0x0.st", resolver=lambda _: ["93.184.216.34"]) == "93.184.216.34"
+
+    for hex_ip in ("0x7f000001", "127.0.0.0x1"):
+        with pytest.raises(TargetValidationError):
+            validate_hostname(hex_ip)
+        with pytest.raises(TargetValidationError):
+            resolve_and_pin_target(hex_ip, resolver=lambda _: ["93.184.216.34"])

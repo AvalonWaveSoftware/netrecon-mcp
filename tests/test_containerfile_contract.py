@@ -18,9 +18,23 @@ EXPECTED_BASE_IMAGE = (
 )
 
 
+EXPECTED_SPDX_LICENSES = (
+    "MIT AND GPL-2.0-or-later AND GPL-3.0-or-later AND BSD-2-Clause "
+    "AND BSD-3-Clause AND BSD-4-Clause-UC AND ISC AND MPL-2.0 "
+    "AND Apache-2.0 AND Python-2.0.1 AND LicenseRef-Nmap"
+)
+
+
+def _strip_comments(text: str) -> str:
+    """Strip full-line '#' comments so assertions only match active Containerfile directives."""
+    return "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+
+
 def _read_containerfile() -> str:
     assert CONTAINERFILE.is_file(), "Containerfile must exist at repository root"
-    return CONTAINERFILE.read_text(encoding="utf-8")
+    return _strip_comments(CONTAINERFILE.read_text(encoding="utf-8"))
 
 
 def test_base_image_is_pinned_fedora_44_digest() -> None:
@@ -40,10 +54,17 @@ def test_oci_labels_present() -> None:
         'org.opencontainers.image.title="netrecon-mcp"',
         'org.opencontainers.image.version="0.1.0"',
         "org.opencontainers.image.description=",
-        'org.opencontainers.image.licenses="MIT AND GPL-2.0-or-later AND BSD-3-Clause AND BSD-4-Clause-UC AND LicenseRef-Nmap (see rpm-manifest.txt)"',
+        f'org.opencontainers.image.licenses="{EXPECTED_SPDX_LICENSES}"',
         "org.opencontainers.image.base.digest=",
     ):
         assert label_key in content
+    assert "see rpm-manifest.txt" not in content
+    assert re.search(
+        r"^COPY\s+.*rpm-manifest\.txt\s+/app/rpm-manifest\.txt\s*$",
+        content,
+        flags=re.MULTILINE,
+    ), "Containerfile must copy rpm-manifest.txt into /app/rpm-manifest.txt"
+    assert (REPO_ROOT / "rpm-manifest.txt").is_file(), "rpm-manifest.txt must exist at repo root"
 
 
 def test_dnf_install_hardened_and_minimal_packages() -> None:
@@ -106,15 +127,16 @@ def test_hardened_env_and_exec_form_entrypoint() -> None:
 
 
 def test_containerfile_strips_suid_file_caps_and_dangerous_binaries() -> None:
-    """NR-M8: Image build strips SUID/SGID, clears file capabilities, removes nmap scripts, and keeps ncat/nc."""
+    """NR-M8 / NR-P3-1: Image build strips SUID/SGID, walks root st_dev to clear file capabilities, removes nmap scripts, and keeps ncat/nc."""
     content = _read_containerfile()
     assert "-perm -4000" in content
     assert "-perm -2000" in content
     assert "chmod a-s" in content
+    assert "st_dev" in content
     assert "removexattr" in content
     assert "security.capability" in content
-    assert "/usr/bin/clockdiff" in content
-    assert "/usr/bin/arping" in content
+    for expected_errno in ("ENODATA", "ENOENT", "ENOTSUP", "EOPNOTSUPP"):
+        assert expected_errno in content
     assert "rm -rf /usr/share/nmap/scripts" in content
     assert "/usr/bin/ncat" not in content
     assert "/usr/bin/nc" not in content
@@ -161,6 +183,8 @@ def test_containerignore_excludes_non_runtime_files() -> None:
     ):
         assert required in entries
     assert any("__pycache__" in entry for entry in entries)
+    assert "rpm-manifest.txt" not in entries
+    assert "*.txt" not in entries
 
 
 def _parse_quadlet_sections(path: Path = QUADLET_FILE) -> dict[str, list[str]]:
@@ -202,7 +226,7 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
         "DropCapability=ALL",
         "PidsLimit=128",
         "Memory=256m",
-        "PodmanArgs=--memory-swap=256m --cpus=1",
+        "PodmanArgs=--memory-swap=256m --cpus=1 --init",
         "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,uid=10001,gid=10001,mode=0400",
         "Environment=MCP_TRANSPORT=streamable-http",
         "Environment=MCP_BIND_HOST=0.0.0.0",
@@ -240,7 +264,9 @@ def test_bridged_quadlet_unit_forbids_host_network_privileged_and_extra_caps() -
     forbidden_patterns = [
         r"\bNetwork\s*=\s*host\b",
         r"\bprivileged\b",
+        r"\bPrivileged\s*=\s*true\b",
         r"AddCapability\s*=\s*NET_RAW\b",
+        r"--cap-add\b",
         r"\b(?:CAP_)?NET_ADMIN\b",
         r"\b(?:CAP_)?SYS_ADMIN\b",
         r"SecurityLabelDisable\s*=\s*true",
@@ -251,6 +277,11 @@ def test_bridged_quadlet_unit_forbids_host_network_privileged_and_extra_caps() -
         assert not re.search(pattern, active_text, flags=re.IGNORECASE), (
             f"Forbidden active directive matched in bridged Quadlet unit: {pattern}"
         )
+    for line in sections["Container"]:
+        if line.startswith("PodmanArgs="):
+            assert "--cap-add" not in line.lower(), (
+                f"Bridged Quadlet PodmanArgs must not include --cap-add: {line}"
+            )
 
 
 def test_quadlet_unit_enforces_hardening_guardrails() -> None:
@@ -275,7 +306,7 @@ def test_quadlet_unit_enforces_hardening_guardrails() -> None:
         "DropCapability=ALL",
         "PidsLimit=64",
         "Memory=256m",
-        "PodmanArgs=--memory-swap=256m --cpus=1",
+        "PodmanArgs=--memory-swap=256m --cpus=1 --init",
         "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,mode=0400,uid=10001,gid=10001",
         "Environment=MCP_TRANSPORT=streamable-http",
         "Environment=MCP_BIND_HOST=127.0.0.1",
@@ -306,8 +337,10 @@ def test_quadlet_unit_forbids_dangerous_capabilities_and_wildcard_binds() -> Non
 
     forbidden_patterns = [
         r"AddCapability\s*=\s*NET_RAW\b",
+        r"--cap-add\b",
         r"\b(?:CAP_)?NET_ADMIN\b",
         r"\b(?:CAP_)?SYS_ADMIN\b",
+        r"\bPrivileged\s*=\s*true\b",
         r"--privileged",
         r"SecurityLabelDisable\s*=\s*true",
         r"MCP_BIND_HOST\s*=\s*0\.0\.0\.0\b",
@@ -319,3 +352,8 @@ def test_quadlet_unit_forbids_dangerous_capabilities_and_wildcard_binds() -> Non
         assert not re.search(pattern, active_text, flags=re.IGNORECASE), (
             f"Forbidden active directive matched in Quadlet unit: {pattern}"
         )
+    for line in sections["Container"]:
+        if line.startswith("PodmanArgs="):
+            assert "--cap-add" not in line.lower(), (
+                f"Host Quadlet PodmanArgs must not include --cap-add: {line}"
+            )

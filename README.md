@@ -18,15 +18,17 @@ All five tools enforce strict JSON Schema input validation (`additionalPropertie
 | --- | --- | --- |
 | `ping` | ICMP echo reachability | Single validated IP or hostname (resolved once to numeric IP); fixed 4-packet count, numeric output (`-n`), strict timeout. |
 | `nmap_scan` | Unprivileged TCP connect port probe | Single validated IP or hostname (resolved once to numeric IP); `-sT -Pn -n`, 1–20 unique ports (`1..65535`); no scripts, OS detection, or file I/O. |
-| `dig_lookup` | DNS record lookup | Validated ASCII hostname (`1..253` chars); allowlisted RR types only (`A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SOA`, `TXT`, `CAA`, `SRV`); no zone transfers (`AXFR`/`IXFR`). |
+| `dig_lookup` | DNS record lookup | Validated ASCII DNS name (`1..253` chars), including underscore DNS labels (e.g. `_dmarc.example.com`, `_sip._tcp.example.com`), while host-probing tools (`ping`, `nmap_scan`, `tracepath`) enforce strict RFC 1123 hostnames; allowlisted RR types only (`A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SOA`, `TXT`, `CAA`, `SRV`); no zone transfers (`AXFR`/`IXFR`). |
 | `whois_lookup` | Domain WHOIS lookup | Validated domain name (`>= 2` labels, non-IP); optional fixed server via `MCP_WHOIS_SERVER` only. |
-| `tracepath` | Path MTU / hop discovery | Single validated IP or hostname (resolved once to numeric IP); numeric output (`-n`), bounded hops and timeout. |
+| `tracepath` | Path MTU / hop discovery | Single validated IP or hostname (resolved once to numeric IP); numeric output (`-n`), bounded hops (`-m 12`) and timeout. |
 
 Every tool returns a common structured object (`ok`, `tool`, `exit_code`, `stdout`, `stderr`, `truncated`, `untrusted_output`, `error`) where `untrusted_output` is always `true` and `error` uses the closed error-code set (`INVALID_INPUT`, `TARGET_DENIED`, `RESOLUTION_FAILED`, `CAPABILITY_UNAVAILABLE`, `BUSY`, `TIMEOUT`, `TOOL_FAILED`, `INTERNAL_ERROR`).
 
-### `ping` Capability Profile (`--cap-drop=ALL` vs `--cap-add=NET_RAW`)
+### `ping` Capability Profile (`--cap-drop=ALL`, `Network=host`, and Bridged `--cap-add=NET_RAW`)
 
-In the default hardened container profile (`--cap-drop=ALL`), raw/ICMP sockets are unavailable. Invoking `ping` fails cleanly without crashing the server and returns `ok: false` with `error.code: "CAPABILITY_UNAVAILABLE"`. To opt in to ICMP `ping`, add `--cap-add=NET_RAW` to `podman run` (all other capabilities remain dropped).
+- **Bridged default (`--cap-drop=ALL`)**: Raw/ICMP sockets are unavailable, so `ping` fails closed without crashing the server and returns `ok: false` with `error.code: "CAPABILITY_UNAVAILABLE"`.
+- **Host-network profile (`Network=host` with `--cap-drop=ALL`)**: Keeps all Linux capabilities dropped (`--cap-drop=ALL`; never combine `Network=host` with `CAP_NET_RAW`) and relies on the host kernel's `net.ipv4.ping_group_range` (on Fedora/CoreOS, `0 2147483647`) for unprivileged ICMP echo sockets.
+- **Bridged opt-in (`--cap-drop=ALL --cap-add=NET_RAW`)**: If ICMP `ping` is required in an isolated bridged container, add `--cap-add=NET_RAW` to `podman run` (or uncomment `AddCapability=NET_RAW` in `deploy/netrecon-mcp.container`) while keeping all other capabilities dropped.
 
 ## Hardened Podman Build & Run
 
@@ -58,6 +60,7 @@ podman run -d --name netrecon-mcp \
   --security-opt=no-new-privileges:true \
   --pids-limit=64 \
   --memory=256m \
+  --memory-swap=256m \
   --cpus=1 \
   --user 10001:10001 \
   --secret netrecon_token,type=mount,target=/run/secrets/netrecon_token,mode=0400,uid=10001,gid=10001 \
@@ -69,7 +72,7 @@ podman run -d --name netrecon-mcp \
   localhost/netrecon-mcp:0.1.0
 ```
 
-To enable `ping` in an authorized environment, add `--cap-add=NET_RAW` alongside `--cap-drop=ALL`.
+To enable `ping` in an authorized bridged container, add `--cap-add=NET_RAW` alongside `--cap-drop=ALL` (when using `Network=host`, keep `--cap-drop=ALL` and rely on host `net.ipv4.ping_group_range`).
 
 ### 3. Fedora CoreOS Podman Quadlets
 
@@ -79,7 +82,7 @@ Two hardened Quadlet unit files are provided under `deploy/`:
 
 The recommended default unit is [`deploy/netrecon-mcp.container`](deploy/netrecon-mcp.container). It keeps `netrecon-mcp` inside an isolated container network namespace (`MCP_BIND_HOST=0.0.0.0`, `MCP_BIND_PORT=8080`) while publishing strictly to host loopback (`PublishPort=127.0.0.1:8080:8080`).
 
-- **Guardrails**: `User=10001`/`Group=10001`, `ReadOnly=true`, `ReadOnlyTmpfs=false`, `Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`, `NoNewPrivileges=true`, `DropCapability=ALL` (with an opt-in commented `# AddCapability=NET_RAW` line if ICMP `ping` is required—never `CAP_NET_ADMIN` or `--privileged`), `PidsLimit=128`, `Memory=256m`, `PodmanArgs=--memory-swap=256m --cpus=1`, and a read-only Podman secret mount (`netrecon_token`).
+- **Guardrails**: `User=10001`/`Group=10001`, `ReadOnly=true`, `ReadOnlyTmpfs=false`, `Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`, `NoNewPrivileges=true`, `DropCapability=ALL` (with an opt-in commented `# AddCapability=NET_RAW` line if ICMP `ping` is required—never `CAP_NET_ADMIN` or `--privileged`), `PidsLimit=128`, `Memory=256m`, `PodmanArgs=--memory-swap=256m --cpus=1 --init`, and a read-only Podman secret mount (`netrecon_token`).
 
 Install the default bridged Quadlet on Fedora CoreOS after creating the `netrecon_token` Podman secret:
 
@@ -94,7 +97,7 @@ sudo systemctl start netrecon-mcp.service
 
 An optional host-network unit is provided at [`deploy/netrecon-mcp-host.container`](deploy/netrecon-mcp-host.container) for Fedora CoreOS deployments that require direct LAN/ARP discovery on the host network interface.
 
-- **Why it exists & isolation tradeoff**: Unlike the default bridged Quadlet (`deploy/netrecon-mcp.container`, which keeps the server inside an isolated network namespace with `PublishPort=127.0.0.1:8080:8080`), `Network=host` shares the host network namespace so probes can reach local Layer-2/ARP segments directly. Because network-namespace isolation is traded away, the Quadlet preserves all other container guardrails (`ReadOnly=true`, `ReadOnlyTmpfs=false`, `Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`, `NoNewPrivileges=true`, `DropCapability=ALL` with **no** `AddCapability=NET_RAW`—unprivileged ICMP `ping` already works via host `net.ipv4.ping_group_range = 0 2147483647`, and `Network=host` must **never** be combined with `CAP_NET_RAW` because doing so would expose host loopback/LAN packet sniffing; never grant `CAP_NET_ADMIN` or `--privileged`; `User=10001`/`Group=10001`, `PidsLimit=64`, `Memory=256m`, `PodmanArgs=--memory-swap=256m --cpus=1`, and a read-only Podman secret mount).
+- **Why it exists & isolation tradeoff**: Unlike the default bridged Quadlet (`deploy/netrecon-mcp.container`, which keeps the server inside an isolated network namespace with `PublishPort=127.0.0.1:8080:8080`), `Network=host` shares the host network namespace so probes can reach local Layer-2/ARP segments directly. Because network-namespace isolation is traded away, the Quadlet preserves all other container guardrails (`ReadOnly=true`, `ReadOnlyTmpfs=false`, `Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`, `NoNewPrivileges=true`, `DropCapability=ALL` with **no** `AddCapability=NET_RAW`—unprivileged ICMP `ping` already works via host `net.ipv4.ping_group_range = 0 2147483647`, and `Network=host` must **never** be combined with `CAP_NET_RAW` because doing so would expose host loopback/LAN packet sniffing; never grant `CAP_NET_ADMIN` or `--privileged`; `User=10001`/`Group=10001`, `PidsLimit=64`, `Memory=256m`, `PodmanArgs=--memory-swap=256m --cpus=1 --init`, and a read-only Podman secret mount).
 - **Why `MCP_BIND_HOST` defaults to `127.0.0.1` in `Network=host` mode**: Binding `0.0.0.0` inside `Network=host` would expose unencrypted HTTP on every host interface. The Quadlet therefore pins `MCP_BIND_HOST=127.0.0.1` so the service sits behind a local TLS reverse proxy. If direct LAN binding is required, override `MCP_BIND_HOST` with an explicit IPv4 or IPv6 LAN IP (for example `192.168.1.10` or `fd00::10`), restrict ingress with the host firewall (`nftables`/`firewalld`), and set `MCP_ALLOWED_HOSTS` (plus `MCP_ALLOWED_CIDRS` for authorized internal subnets) accordingly.
 
 Install the optional host-network Quadlet on Fedora CoreOS after creating the `netrecon_token` Podman secret:
@@ -119,6 +122,7 @@ podman run -i --rm \
   --security-opt=no-new-privileges:true \
   --pids-limit=64 \
   --memory=256m \
+  --memory-swap=256m \
   --cpus=1 \
   --user 10001:10001 \
   -e MCP_TRANSPORT=stdio \
@@ -169,6 +173,7 @@ Do not expose `netrecon-mcp` directly on a public interface. Terminate TLS at a 
         "--security-opt=no-new-privileges:true",
         "--pids-limit=64",
         "--memory=256m",
+        "--memory-swap=256m",
         "--cpus=1",
         "--user", "10001:10001",
         "-e", "MCP_TRANSPORT=stdio",

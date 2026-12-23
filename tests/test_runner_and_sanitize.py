@@ -23,12 +23,23 @@ from netrecon_mcp.sanitize import log_event, sanitize_log_str, sanitize_output
 
 
 def _is_pid_alive(pid: int) -> bool:
+    """Return True if pid exists and is not in zombie ('Z') state (QA-S4-07)."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        stat_text = stat_path.read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return False
+    parts = stat_text.rsplit(")", 1)
+    if len(parts) == 2:
+        fields = parts[1].split()
+        if fields and fields[0] == "Z":
+            return False
     return True
 
 

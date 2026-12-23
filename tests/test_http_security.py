@@ -928,3 +928,127 @@ def test_failed_auth_ipv6_slash64_bucketing_and_table_saturation_fail_closed(
         )
     )
     assert st_first_again == 429
+
+
+def test_failed_auth_ipv4_mapped_and_ipv6_loopback_use_distinct_buckets(
+    ephemeral_token: str,
+) -> None:
+    """NR-D1: ::ffff:192.0.2.10, ::ffff:198.51.100.7, and ::1 map to distinct failed-auth buckets."""
+    wrong = secrets.token_urlsafe(32)
+    bad_hdrs = _valid_headers(wrong)
+    body = _valid_rpc_body()
+    mw = _make_middleware(
+        ephemeral_token, global_rate_per_min=200, failed_auth_per_min=10
+    )
+
+    for _ in range(10):
+        st, _, _ = asyncio.run(
+            send_asgi_request(
+                mw, headers=bad_hdrs, body=body, client=("::ffff:192.0.2.10", 50001)
+            )
+        )
+        assert st == 401
+
+    st_locked, _, _ = asyncio.run(
+        send_asgi_request(
+            mw, headers=bad_hdrs, body=body, client=("::ffff:192.0.2.10", 50002)
+        )
+    )
+    assert st_locked == 429
+
+    for other_client in ("::ffff:198.51.100.7", "::1"):
+        st_other, _, _ = asyncio.run(
+            send_asgi_request(
+                mw, headers=bad_hdrs, body=body, client=(other_client, 50003)
+            )
+        )
+        assert st_other == 401, (
+            f"Distinct client {other_client} should not be locked out by ::ffff:192.0.2.10"
+        )
+
+
+def test_full_failed_auth_table_allows_valid_token_and_rejects_invalid_with_log(
+    ephemeral_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NR-D2: At 1024 full failure buckets, unseen valid Bearer succeeds (200) while invalid gets 429 + log_event."""
+    wrong = secrets.token_urlsafe(32)
+    bad_hdrs = _valid_headers(wrong)
+    good_hdrs = _valid_headers(ephemeral_token)
+    body = _valid_rpc_body()
+    mw = _make_middleware(
+        ephemeral_token,
+        global_rate_per_min=2000,
+        failed_auth_per_min=10,
+        max_failed_auth_keys=1024,
+    )
+
+    async def exercise() -> tuple[int, int, list[tuple[bytes, bytes]]]:
+        for i in range(1024):
+            ip = f"198.18.{i // 256}.{i % 256}"
+            st, _, _ = await send_asgi_request(
+                mw, headers=bad_hdrs, body=body, client=(ip, 52000 + (i % 1000))
+            )
+            assert st == 401
+
+        capsys.readouterr()
+
+        st_valid, _, _ = await send_asgi_request(
+            mw, headers=good_hdrs, body=body, client=("203.0.113.10", 53001)
+        )
+        st_invalid, hdrs_invalid, _ = await send_asgi_request(
+            mw, headers=bad_hdrs, body=body, client=("203.0.113.11", 53002)
+        )
+        return st_valid, st_invalid, hdrs_invalid
+
+    st_valid, st_invalid, hdrs_invalid = asyncio.run(exercise())
+    assert st_valid == 200
+    assert st_invalid == 429
+    assert _header_values(hdrs_invalid, b"retry-after") != []
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    events = [json.loads(line) for line in captured.err.splitlines() if line.strip()]
+    assert any(
+        ev.get("reason") == "failed_auth_table_full" and ev.get("status") == "429"
+        for ev in events
+    )
+
+
+def test_omitted_raw_path_with_non_latin1_path_returns_404(
+    ephemeral_token: str,
+) -> None:
+    """NR-D3: Omitted raw_path with non-Latin-1 path='/\\u2603' returns 404 without UnicodeEncodeError."""
+    mw = _make_middleware(ephemeral_token)
+    body = _valid_rpc_body()
+    hdrs = _valid_headers(ephemeral_token) + [
+        (b"content-length", str(len(body)).encode("ascii"))
+    ]
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/\u2603",
+        "query_string": b"",
+        "root_path": "",
+        "headers": hdrs,
+        "client": ("127.0.0.1", 54321),
+        "server": ("127.0.0.1", 8080),
+    }
+    assert "raw_path" not in scope
+
+    status_code = 0
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+
+    asyncio.run(mw(scope, receive, send))
+    assert status_code == 404

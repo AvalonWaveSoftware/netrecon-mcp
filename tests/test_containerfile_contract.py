@@ -1,4 +1,4 @@
-"""Static hardening contract assertions for Containerfile and .containerignore (V-27)."""
+"""Static hardening contract assertions for Containerfile, Quadlet, and .containerignore (V-27)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTAINERFILE = REPO_ROOT / "Containerfile"
 CONTAINERIGNORE = REPO_ROOT / ".containerignore"
+QUADLET_FILE = REPO_ROOT / "deploy" / "netrecon-mcp-host.container"
 
 EXPECTED_BASE_IMAGE = (
     "registry.fedoraproject.org/fedora:44"
@@ -129,6 +130,100 @@ def test_containerignore_excludes_non_runtime_files() -> None:
         for line in CONTAINERIGNORE.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     }
-    for required in (".git", "tests", "*.pyc", ".pytest_cache", ".ruff_cache", "README.md"):
+    for required in (
+        ".git",
+        "tests",
+        "deploy",
+        "deploy/",
+        "*.container",
+        "*.pyc",
+        ".pytest_cache",
+        ".ruff_cache",
+        "README.md",
+    ):
         assert required in entries
     assert any("__pycache__" in entry for entry in entries)
+
+
+def _parse_quadlet_sections() -> dict[str, list[str]]:
+    assert QUADLET_FILE.is_file(), "Quadlet example unit must exist at deploy/netrecon-mcp-host.container"
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for raw_line in QUADLET_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            sections.setdefault(current, [])
+            continue
+        assert current is not None, f"Directive outside section: {line}"
+        sections[current].append(line)
+    return sections
+
+
+def test_quadlet_unit_enforces_hardening_guardrails() -> None:
+    sections = _parse_quadlet_sections()
+    assert {"Unit", "Container", "Service", "Install"}.issubset(sections.keys())
+
+    unit_lines = sections["Unit"]
+    assert any(line.startswith("Description=") for line in unit_lines)
+    assert "After=network-online.target" in unit_lines
+    assert "Wants=network-online.target" in unit_lines
+
+    container_lines = sections["Container"]
+    for required_directive in (
+        "Image=localhost/netrecon-mcp:0.1.0",
+        "Network=host",
+        "User=10001",
+        "Group=10001",
+        "ReadOnly=true",
+        "Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
+        "NoNewPrivileges=true",
+        "DropCapability=ALL",
+        "AddCapability=NET_RAW",
+        "PidsLimit=64",
+        "Memory=256m",
+        "PodmanArgs=--cpus=1",
+        "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,mode=0400,uid=10001,gid=10001",
+        "Environment=MCP_TRANSPORT=streamable-http",
+        "Environment=MCP_BIND_HOST=127.0.0.1",
+        "Environment=MCP_BIND_PORT=8080",
+        "Environment=MCP_ALLOWED_HOSTS=127.0.0.1:8080,localhost:8080",
+    ):
+        assert required_directive in container_lines, (
+            f"Missing required Quadlet [Container] directive: {required_directive}"
+        )
+
+    add_cap_lines = [line for line in container_lines if line.startswith("AddCapability=")]
+    assert add_cap_lines == ["AddCapability=NET_RAW"]
+
+    service_lines = sections["Service"]
+    assert "Restart=on-failure" in service_lines
+
+    install_lines = sections["Install"]
+    assert any(
+        line.startswith("WantedBy=") and "multi-user.target" in line
+        for line in install_lines
+    )
+
+
+def test_quadlet_unit_forbids_dangerous_capabilities_and_wildcard_binds() -> None:
+    sections = _parse_quadlet_sections()
+    active_lines = [line for lines in sections.values() for line in lines]
+    active_text = "\n".join(active_lines)
+
+    forbidden_patterns = [
+        r"\b(?:CAP_)?NET_ADMIN\b",
+        r"\b(?:CAP_)?SYS_ADMIN\b",
+        r"--privileged",
+        r"SecurityLabelDisable\s*=\s*true",
+        r"MCP_BIND_HOST\s*=\s*0\.0\.0\.0\b",
+        r"MCP_BIND_HOST\s*=\s*::(?:\s|$)",
+        r"MCP_TOKEN\s*=",
+        r"BEARER_TOKEN\s*=",
+    ]
+    for pattern in forbidden_patterns:
+        assert not re.search(pattern, active_text, flags=re.IGNORECASE), (
+            f"Forbidden active directive matched in Quadlet unit: {pattern}"
+        )

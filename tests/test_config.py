@@ -68,6 +68,55 @@ def test_load_config_stdio_transport() -> None:
     assert cfg.transport == "stdio"
 
 
+@pytest.mark.parametrize(
+    "bind_host",
+    [
+        "127.0.0.1",
+        "0.0.0.0",
+        "192.168.1.10",
+        "10.0.0.5",
+        "::1",
+        "fd00::10",
+        "fe80::1",
+        "::",
+    ],
+)
+def test_load_config_accepts_valid_bind_hosts(bind_host: str) -> None:
+    cfg = load_config({"MCP_BIND_HOST": bind_host})
+    assert cfg.bind_host == bind_host
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "[::1]",
+        "[fd00::10]",
+        "fe80::1%eth0",
+        "::1%lo",
+        "192.168.1.0/24",
+        "fd00::/64",
+        "",
+        " ",
+        " 127.0.0.1",
+        "127.0.0.1 ",
+        "127.0.0.1\n",
+        "*",
+        "0.0.0.*",
+        "127.0.0.1:8080",
+        "[::1]:8080",
+        "localhost:8080",
+        "999.999.999.999",
+        "0177.0.0.1",
+        "0x7f000001",
+        "127.1",
+        "127.0.0.1.",
+    ],
+)
+def test_load_config_rejects_invalid_bind_host(bad_host: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config({"MCP_BIND_HOST": bad_host})
+
+
 @pytest.mark.parametrize("bad_transport", ["sse", "http", "grpc", "websocket", "STDIO "])
 def test_load_config_rejects_invalid_transport(bad_transport: str) -> None:
     with pytest.raises(ConfigError):

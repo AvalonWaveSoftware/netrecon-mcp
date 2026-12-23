@@ -66,7 +66,23 @@ podman run -d --name netrecon-mcp \
 
 To enable `ping` in an authorized environment, add `--cap-add=NET_RAW` alongside `--cap-drop=ALL`.
 
-### 3. `stdio` Transport (Optional Local Mode)
+### 3. Optional Fedora CoreOS Podman Quadlet (`Network=host`)
+
+An example hardened Quadlet unit is provided at [`deploy/netrecon-mcp-host.container`](deploy/netrecon-mcp-host.container) for Fedora CoreOS deployments that require direct LAN/ARP discovery on the host network interface.
+
+- **Why it exists & isolation tradeoff**: Unlike the default bridged container profile (`-p 127.0.0.1:8080:8080`, which keeps the server inside an isolated network namespace), `Network=host` shares the host network namespace so probes can reach local Layer-2/ARP segments directly. Because network-namespace isolation is traded away, the Quadlet preserves all other container guardrails (`ReadOnly=true`, `Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`, `NoNewPrivileges=true`, `DropCapability=ALL`, minimal `AddCapability=NET_RAW` only—never `CAP_NET_ADMIN` or `--privileged`, `User=10001`/`Group=10001`, `PidsLimit=64`, `Memory=256m`, `--cpus=1`, and a read-only Podman secret mount).
+- **Why `MCP_BIND_HOST` defaults to `127.0.0.1` in `Network=host` mode**: Binding `0.0.0.0` inside `Network=host` would expose unencrypted HTTP on every host interface. The Quadlet therefore pins `MCP_BIND_HOST=127.0.0.1` so the service sits behind a local TLS reverse proxy. If direct LAN binding is required, override `MCP_BIND_HOST` with an explicit IPv4 or IPv6 LAN IP (for example `192.168.1.10` or `fd00::10`), restrict ingress with the host firewall (`nftables`/`firewalld`), and set `MCP_ALLOWED_HOSTS` (plus `MCP_ALLOWED_CIDRS` for authorized internal subnets) accordingly.
+
+Install on Fedora CoreOS after creating the `netrecon_token` Podman secret:
+
+```bash
+sudo install -D -m 0644 deploy/netrecon-mcp-host.container \
+  /etc/containers/systemd/netrecon-mcp.container
+sudo systemctl daemon-reload
+sudo systemctl start netrecon-mcp.service
+```
+
+### 4. `stdio` Transport (Optional Local Mode)
 
 For local single-client MCP hosts that spawn servers over stdin/stdout (no listening socket, no bearer token required):
 
@@ -144,7 +160,7 @@ All configuration fails closed on startup (`ConfigError`) if any setting is malf
 | Variable | Default | Description & Validation |
 | --- | --- | --- |
 | `MCP_TRANSPORT` | `streamable-http` | Transport mode: `streamable-http` or `stdio`. |
-| `MCP_BIND_HOST` | `127.0.0.1` (`0.0.0.0` in container) | Bind address for Streamable HTTP. |
+| `MCP_BIND_HOST` | `127.0.0.1` (`0.0.0.0` in container) | Bind address for Streamable HTTP (`127.0.0.1`, `0.0.0.0`, or an explicit IPv4/IPv6 LAN IP such as `192.168.1.10` or `fd00::10`). Rejects brackets, zone IDs, CIDRs, wildcards, whitespace, and `host:port`. |
 | `MCP_BIND_PORT` | `8080` | Bind port (`1..65535`). |
 | `MCP_TOKEN_FILE` | `/run/secrets/netrecon_token` | Path to mounted regular file containing the ASCII bearer token (`43..512` chars, no whitespace/control chars; symlinks and FIFOs rejected via `O_NOFOLLOW | O_NONBLOCK`). |
 | `MCP_ALLOWED_HOSTS` | `127.0.0.1:8080,localhost:8080` | Comma-separated exact `host[:port]` allowlist (lowercase, no wildcards `*`). |

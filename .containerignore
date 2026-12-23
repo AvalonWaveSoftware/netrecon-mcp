@@ -2,6 +2,9 @@
 .gitignore
 tests
 tests/
+deploy
+deploy/
+*.container
 **/__pycache__
 *.pyc
 *.pyo

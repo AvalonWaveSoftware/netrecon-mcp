@@ -1,0 +1,38 @@
+[Unit]
+Description=netrecon-mcp (Hardened read-only network reconnaissance MCP server)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=localhost/netrecon-mcp:0.1.0
+# Optional host-network profile for direct LAN/ARP discovery use cases.
+# Tradeoff: shares the host network namespace instead of an isolated bridge netns;
+# keep MCP_BIND_HOST bound to loopback (or an explicit LAN IP behind host firewall).
+Network=host
+User=10001
+Group=10001
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m
+NoNewPrivileges=true
+DropCapability=ALL
+# Minimal capability ONLY for ICMP ping / raw probe support; never grant CAP_NET_ADMIN or --privileged.
+AddCapability=NET_RAW
+PidsLimit=64
+Memory=256m
+PodmanArgs=--cpus=1
+Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,mode=0400,uid=10001,gid=10001
+Environment=MCP_TRANSPORT=streamable-http
+# Defaults to 127.0.0.1 in Network=host mode to sit behind a local TLS reverse proxy.
+# For direct LAN binding, set an explicit LAN IP (e.g. 192.168.1.10 or fd00::10) and restrict
+# ingress with the host firewall + MCP_ALLOWED_HOSTS.
+# The default bridged deployment uses 0.0.0.0 inside an isolated netns with -p 127.0.0.1:8080:8080.
+Environment=MCP_BIND_HOST=127.0.0.1
+Environment=MCP_BIND_PORT=8080
+Environment=MCP_ALLOWED_HOSTS=127.0.0.1:8080,localhost:8080
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target default.target

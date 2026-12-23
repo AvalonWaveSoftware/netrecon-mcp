@@ -57,7 +57,9 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         try:
             validate_ip_literal(host)
         except TargetValidationError:
-            validate_hostname(host)
+            name = validate_hostname(host)
+            if re.fullmatch(r"[0-9.]+", name) or name.lower().startswith("0x"):
+                raise ValueError
         port_str = env.get("MCP_BIND_PORT", "8080")
         if not re.fullmatch(r"[0-9]+", port_str):
             raise ValueError

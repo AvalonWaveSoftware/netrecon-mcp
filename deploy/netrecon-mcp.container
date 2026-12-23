@@ -1,7 +1,5 @@
 [Unit]
 Description=netrecon-mcp (Hardened read-only network reconnaissance MCP server, bridged)
-After=network-online.target
-Wants=network-online.target
 # These units are mutually exclusive: both bind 127.0.0.1:8080; install only one.
 Conflicts=netrecon-mcp-host.service
 StartLimitIntervalSec=60s
@@ -24,7 +22,8 @@ DropCapability=ALL
 PidsLimit=128
 Memory=256m
 PodmanArgs=--memory-swap=256m --cpus=1 --init
-Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,uid=10001,gid=10001,mode=0400
+Secret=netrecon_token,type=mount,target=/etc/netrecon/token,uid=10001,gid=10001,mode=0400
+Environment=MCP_TOKEN_FILE=/etc/netrecon/token
 Environment=MCP_TRANSPORT=streamable-http
 Environment=MCP_BIND_HOST=0.0.0.0
 Environment=MCP_BIND_PORT=8080

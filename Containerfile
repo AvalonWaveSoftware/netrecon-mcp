@@ -51,6 +51,7 @@ RUN dnf install -y \
     && rm -rf /usr/share/nmap/scripts \
     && groupadd --gid 10001 --system netrecon \
     && useradd --uid 10001 --gid 10001 --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin netrecon \
+    && mkdir -p /etc/netrecon && chmod 0555 /etc/netrecon \
     && mkdir -p /app/src
 
 COPY --chown=0:0 src/netrecon_mcp /app/src/netrecon_mcp

@@ -12,3 +12,4 @@ cosign.key
 *.pem
 *.bundle
 !deploy/cosign.pub
+*.src.rpm

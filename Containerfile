@@ -75,6 +75,7 @@ COPY --chown=0:0 src/netrecon_mcp /app/src/netrecon_mcp
 COPY --chown=0:0 --chmod=0444 LICENSE /app/LICENSE
 COPY --chown=0:0 --chmod=0444 NOTICE /app/licenses/NOTICE
 COPY --chown=0:0 --chmod=0444 SOURCE-POINTERS.txt /app/licenses/SOURCE-POINTERS.txt
+COPY --chown=0:0 --chmod=0444 THIRD-PARTY-LICENSES /app/licenses/THIRD-PARTY-LICENSES
 
 RUN chown -R 0:0 /app \
     && find /app -type d -exec chmod 0555 {} + \

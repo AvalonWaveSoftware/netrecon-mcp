@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""Verify NPSL §3 Fedora SRPM consistency and THIRD-PARTY-LICENSES accuracy.
+
+Standalone Python 3 standard-library verification tool and importable library for
+netrecon-mcp release and compliance checks.
+
+Security controls:
+- Input validation (SI-10 / CWE-345): strict SRPM/NEVRA format validation and
+  exact verbatim distribution notice and RPM inventory checks.
+- Safe file operations (CWE-59 / CWE-732): rejects leaf symlinks and non-regular
+  files via O_NOFOLLOW + fstat before reading or hashing.
+- Safe subprocess execution: invokes /usr/bin/rpm with fixed argv (no shell=True),
+  minimal sanitized environment, and bounded timeout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024  # 16 MiB bound for manifest/license text files
+HASH_CHUNK_BYTES = 65536
+RPM_BIN = Path("/usr/bin/rpm")
+RPM_QUERY_TIMEOUT_SECONDS = 30
+
+# Strict allowlists for RPM NVR / SRPM filename components (Rule 1 / SI-10).
+SRPM_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~^-]*\.src\.rpm$")
+NVR_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~^-]*$")
+NVR_VER_REL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~^]*$")
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+@dataclass(frozen=True)
+class ManifestRow:
+    """One parsed row from 3-column rpm-manifest.txt (NEVRA, SOURCERPM, LICENSE)."""
+
+    nevra: str
+    sourcerpm: str
+    license_expr: str
+
+
+def _read_regular_text_file(path: Path, *, label: str) -> str:
+    """Read a UTF-8 regular file safely without following a leaf symlink (CWE-59)."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError(f"{label} must not be a symlink: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"Unable to open {label} at {path}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} must be a regular file: {path}")
+        if st.st_size > MAX_TEXT_FILE_BYTES:
+            raise ValueError(
+                f"{label} exceeds maximum allowed size ({MAX_TEXT_FILE_BYTES} bytes): {path}"
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_TEXT_FILE_BYTES + 1)
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+    if len(raw) > MAX_TEXT_FILE_BYTES:
+        raise ValueError(
+            f"{label} exceeds maximum allowed size ({MAX_TEXT_FILE_BYTES} bytes): {path}"
+        )
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label} is not valid UTF-8: {path}: {exc}") from exc
+
+
+def _sha256_regular_file(path: Path, *, label: str) -> str:
+    """Compute SHA-256 of a non-empty regular file without following a leaf symlink."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError(f"{label} must not be a symlink: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"Unable to open {label} at {path}: {exc}") from exc
+
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} must be a regular file: {path}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            while True:
+                chunk = handle.read(HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                hasher.update(chunk)
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+    if total_bytes == 0:
+        raise ValueError(f"{label} must not be empty: {path}")
+    return hasher.hexdigest()
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _split_paragraphs(text: str) -> list[str]:
+    """Split text into blank-line-separated paragraphs preserving exact line text."""
+    paragraphs: list[str] = []
+    current: list[str] = []
+    for line in _normalize_newlines(text).split("\n"):
+        if line.strip() == "":
+            if current:
+                paragraphs.append("\n".join(current))
+                current = []
+        else:
+            current.append(line)
+    if current:
+        paragraphs.append("\n".join(current))
+    return paragraphs
+
+
+def parse_rpm_manifest(manifest_path: Path) -> list[ManifestRow]:
+    """Parse 3-column rpm-manifest.txt (NEVRA\\tSOURCERPM\\tLICENSE)."""
+    manifest_path = Path(manifest_path)
+    text = _read_regular_text_file(manifest_path, label="rpm-manifest")
+    lines = _normalize_newlines(text).splitlines()
+    if not lines:
+        raise ValueError(f"rpm-manifest is empty: {manifest_path}")
+
+    rows: list[ManifestRow] = []
+    seen_nevras: set[str] = set()
+    for lineno, line in enumerate(lines, start=1):
+        if not line:
+            raise ValueError(f"{manifest_path}:{lineno}: unexpected blank line in rpm-manifest")
+        parts = line.split("\t")
+        if len(parts) != 3:
+            raise ValueError(
+                f"{manifest_path}:{lineno}: expected 3 tab-separated columns "
+                f"(NEVRA, SOURCERPM, LICENSE), got {len(parts)}"
+            )
+        nevra, sourcerpm, license_expr = parts
+        if not nevra or not sourcerpm or not license_expr:
+            raise ValueError(f"{manifest_path}:{lineno}: empty column in rpm-manifest row")
+        if (
+            CONTROL_CHAR_RE.search(nevra)
+            or CONTROL_CHAR_RE.search(sourcerpm)
+            or CONTROL_CHAR_RE.search(license_expr)
+        ):
+            raise ValueError(
+                f"{manifest_path}:{lineno}: control character found in rpm-manifest row"
+            )
+        if nevra in seen_nevras:
+            raise ValueError(f"{manifest_path}:{lineno}: duplicate NEVRA entry {nevra!r}")
+        seen_nevras.add(nevra)
+        rows.append(ManifestRow(nevra=nevra, sourcerpm=sourcerpm, license_expr=license_expr))
+    return rows
+
+
+def parse_srpm_nvr(srpm_filename: str) -> tuple[str, str, str]:
+    """Validate an SRPM filename and return its (name, version, release) tuple."""
+    if not isinstance(srpm_filename, str) or not srpm_filename:
+        raise ValueError("SRPM filename must be a non-empty string")
+    if (
+        CONTROL_CHAR_RE.search(srpm_filename)
+        or "/" in srpm_filename
+        or "\\" in srpm_filename
+        or ".." in srpm_filename
+        or not SRPM_FILENAME_RE.fullmatch(srpm_filename)
+    ):
+        raise ValueError(f"Invalid SRPM filename: {srpm_filename!r}")
+
+    stem = srpm_filename.removesuffix(".src.rpm")
+    parts = stem.rsplit("-", 2)
+    if len(parts) != 3:
+        raise ValueError(f"Unable to parse NVR from SRPM filename: {srpm_filename!r}")
+    name, version, release = parts
+    if (
+        not NVR_NAME_RE.fullmatch(name)
+        or not NVR_VER_REL_RE.fullmatch(version)
+        or not NVR_VER_REL_RE.fullmatch(release)
+    ):
+        raise ValueError(f"Invalid NVR components in SRPM filename: {srpm_filename!r}")
+    return name, version, release
+
+
+def verify_third_party_licenses(
+    manifest_path: Path,
+    third_party_path: Path,
+    notice_path: Path,
+) -> list[str]:
+    """Verify THIRD-PARTY-LICENSES against NOTICE and rpm-manifest.txt.
+
+    Returns a list of error strings (empty list indicates all checks passed).
+    """
+    errors: list[str] = []
+    manifest_rows = parse_rpm_manifest(Path(manifest_path))
+    manifest_map = {row.nevra: row.license_expr for row in manifest_rows}
+
+    notice_text = _read_regular_text_file(Path(notice_path), label="NOTICE")
+    notice_paragraphs = _split_paragraphs(notice_text)
+    if not notice_paragraphs:
+        errors.append(f"NOTICE file contains no distribution notice paragraph: {notice_path}")
+        expected_notice = ""
+    else:
+        expected_notice = notice_paragraphs[0]
+
+    third_party_text = _read_regular_text_file(
+        Path(third_party_path), label="THIRD-PARTY-LICENSES"
+    )
+    tp_lines = _normalize_newlines(third_party_text).splitlines()
+
+    header_indices = [idx for idx, line in enumerate(tp_lines) if line == "NEVRA\tLICENSE"]
+    if len(header_indices) == 0:
+        errors.append("THIRD-PARTY-LICENSES is missing the 'NEVRA\\tLICENSE' table header.")
+        header_section_text = third_party_text
+        inventory_lines: list[tuple[int, str]] = []
+    else:
+        if len(header_indices) > 1:
+            errors.append(
+                f"THIRD-PARTY-LICENSES contains {len(header_indices)} 'NEVRA\\tLICENSE' headers "
+                "(expected exactly 1)."
+            )
+        header_idx = header_indices[0]
+        header_section_text = "\n".join(tp_lines[:header_idx])
+        inventory_lines = [
+            (lineno, line)
+            for lineno, line in enumerate(tp_lines[header_idx + 1 :], start=header_idx + 2)
+        ]
+
+    if expected_notice:
+        header_paragraphs = _split_paragraphs(header_section_text)
+        if expected_notice not in header_paragraphs:
+            errors.append(
+                "THIRD-PARTY-LICENSES does not contain the exact verbatim distribution notice "
+                "paragraph from NOTICE."
+            )
+
+    if len(header_indices) == 1:
+        third_party_map: dict[str, str] = {}
+        for lineno, line in inventory_lines:
+            if not line:
+                errors.append(
+                    f"THIRD-PARTY-LICENSES:{lineno}: unexpected blank line in RPM inventory."
+                )
+                continue
+            parts = line.split("\t")
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                errors.append(
+                    f"THIRD-PARTY-LICENSES:{lineno}: malformed inventory row "
+                    "(expected 'NEVRA\\tLICENSE')."
+                )
+                continue
+            nevra, license_expr = parts
+            if CONTROL_CHAR_RE.search(nevra) or CONTROL_CHAR_RE.search(license_expr):
+                errors.append(
+                    f"THIRD-PARTY-LICENSES:{lineno}: control character in inventory row."
+                )
+                continue
+            if nevra in third_party_map:
+                errors.append(
+                    f"THIRD-PARTY-LICENSES:{lineno}: duplicate NEVRA entry {nevra!r}."
+                )
+                continue
+            third_party_map[nevra] = license_expr
+
+        manifest_keys = set(manifest_map)
+        tp_keys = set(third_party_map)
+
+        missing = sorted(manifest_keys - tp_keys)
+        extra = sorted(tp_keys - manifest_keys)
+        altered = sorted(
+            nevra
+            for nevra in (manifest_keys & tp_keys)
+            if manifest_map[nevra] != third_party_map[nevra]
+        )
+
+        if missing:
+            errors.append(
+                f"THIRD-PARTY-LICENSES is missing {len(missing)} package(s) from rpm-manifest: "
+                + ", ".join(missing)
+            )
+        if extra:
+            errors.append(
+                f"THIRD-PARTY-LICENSES has {len(extra)} extra package(s) not in rpm-manifest: "
+                + ", ".join(extra)
+            )
+        for nevra in altered:
+            errors.append(
+                f"THIRD-PARTY-LICENSES license mismatch for {nevra}: "
+                f"got {third_party_map[nevra]!r}, expected {manifest_map[nevra]!r}"
+            )
+
+    return errors
+
+
+def get_expected_nmap_srpm(manifest_path: Path) -> str:
+    """Return the single agreed SOURCERPM for all nmap-* rows in rpm-manifest.txt."""
+    manifest_path = Path(manifest_path)
+    rows = parse_rpm_manifest(manifest_path)
+    nmap_rows = [row for row in rows if row.nevra.startswith("nmap-")]
+    if not nmap_rows:
+        raise ValueError(f"No nmap-* package entries found in {manifest_path}")
+
+    srpms = {row.sourcerpm for row in nmap_rows}
+    if len(srpms) != 1:
+        details = ", ".join(f"{row.nevra}->{row.sourcerpm}" for row in nmap_rows)
+        raise ValueError(
+            f"Conflicting SOURCERPM values across nmap-* packages in {manifest_path}: {details}"
+        )
+
+    expected = next(iter(srpms))
+    if expected == "(none)" or not expected:
+        raise ValueError(f"Invalid empty/(none) SOURCERPM for nmap-* packages in {manifest_path}")
+
+    # Validate strict SRPM NVR filename format (Rule 1 / SI-10).
+    parse_srpm_nvr(expected)
+    return expected
+
+
+def verify_srpm_match(
+    manifest_path: Path,
+    *,
+    srpm_name: str | None = None,
+    srpm_file: Path | None = None,
+    image_nmap_srpm: str | None = None,
+) -> dict[str, str]:
+    """Verify nmap SRPM name, image RPM query, and SRPM file/header against rpm-manifest.txt."""
+    manifest_path = Path(manifest_path)
+    expected = get_expected_nmap_srpm(manifest_path)
+    result: dict[str, str] = {
+        "expected_srpm": expected,
+        "manifest": str(manifest_path),
+    }
+
+    if image_nmap_srpm is not None:
+        normalized_image = image_nmap_srpm.rstrip("\r\n")
+        if CONTROL_CHAR_RE.search(normalized_image) or normalized_image != expected:
+            raise ValueError(
+                f"Image nmap SOURCERPM mismatch: got {image_nmap_srpm!r}, expected {expected!r}"
+            )
+        result["image_nmap_srpm"] = normalized_image
+
+    if srpm_name is not None:
+        if CONTROL_CHAR_RE.search(srpm_name) or not srpm_name:
+            raise ValueError(f"Invalid srpm_name value: {srpm_name!r}")
+        base_name = os.path.basename(srpm_name)
+        if base_name != expected:
+            raise ValueError(
+                f"SRPM name mismatch: basename({srpm_name!r})={base_name!r}, "
+                f"expected {expected!r}"
+            )
+        result["srpm_name"] = base_name
+
+    if srpm_file is not None:
+        srpm_path = Path(srpm_file)
+        if srpm_path.is_symlink():
+            raise ValueError(f"SRPM file must not be a symlink: {srpm_path}")
+        if not srpm_path.is_file():
+            raise ValueError(f"SRPM file does not exist or is not a regular file: {srpm_path}")
+        if srpm_path.name != expected:
+            raise ValueError(
+                f"SRPM filename mismatch: got {srpm_path.name!r}, expected {expected!r}"
+            )
+
+        sha256_hex = _sha256_regular_file(srpm_path, label="SRPM file")
+        result["srpm_file"] = str(srpm_path)
+        result["srpm_sha256"] = sha256_hex
+
+        if RPM_BIN.is_file() and os.access(RPM_BIN, os.X_OK):
+            cmd = [
+                "rpm",
+                "-qp",
+                "--qf",
+                "%{NAME}-%{VERSION}-%{RELEASE}.src.rpm",
+                str(srpm_path),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=RPM_QUERY_TIMEOUT_SECONDS,
+                    env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ValueError(
+                    f"Failed to execute rpm header query on {srpm_path}: {exc}"
+                ) from exc
+
+            if proc.returncode != 0:
+                stderr_msg = proc.stderr.strip() or f"exit code {proc.returncode}"
+                raise ValueError(f"RPM header query failed for {srpm_path}: {stderr_msg}")
+
+            header_srpm = proc.stdout.strip()
+            if header_srpm != expected:
+                raise ValueError(
+                    f"RPM header NEVRA mismatch for {srpm_path}: "
+                    f"got {header_srpm!r}, expected {expected!r}"
+                )
+            result["rpm_header_verified"] = "true"
+            result["rpm_header_srpm"] = header_srpm
+        else:
+            result["rpm_header_verified"] = "skipped"
+
+    return result
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Verify THIRD-PARTY-LICENSES consistency with rpm-manifest.txt and NOTICE, "
+            "and verify the matching Fedora nmap SRPM."
+        )
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path("rpm-manifest.txt"),
+        help="Path to 3-column rpm-manifest.txt (default: rpm-manifest.txt)",
+    )
+    parser.add_argument(
+        "--third-party",
+        type=Path,
+        default=Path("THIRD-PARTY-LICENSES"),
+        help="Path to THIRD-PARTY-LICENSES (default: THIRD-PARTY-LICENSES)",
+    )
+    parser.add_argument(
+        "--notice",
+        type=Path,
+        default=Path("NOTICE"),
+        help="Path to NOTICE (default: NOTICE)",
+    )
+    parser.add_argument(
+        "--srpm-name",
+        type=str,
+        default=None,
+        help="Optional SRPM filename or URL/path whose basename must match expected nmap SRPM",
+    )
+    parser.add_argument(
+        "--srpm-file",
+        type=Path,
+        default=None,
+        help="Optional local SRPM file to verify filename, SHA-256, and RPM header NEVRA",
+    )
+    parser.add_argument(
+        "--image-nmap-srpm",
+        type=str,
+        default=None,
+        help="Optional SOURCERPM queried from live image (rpm -q --qf '%%{SOURCERPM}\\n' nmap)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    errors: list[str] = []
+    srpm_summary: dict[str, str] | None = None
+
+    try:
+        errors.extend(
+            verify_third_party_licenses(args.manifest, args.third_party, args.notice)
+        )
+    except (ValueError, OSError) as exc:
+        errors.append(str(exc))
+
+    try:
+        srpm_summary = verify_srpm_match(
+            args.manifest,
+            srpm_name=args.srpm_name,
+            srpm_file=args.srpm_file,
+            image_nmap_srpm=args.image_nmap_srpm,
+        )
+    except (ValueError, OSError) as exc:
+        errors.append(str(exc))
+
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+
+    summary = {
+        "status": "ok",
+        "manifest": str(args.manifest),
+        "third_party": str(args.third_party),
+        "notice": str(args.notice),
+        "licenses_verified": True,
+        "srpm": srpm_summary,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

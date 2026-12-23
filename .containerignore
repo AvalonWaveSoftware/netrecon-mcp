@@ -4,9 +4,12 @@
 .gitignore
 tests
 tests/
+scripts
+scripts/
 deploy
 deploy/
 *.container
+*.src.rpm
 **/__pycache__
 *.pyc
 *.pyo
@@ -35,3 +38,4 @@ Containerfile
 .idea
 *.swp
 *~
+!THIRD-PARTY-LICENSES

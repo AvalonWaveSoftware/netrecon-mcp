@@ -5,12 +5,16 @@
 # - Global permissions are empty (`permissions: {}`); each job requests only the
 #   strictly minimal scopes it requires.
 # - Read-only `build` job builds the linux/amd64 OCI image ONCE, verifies compliance
-#   and hardening invariants, generates an SPDX SBOM, computes SHA-256 digests, and
-#   uploads the OCI archive + SBOM as workflow artifacts.
+#   and hardening invariants, fetches the exact matching Fedora nmap SRPM from Koji
+#   (NPSL §3 corresponding source), verifies licenses + SRPM header NEVRA via
+#   `scripts/verify_srpm_and_licenses.py`, generates an SPDX SBOM, computes SHA-256
+#   digests (including `<srpm>.sha256`), and uploads the OCI archive + SBOM + SRPM +
+#   `<srpm>.sha256` as workflow artifacts.
 # - Narrowly scoped `publish-and-attest` job runs inside the protected `release`
 #   environment (requiring human approval), verifies artifact SHA-256 digests before
-#   pushing to GHCR, attaches SLSA provenance + SPDX SBOM attestations, and signs the
-#   pushed digest with keyless Sigstore OIDC (`cosign sign`).
+#   pushing to GHCR, attaches SLSA provenance + SPDX SBOM attestations, signs the
+#   pushed digest with keyless Sigstore OIDC (`cosign sign`), and attaches both the
+#   verified nmap SRPM and its `.sha256` file as GitHub Release assets.
 # - Separate offline human-held signing: NO private signing key is stored in GitHub
 #   Actions secrets. After keyless signing, the approved key custodian independently
 #   verifies the published digest offline, signs `ghcr.io/avalonwavesoftware/netrecon-mcp@<digest>`
@@ -48,6 +52,9 @@ jobs:
       build-date: ${{ steps.meta.outputs.build_date }}
       archive-sha256: ${{ steps.digests.outputs.archive_sha256 }}
       sbom-sha256: ${{ steps.digests.outputs.sbom_sha256 }}
+      nmap-srpm: ${{ steps.srpm.outputs.nmap_srpm }}
+      srpm-sha256: ${{ steps.digests.outputs.srpm_sha256 }}
+      srpm-sha256-file-sha256: ${{ steps.digests.outputs.srpm_sha256_file_sha256 }}
     steps:
       - name: Checkout approved tag
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -82,13 +89,22 @@ jobs:
             printf 'build_date=%s\n' "${BUILD_DATE}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Ensure Podman is installed
+      - name: Ensure Podman and rpm are installed
         run: |
+          MISSING_PKGS=""
           if ! command -v podman >/dev/null 2>&1; then
+            MISSING_PKGS="${MISSING_PKGS} podman"
+          fi
+          if ! command -v rpm >/dev/null 2>&1; then
+            MISSING_PKGS="${MISSING_PKGS} rpm"
+          fi
+          if [ -n "${MISSING_PKGS}" ]; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends podman
+            # shellcheck disable=SC2086
+            sudo apt-get install -y --no-install-recommends ${MISSING_PKGS}
           fi
           podman --version
+          /usr/bin/rpm --version
 
       - name: Build OCI image once (linux/amd64)
         env:
@@ -135,12 +151,14 @@ jobs:
               /app/licenses/NOTICE \
               /app/licenses/NMAP-LICENSE.txt \
               /app/licenses/SOURCE-POINTERS.txt \
+              /app/licenses/THIRD-PARTY-LICENSES \
               /app/rpm-manifest.txt \
               /app/licenses/rpm-license-files.txt \
               /usr/share/licenses/nmap/LICENSE \
               /usr/share/licenses/nmap-ncat/LICENSE; do
               test -s "$f"
             done
+            test "$(stat -c "%u:%g:%a" /app/licenses/THIRD-PARTY-LICENSES)" = "0:0:444"
             test ! -e /usr/share/nmap/scripts
             test -x /usr/bin/nmap
             test -x /usr/bin/ncat
@@ -183,6 +201,54 @@ jobs:
           PY
           '
 
+      - name: Fetch matching Fedora nmap SRPM and verify licenses & SRPM (NPSL §3)
+        id: srpm
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist
+          IMAGE_NMAP_SRPM="$(podman run --rm --entrypoint /usr/bin/rpm "localhost/netrecon-mcp:${VERSION}" -q --qf '%{SOURCERPM}\n' nmap)"
+          podman run --rm --entrypoint /bin/cat "localhost/netrecon-mcp:${VERSION}" /app/rpm-manifest.txt > dist/image-rpm-manifest.txt
+          test -s dist/image-rpm-manifest.txt
+          diff -u rpm-manifest.txt dist/image-rpm-manifest.txt
+
+          KOJI_URL="$(IMAGE_NMAP_SRPM="${IMAGE_NMAP_SRPM}" python3 - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          from verify_srpm_and_licenses import get_expected_nmap_srpm, parse_srpm_nvr
+
+          image_srpm = os.environ["IMAGE_NMAP_SRPM"].strip()
+          expected = get_expected_nmap_srpm(Path("dist/image-rpm-manifest.txt"))
+          if image_srpm != expected:
+              raise SystemExit(
+                  f"ERROR: Image nmap SRPM {image_srpm!r} does not match manifest SRPM {expected!r}"
+              )
+          name, version, release = parse_srpm_nvr(image_srpm)
+          print(
+              f"https://kojipkgs.fedoraproject.org/packages/{name}/{version}/{release}/src/{image_srpm}"
+          )
+          PY
+          )"
+
+          curl --fail --show-error --silent --location \
+            --proto '=https' --tlsv1.2 \
+            --max-redirs 5 \
+            --retry 3 --retry-delay 5 \
+            --output "dist/${IMAGE_NMAP_SRPM}" \
+            "${KOJI_URL}"
+
+          python3 scripts/verify_srpm_and_licenses.py \
+            --manifest dist/image-rpm-manifest.txt \
+            --third-party THIRD-PARTY-LICENSES \
+            --notice NOTICE \
+            --srpm-file "dist/${IMAGE_NMAP_SRPM}" \
+            --image-nmap-srpm "${IMAGE_NMAP_SRPM}"
+
+          printf 'nmap_srpm=%s\n' "${IMAGE_NMAP_SRPM}" >> "${GITHUB_OUTPUT}"
+
       - name: Save OCI archive
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -201,12 +267,19 @@ jobs:
 
       - name: Compute SHA-256 digests of release artifacts
         id: digests
+        env:
+          NMAP_SRPM: ${{ steps.srpm.outputs.nmap_srpm }}
         run: |
           ARCHIVE_SHA256="$(sha256sum dist/netrecon-mcp-oci.tar | awk '{print $1}')"
           SBOM_SHA256="$(sha256sum dist/netrecon-mcp.spdx.json | awk '{print $1}')"
+          (cd dist && sha256sum "${NMAP_SRPM}" > "${NMAP_SRPM}.sha256")
+          SRPM_SHA256="$(awk '{print $1}' "dist/${NMAP_SRPM}.sha256")"
+          SRPM_SHA256_FILE_SHA256="$(sha256sum "dist/${NMAP_SRPM}.sha256" | awk '{print $1}')"
           {
             printf 'archive_sha256=%s\n' "${ARCHIVE_SHA256}"
             printf 'sbom_sha256=%s\n' "${SBOM_SHA256}"
+            printf 'srpm_sha256=%s\n' "${SRPM_SHA256}"
+            printf 'srpm_sha256_file_sha256=%s\n' "${SRPM_SHA256_FILE_SHA256}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Upload immutable release artifacts
@@ -216,6 +289,8 @@ jobs:
           path: |
             dist/netrecon-mcp-oci.tar
             dist/netrecon-mcp.spdx.json
+            dist/${{ steps.srpm.outputs.nmap_srpm }}
+            dist/${{ steps.srpm.outputs.nmap_srpm }}.sha256
           retention-days: 1
           if-no-files-found: error
 
@@ -228,7 +303,7 @@ jobs:
     environment:
       name: release
     permissions:
-      contents: read
+      contents: write
       packages: write
       id-token: write
       attestations: write
@@ -239,13 +314,23 @@ jobs:
           name: netrecon-mcp-release-bundle
           path: dist
 
-      - name: Verify OCI archive and SBOM SHA-256 digests before push
+      - name: Verify OCI archive, SBOM, and SRPM SHA-256 digests before push
         env:
           EXPECTED_ARCHIVE_SHA256: ${{ needs.build.outputs.archive-sha256 }}
           EXPECTED_SBOM_SHA256: ${{ needs.build.outputs.sbom-sha256 }}
+          NMAP_SRPM: ${{ needs.build.outputs.nmap-srpm }}
+          EXPECTED_SRPM_SHA256: ${{ needs.build.outputs.srpm-sha256 }}
+          EXPECTED_SRPM_SHA256_FILE_SHA256: ${{ needs.build.outputs.srpm-sha256-file-sha256 }}
         run: |
+          if ! printf '%s' "${NMAP_SRPM}" | grep -Eq '^nmap-[A-Za-z0-9._+~^]+-[A-Za-z0-9._+~^]+\.src\.rpm$' || printf '%s' "${NMAP_SRPM}" | grep -Fq '..'; then
+            echo "ERROR: Invalid NMAP_SRPM filename '${NMAP_SRPM}'." >&2
+            exit 1
+          fi
           printf '%s  dist/netrecon-mcp-oci.tar\n' "${EXPECTED_ARCHIVE_SHA256}" | sha256sum -c -
           printf '%s  dist/netrecon-mcp.spdx.json\n' "${EXPECTED_SBOM_SHA256}" | sha256sum -c -
+          printf '%s  dist/%s\n' "${EXPECTED_SRPM_SHA256}" "${NMAP_SRPM}" | sha256sum -c -
+          printf '%s  dist/%s.sha256\n' "${EXPECTED_SRPM_SHA256_FILE_SHA256}" "${NMAP_SRPM}" | sha256sum -c -
+          (cd dist && sha256sum -c "${NMAP_SRPM}.sha256")
 
       - name: Ensure Podman is installed
         run: |
@@ -306,6 +391,48 @@ jobs:
           # review:
           #   cosign sign --key <offline-custodian-cosign.key> "${IMAGE_REPO}@${IMAGE_DIGEST}"
           cosign sign --yes "${IMAGE_REPO}@${IMAGE_DIGEST}"
+
+      - name: Attach verified nmap SRPM and SHA-256 as GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+          NMAP_SRPM: ${{ needs.build.outputs.nmap-srpm }}
+          SRPM_SHA256: ${{ needs.build.outputs.srpm-sha256 }}
+        run: |
+          if [ "${RELEASE_TAG}" != "v${VERSION}" ]; then
+            echo "ERROR: Release tag '${RELEASE_TAG}' does not match expected 'v${VERSION}'." >&2
+            exit 1
+          fi
+          if ! printf '%s' "${NMAP_SRPM}" | grep -Eq '^nmap-[A-Za-z0-9._+~^]+-[A-Za-z0-9._+~^]+\.src\.rpm$' || printf '%s' "${NMAP_SRPM}" | grep -Fq '..'; then
+            echo "ERROR: Invalid NMAP_SRPM filename '${NMAP_SRPM}'." >&2
+            exit 1
+          fi
+          if gh release view "${RELEASE_TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              "dist/${NMAP_SRPM}" \
+              "dist/${NMAP_SRPM}.sha256" \
+              --repo "${GH_REPO}" \
+              --clobber
+          else
+            NOTES="$(cat <<EOF
+          Container image: \`${IMAGE_REPO}:${VERSION}\` (\`${IMAGE_REPO}@${IMAGE_DIGEST}\`)
+
+          NPSL §3 corresponding source (Fedora SRPM):
+          - \`${NMAP_SRPM}\`
+          - \`${NMAP_SRPM}.sha256\` (SHA-256: \`${SRPM_SHA256}\`)
+          EOF
+          )"
+            gh release create "${RELEASE_TAG}" \
+              "dist/${NMAP_SRPM}" \
+              "dist/${NMAP_SRPM}.sha256" \
+              --repo "${GH_REPO}" \
+              --verify-tag \
+              --title "netrecon-mcp ${RELEASE_TAG}" \
+              --notes "${NOTES}"
+          fi
 
       - name: Log out and remove GHCR credentials
         if: always()

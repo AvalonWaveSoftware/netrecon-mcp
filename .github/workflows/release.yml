@@ -419,11 +419,11 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${COSIGN_PRIVATE_KEY:-}" ]; then
-            echo "ERROR: COSIGN_PRIVATE_KEY secret is not configured." >&2
+            echo "ERROR: Required release signing credential is not configured." >&2
             exit 1
           fi
           if [ -z "${COSIGN_PASSWORD:-}" ]; then
-            echo "ERROR: COSIGN_PASSWORD secret is not configured." >&2
+            echo "ERROR: Required release signing credential is not configured." >&2
             exit 1
           fi
           if ! printf '%s' "${IMAGE_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then

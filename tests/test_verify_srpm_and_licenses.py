@@ -1,0 +1,188 @@
+"""Cycle 5 contracts for SRPM verification and image compliance."""
+
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "cycle5_verifier", ROOT / "scripts" / "verify_srpm_and_licenses.py"
+)
+assert SPEC is not None and SPEC.loader is not None
+verifier = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = verifier
+SPEC.loader.exec_module(verifier)
+
+SRPM = "nmap-7.92-11.fc44.src.rpm"
+HEADER = f"1\t(none)\tnmap\t4\t{SRPM}"
+
+
+@pytest.fixture
+def inputs(tmp_path):
+    manifest = tmp_path / "rpm-manifest.txt"
+    manifest.write_text(f"nmap-4:7.92-11.fc44.x86_64\t{SRPM}\tMIT\n")
+    srpm = tmp_path / SRPM
+    srpm.write_bytes(b"nonempty test payload")
+    rpm = tmp_path / "rpm"
+    rpm.write_text("test executable")
+    rpm.chmod(0o700)
+    return manifest, srpm, rpm
+
+
+def rpm_response(header=HEADER, digest_rc=0):
+    def run(argv, **kwargs):
+        if "-K" in argv:
+            stderr = "bad digest" if digest_rc else ""
+            return subprocess.CompletedProcess(argv, digest_rc, "", stderr)
+        # The legacy query asks only for NVR, which remains valid in each fixture.
+        output = header if "%{SOURCEPACKAGE}" in argv[3] else SRPM
+        return subprocess.CompletedProcess(argv, 0, output + "\n", "")
+
+    return run
+
+
+def test_valid_srpm_header_and_digest(inputs):
+    manifest, srpm, rpm = inputs
+    with patch.object(verifier, "RPM_BIN", rpm), patch.object(
+        verifier.subprocess, "run", side_effect=rpm_response()
+    ):
+        result = verifier.verify_srpm_match(manifest, srpm_file=srpm)
+    assert {key: result[key] for key in ("sourcepackage", "sourcerpm", "name", "epoch")} == {
+        "sourcepackage": "1",
+        "sourcerpm": "(none)",
+        "name": "nmap",
+        "epoch": "4",
+    }
+    assert result["digest_check_ok"] is True
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        f"0\t(none)\tnmap\t4\t{SRPM}",
+        f"1\tnmap-7.92-11.fc44.src.rpm\tnmap\t4\t{SRPM}",
+        f"1\t(none)\tnmap\t0\t{SRPM}",
+        f"1\t(none)\tother\t4\t{SRPM}",
+        "1\t(none)\tnmap\t4\tnmap-7.93-11.fc44.src.rpm",
+    ],
+    ids=["binary-sourcepackage", "binary-sourcerpm", "epoch", "name", "nevra"],
+)
+def test_rejects_mismatched_srpm_header(inputs, header):
+    manifest, srpm, rpm = inputs
+    with (
+        patch.object(verifier, "RPM_BIN", rpm),
+        patch.object(verifier.subprocess, "run", side_effect=rpm_response(header)),
+        pytest.raises(ValueError),
+    ):
+        verifier.verify_srpm_match(manifest, srpm_file=srpm)
+
+
+def test_rejects_corrupted_srpm_payload(inputs):
+    manifest, srpm, rpm = inputs
+    with (
+        patch.object(verifier, "RPM_BIN", rpm),
+        patch.object(verifier.subprocess, "run", side_effect=rpm_response(digest_rc=1)),
+        pytest.raises(ValueError),
+    ):
+        verifier.verify_srpm_match(manifest, srpm_file=srpm)
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "not-executable"])
+def test_unavailable_rpm_fails_closed(inputs, tmp_path, missing, capsys):
+    manifest, srpm, rpm = inputs
+    if missing:
+        rpm.unlink()
+    else:
+        rpm.chmod(0o600)
+    notice = tmp_path / "NOTICE"
+    notice.write_text("Distribution notice.\n")
+    licenses = tmp_path / "THIRD-PARTY-LICENSES"
+    licenses.write_text("Distribution notice.\n\nNEVRA\tLICENSE\nnmap-4:7.92-11.fc44.x86_64\tMIT\n")
+    with patch.object(verifier, "RPM_BIN", rpm), patch.object(verifier.subprocess, "run") as run:
+        with pytest.raises(RuntimeError):
+            verifier.verify_srpm_match(manifest, srpm_file=srpm)
+        assert verifier.main([
+            "--manifest", str(manifest), "--third-party", str(licenses),
+            "--notice", str(notice), "--srpm-file", str(srpm),
+        ]) != 0
+    run.assert_not_called()
+    assert "ERROR:" in capsys.readouterr().err
+
+
+def test_rpm_commands_use_absolute_executable_and_option_terminators(inputs):
+    manifest, srpm, rpm = inputs
+    with patch.object(verifier, "RPM_BIN", rpm), patch.object(
+        verifier.subprocess, "run", side_effect=rpm_response()
+    ) as run:
+        verifier.verify_srpm_match(manifest, srpm_file=srpm)
+    commands = [call.args[0] for call in run.call_args_list]
+    assert len(commands) == 2
+    assert "-qp" in commands[0]
+    assert commands[1][1:3] == ["-K", "--nosignature"]
+    for command in commands:
+        assert command[0] == str(rpm)
+        assert command[-2:] == ["--", str(srpm)]
+
+
+@pytest.mark.parametrize("operation", ["read", "hash"])
+def test_regular_file_opens_are_nonblocking_and_nofollow(tmp_path, operation):
+    path = tmp_path / "file"
+    path.write_text("content")
+    original_open = os.open
+    with patch.object(verifier.os, "open", wraps=original_open) as open_mock:
+        if operation == "read":
+            verifier._read_regular_text_file(path, label="test")
+        else:
+            verifier._sha256_regular_file(path, label="test")
+    open_mock.assert_called_once()
+    flags = open_mock.call_args.args[1]
+    assert flags & os.O_ACCMODE == os.O_RDONLY
+    assert flags & os.O_NOFOLLOW == os.O_NOFOLLOW
+    assert flags & os.O_NONBLOCK == os.O_NONBLOCK
+
+
+def test_ci_permissions_and_image_compliance_contract():
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    assert re.search(r"(?m)^permissions:\s*\{\}\s*$", workflow)
+    jobs_match = re.search(r"(?ms)^jobs:\s*\n(.*)\Z", workflow)
+    assert jobs_match
+    jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\s*\n(.*?)(?=^  [\w-]+:|\Z)", jobs_match[1]))
+    assert set(jobs) == {"test-and-lint", "build-and-verify-image"}
+    for job in jobs.values():
+        permissions = re.search(r"(?m)^    permissions:\s*\n((?:^      .*\n)+)", job)
+        assert permissions
+        assert permissions[1].strip() == "contents: read"
+    build = jobs["build-and-verify-image"]
+    assert re.search(
+        r'(?s)for f in .*?/app/licenses/THIRD-PARTY-LICENSES.*?do\s+test -s "\$f"',
+        build,
+    )
+    assert re.search(
+        r"(?m)^\s*podman run .* /app/rpm-manifest\.txt > .*image-rpm-manifest\.txt", build
+    )
+    assert re.search(r"(?m)^\s*diff -u rpm-manifest\.txt .*image-rpm-manifest\.txt", build)
+    assert "scripts/verify_srpm_and_licenses.py" in build
+
+
+def test_container_license_label_matches_manifest_inventory():
+    containerfile = (ROOT / "Containerfile").read_text()
+    match = re.search(r'org\.opencontainers\.image\.licenses="([^"]+)"', containerfile)
+    assert match
+    label = match[1]
+    manifest = ROOT / "rpm-manifest.txt"
+    assert label == verifier.format_oci_licenses_label(manifest)
+    label_tokens = set(label.split(" AND "))
+    manifest_tokens = set()
+    for line in manifest.read_text().splitlines():
+        expression = line.split("\t")[2]
+        manifest_tokens.update(
+            token for token in re.split(r"\s+|[()]", expression)
+            if token and token not in {"AND", "OR", "WITH"}
+        )
+    assert manifest_tokens | {"BSD-3-Clause"} <= label_tokens

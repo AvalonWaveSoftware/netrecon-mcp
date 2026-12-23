@@ -552,6 +552,7 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
     assert env_map.get("MCP_TRANSPORT") == "streamable-http"
     assert env_map.get("MCP_BIND_HOST") == "0.0.0.0"
     assert env_map.get("MCP_BIND_PORT") == "8080"
+    assert env_map.get("MCP_ALLOWED_HOSTS") == "127.0.0.1:8080,localhost:8080"
 
     assert not re.search(r"\b(?:CAP_)?NET_RAW\b", raw_text, flags=re.IGNORECASE), (
         "NR-C2-L3: Bridged Quadlet must not mention NET_RAW anywhere (even commented)"

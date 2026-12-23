@@ -5,7 +5,8 @@ Standalone Python 3 standard-library verification tool and importable library fo
 netrecon-mcp release and compliance checks.
 
 Security controls:
-- Input validation (SI-10 / CWE-345): strict SRPM/NEVRA format validation and
+- Input validation (SI-10 / CWE-20 / CWE-345): strict SRPM/NEVRA format
+  validation, fail-closed SPDX expression parsing/validation (CWE-755), and
   exact verbatim distribution notice and RPM inventory checks.
 - Safe file operations (CWE-59 / CWE-732): rejects leaf symlinks and non-regular
   files via O_NOFOLLOW + fstat before reading or hashing.
@@ -36,6 +37,152 @@ SRPM_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~^-]*\.src\.rpm$")
 NVR_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~^-]*$")
 NVR_VER_REL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~^]*$")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+MAX_SPDX_PAREN_DEPTH = 32
+_SPDX_IDENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+:-]*")
+SPDX_LICENSE_REF_RE = re.compile(
+    r"^(?:DocumentRef-[A-Za-z0-9][A-Za-z0-9.-]*:)?LicenseRef-[A-Za-z0-9][A-Za-z0-9.-]*$"
+)
+
+# Explicit mapping for known legacy/non-canonical Fedora RPM license or exception
+# tokens to canonical SPDX identifiers (CWE-20 / CWE-755: unmapped legacy tokens
+# fail closed with ValueError rather than passing through silently).
+NON_SPDX_TOKEN_MAP: dict[str, str] = {
+    "LGPLv2+": "LGPL-2.0-or-later",
+    "ClassPath-exception-2.0": "Classpath-exception-2.0",
+}
+
+# Documented non-license RPM database metadata tokens excluded from OCI SPDX
+# license expressions (specifically "pubkey" from gpg-pubkey pseudo-packages).
+IGNORED_NON_LICENSE_TOKENS: frozenset[str] = frozenset({"pubkey"})
+
+# Canonical SPDX exception identifiers permitted ONLY on the right-hand side of
+# a "<LicenseID> WITH <ExceptionID>" compound term (never standalone).
+KNOWN_SPDX_EXCEPTIONS: frozenset[str] = frozenset(
+    {
+        "Autoconf-exception-2.0",
+        "Autoconf-exception-3.0",
+        "Autoconf-exception-generic-3.0",
+        "Bison-exception-2.2",
+        "Classpath-exception-2.0",
+        "Font-exception-2.0",
+        "GCC-exception-2.0",
+        "GCC-exception-3.1",
+        "GNU-compiler-exception",
+        "LLVM-Exception",
+        "LLVM-exception",
+        "Libtool-exception",
+        "Swift-exception",
+        "Texinfo-exception",
+    }
+)
+
+# Allowlisted canonical SPDX license identifiers accepted without mapping.
+# Unknown or unmapped legacy RPM tokens fail closed with ValueError (CWE-20/755).
+ALLOWED_SPDX_LICENSE_IDS: frozenset[str] = frozenset(
+    {
+        "0BSD",
+        "AGPL-3.0-only",
+        "AGPL-3.0-or-later",
+        "AMD-newlib",
+        "Apache-1.1",
+        "Apache-2.0",
+        "Artistic-2.0",
+        "BSD-1-Clause",
+        "BSD-2-Clause",
+        "BSD-2-Clause-Darwin",
+        "BSD-2-Clause-FreeBSD",
+        "BSD-2-Clause-Views",
+        "BSD-2-Clause-first-lines",
+        "BSD-3-Clause",
+        "BSD-3-Clause-Clear",
+        "BSD-4-Clause",
+        "BSD-4-Clause-UC",
+        "BSD-Attribution-HPND-disclaimer",
+        "BSD-Source-Code",
+        "BSL-1.0",
+        "Brian-Gladman-2-Clause",
+        "CC-BY-4.0",
+        "CC-BY-SA-4.0",
+        "CC-PDDC",
+        "CC0-1.0",
+        "CDDL-1.0",
+        "CMU-Mach",
+        "CMU-Mach-nodoc",
+        "EPL-1.0",
+        "EPL-2.0",
+        "FSFAP",
+        "FSFUL",
+        "FSFULLR",
+        "FSFULLRWD",
+        "GFDL-1.1-only",
+        "GFDL-1.1-or-later",
+        "GFDL-1.2-only",
+        "GFDL-1.2-or-later",
+        "GFDL-1.3-invariants-or-later",
+        "GFDL-1.3-no-invariants-or-later",
+        "GFDL-1.3-only",
+        "GFDL-1.3-or-later",
+        "GPL-1.0-only",
+        "GPL-1.0-or-later",
+        "GPL-2.0-only",
+        "GPL-2.0-or-later",
+        "GPL-3.0-only",
+        "GPL-3.0-or-later",
+        "HP-1986",
+        "HPND",
+        "HPND-Intel",
+        "HPND-Markus-Kuhn",
+        "HPND-SMC",
+        "HPND-export-US",
+        "HPND-export-US-acknowledgement",
+        "HPND-export-US-modify",
+        "HPND-export2-US",
+        "HPND-merchantability-variant",
+        "ISC",
+        "ISC-Veillard",
+        "Inner-Net-2.0",
+        "LGPL-2.0-only",
+        "LGPL-2.0-or-later",
+        "LGPL-2.1-only",
+        "LGPL-2.1-or-later",
+        "LGPL-3.0-only",
+        "LGPL-3.0-or-later",
+        "Linux-man-pages-copyleft-2-para",
+        "MIT",
+        "MIT-0",
+        "MIT-CMU",
+        "MIT-Modern-Variant",
+        "MIT-open-group",
+        "MPL-1.1",
+        "MPL-2.0",
+        "Martin-Birgmeier",
+        "NTP",
+        "OAR",
+        "OLDAP-2.8",
+        "OPUBL-1.0",
+        "OpenSSL",
+        "OpenVision",
+        "PSF-2.0",
+        "PostgreSQL",
+        "Python-2.0",
+        "Python-2.0.1",
+        "SISSL",
+        "SMLNJ",
+        "SunPro",
+        "Unicode-3.0",
+        "Unicode-DFS-2016",
+        "Unlicense",
+        "Vim",
+        "W3C",
+        "X11",
+        "ZPL-2.1",
+        "Zlib",
+        "blessing",
+        "curl",
+        "dtoa",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -174,21 +321,198 @@ def parse_rpm_manifest(manifest_path: Path) -> list[ManifestRow]:
     return rows
 
 
+def _is_valid_spdx_license_id(token: str) -> bool:
+    """Return True if token is an allowlisted canonical SPDX license ID or LicenseRef."""
+    return token in ALLOWED_SPDX_LICENSE_IDS or bool(SPDX_LICENSE_REF_RE.fullmatch(token))
+
+
+def _tokenize_spdx_expression(expr: str) -> list[tuple[str, str]]:
+    """Tokenize an SPDX expression, failing closed on control or unexpected characters."""
+    if not isinstance(expr, str) or not expr or not expr.strip():
+        raise ValueError("SPDX license expression must be a non-empty string")
+    if CONTROL_CHAR_RE.search(expr):
+        raise ValueError(f"Control character found in SPDX license expression: {expr!r}")
+
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    length = len(expr)
+    while pos < length:
+        ch = expr[pos]
+        if ch == " ":
+            pos += 1
+            continue
+        if ch == "(":
+            tokens.append(("LPAREN", "("))
+            pos += 1
+            continue
+        if ch == ")":
+            tokens.append(("RPAREN", ")"))
+            pos += 1
+            continue
+        match = _SPDX_IDENT_RE.match(expr, pos)
+        if match is None:
+            raise ValueError(
+                f"Unexpected character {ch!r} at offset {pos} in SPDX expression: {expr!r}"
+            )
+        value = match.group(0)
+        if value in {"AND", "OR", "WITH"}:
+            tokens.append((value, value))
+        else:
+            tokens.append(("ID", value))
+        pos = match.end()
+
+    if not tokens:
+        raise ValueError("SPDX license expression contains no tokens")
+    return tokens
+
+
+def _parse_spdx_expression(
+    expr: str, *, allow_manifest_normalization: bool
+) -> list[str]:
+    """Parse and validate an SPDX expression, preserving '<license> WITH <exception>' pairs.
+
+    Enforces fail-closed SPDX 2.x grammar (WITH > AND > OR, balanced parentheses up to
+    MAX_SPDX_PAREN_DEPTH). Never splits on WITH to emit standalone exceptions.
+    """
+    tokens = _tokenize_spdx_expression(expr)
+    index = 0
+    terms: list[str] = []
+
+    def peek() -> tuple[str, str] | None:
+        return tokens[index] if index < len(tokens) else None
+
+    def consume(expected_kind: str) -> str:
+        nonlocal index
+        tok = peek()
+        if tok is None or tok[0] != expected_kind:
+            got = tok[1] if tok is not None else "end of expression"
+            raise ValueError(
+                f"Expected {expected_kind} in SPDX expression {expr!r}, got {got!r}"
+            )
+        index += 1
+        return tok[1]
+
+    def parse_or(depth: int) -> None:
+        nonlocal index
+        parse_and(depth)
+        while (tok := peek()) is not None and tok[0] == "OR":
+            index += 1
+            parse_and(depth)
+
+    def parse_and(depth: int) -> None:
+        nonlocal index
+        parse_atom(depth)
+        while (tok := peek()) is not None and tok[0] == "AND":
+            index += 1
+            parse_atom(depth)
+
+    def parse_atom(depth: int) -> None:
+        nonlocal index
+        tok = peek()
+        if tok is None:
+            raise ValueError(f"Unexpected end of SPDX expression: {expr!r}")
+        if tok[0] == "LPAREN":
+            if depth >= MAX_SPDX_PAREN_DEPTH:
+                raise ValueError(
+                    f"SPDX expression exceeds maximum nesting depth ({MAX_SPDX_PAREN_DEPTH})"
+                )
+            index += 1
+            parse_or(depth + 1)
+            consume("RPAREN")
+            return
+        if tok[0] != "ID":
+            raise ValueError(f"Unexpected token {tok[1]!r} in SPDX expression: {expr!r}")
+
+        raw_license = consume("ID")
+        if (next_tok := peek()) is not None and next_tok[0] == "WITH":
+            index += 1
+            raw_exception = consume("ID")
+            if allow_manifest_normalization:
+                norm_license = NON_SPDX_TOKEN_MAP.get(raw_license, raw_license)
+                norm_exception = NON_SPDX_TOKEN_MAP.get(raw_exception, raw_exception)
+            else:
+                norm_license = raw_license
+                norm_exception = raw_exception
+
+            if norm_license in KNOWN_SPDX_EXCEPTIONS:
+                raise ValueError(
+                    f"SPDX exception cannot appear on left side of WITH: {raw_license!r}"
+                )
+            if not _is_valid_spdx_license_id(norm_license):
+                raise ValueError(
+                    f"Unknown or non-SPDX license token before WITH: {raw_license!r}"
+                )
+            if norm_exception not in KNOWN_SPDX_EXCEPTIONS:
+                raise ValueError(
+                    f"Unknown or non-SPDX exception token after WITH: {raw_exception!r}"
+                )
+            terms.append(f"{norm_license} WITH {norm_exception}")
+            return
+
+        if allow_manifest_normalization and raw_license in IGNORED_NON_LICENSE_TOKENS:
+            return
+
+        norm_license = (
+            NON_SPDX_TOKEN_MAP.get(raw_license, raw_license)
+            if allow_manifest_normalization
+            else raw_license
+        )
+        if norm_license in KNOWN_SPDX_EXCEPTIONS:
+            raise ValueError(
+                f"Standalone SPDX exception without a license: {raw_license!r}"
+            )
+        if not _is_valid_spdx_license_id(norm_license):
+            raise ValueError(f"Unknown or non-SPDX license token: {raw_license!r}")
+        terms.append(norm_license)
+
+    parse_or(0)
+    if index != len(tokens):
+        raise ValueError(
+            f"Unexpected trailing token {tokens[index][1]!r} in SPDX expression: {expr!r}"
+        )
+    return terms
+
+
+def validate_oci_licenses_expression(expr: str) -> list[str]:
+    """Validate an OCI org.opencontainers.image.licenses SPDX expression.
+
+    Rejects standalone SPDX exceptions, non-license metadata tokens (e.g. pubkey),
+    unnormalized legacy tokens, unknown non-SPDX identifiers, and malformed
+    AND/OR/WITH grammar. Returns the validated license terms in expression order.
+    """
+    terms = _parse_spdx_expression(expr, allow_manifest_normalization=False)
+    if not terms:
+        raise ValueError(f"OCI licenses expression contains no license terms: {expr!r}")
+    return terms
+
+
 def extract_spdx_licenses_from_manifest(manifest_path: Path) -> list[str]:
-    """Return sorted unique license and exception tokens, including our own license."""
-    tokens = {"BSD-3-Clause"}
+    """Return sorted unique normalized SPDX license terms, including our own license.
+
+    Each term is either "<LicenseID>" or "<LicenseID> WITH <ExceptionID>".
+    Known legacy tokens are normalized via NON_SPDX_TOKEN_MAP, documented
+    non-license RPM metadata tokens in IGNORED_NON_LICENSE_TOKENS are dropped,
+    and unknown or malformed tokens fail closed with ValueError.
+    """
+    terms: set[str] = {"BSD-3-Clause"}
     for row in parse_rpm_manifest(manifest_path):
-        for token in re.split(r"\s+|[()]", row.license_expr):
-            if token and token not in {"AND", "OR", "WITH"}:
-                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+:-]*", token):
-                    raise ValueError(f"Invalid license token: {token!r}")
-                tokens.add(token)
-    return sorted(tokens)
+        try:
+            row_terms = _parse_spdx_expression(
+                row.license_expr, allow_manifest_normalization=True
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid SPDX license expression for {row.nevra}: {exc}"
+            ) from exc
+        terms.update(row_terms)
+    return sorted(terms)
 
 
 def format_oci_licenses_label(manifest_path: Path) -> str:
-    """Format the complete manifest license token inventory for the OCI label."""
-    return " AND ".join(extract_spdx_licenses_from_manifest(manifest_path))
+    """Format the normalized manifest SPDX license inventory for the OCI label."""
+    expr = " AND ".join(extract_spdx_licenses_from_manifest(manifest_path))
+    validate_oci_licenses_expression(expr)
+    return expr
 
 
 def parse_srpm_nvr(srpm_filename: str) -> tuple[str, str, str]:

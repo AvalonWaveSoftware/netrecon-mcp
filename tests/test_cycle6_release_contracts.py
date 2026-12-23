@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / '.github/workflows/release.yml'
@@ -15,11 +16,7 @@ spec.loader.exec_module(pins)
 
 
 def workflow():
-    # Ruby's bundled Psych parses YAML without adding a Python dependency.
-    result = subprocess.run(['ruby', '-rpsych', '-rjson', '-e',
-                             'puts JSON.generate(Psych.safe_load(File.read(ARGV[0])))', str(WORKFLOW)],
-                            check=True, capture_output=True, text=True)
-    return json.loads(result.stdout)
+    return yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))
 
 
 def named(job, name):

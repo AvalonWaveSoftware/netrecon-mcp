@@ -357,7 +357,10 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "${NMAP_SRPM}" | grep -Eq '^nmap-[A-Za-z0-9._+~^]+-[A-Za-z0-9._+~^]+\.src\.rpm$'
-          ! printf '%s' "${NMAP_SRPM}" | grep -Fq '..'
+          if [[ "${NMAP_SRPM}" == *..* ]]; then
+            echo "ERROR: NMAP_SRPM must not contain '..'." >&2
+            exit 1
+          fi
           printf '%s  dist/netrecon-mcp-oci.tar\n' "${EXPECTED_ARCHIVE_SHA256}" | sha256sum -c -
           printf '%s  dist/netrecon-mcp.spdx.json\n' "${EXPECTED_SBOM_SHA256}" | sha256sum -c -
           printf '%s  dist/%s\n' "${EXPECTED_SRPM_SHA256}" "${NMAP_SRPM}" | sha256sum -c -
@@ -500,7 +503,10 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "${NMAP_SRPM}" | grep -Eq '^nmap-[A-Za-z0-9._+~^]+-[A-Za-z0-9._+~^]+\.src\.rpm$'
-          ! printf '%s' "${NMAP_SRPM}" | grep -Fq '..'
+          if [[ "${NMAP_SRPM}" == *..* ]]; then
+            echo "ERROR: NMAP_SRPM must not contain '..'." >&2
+            exit 1
+          fi
           printf '%s  dist/%s\n' "${EXPECTED_SRPM_SHA256}" "${NMAP_SRPM}" | sha256sum -c -
           printf '%s  dist/%s.sha256\n' "${EXPECTED_SRPM_SHA256_FILE_SHA256}" "${NMAP_SRPM}" | sha256sum -c -
           (cd dist && sha256sum -c "${NMAP_SRPM}.sha256")

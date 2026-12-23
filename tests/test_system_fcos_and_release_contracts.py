@@ -40,24 +40,44 @@ def test_fcos_storage_ownership_modes_and_inline_files():
         "/etc/containers/systemd": "0755",
         "/var/lib/netrecon-mcp": "0755",
         "/var/lib/netrecon-mcp/offline": "0700",
+        "/usr/local/libexec/netrecon": "0755",
     }
     files = {
-        "/etc/containers/policy.json": "deploy/fcos/policy.json",
-        "/etc/containers/registries.d/netrecon-mcp.yaml":
+        "/etc/containers/policy.json": ("deploy/fcos/policy.json", "0644"),
+        "/etc/containers/registries.d/netrecon-mcp.yaml": (
             "deploy/fcos/registries.d/netrecon-mcp.yaml",
-        "/etc/containers/keys/netrecon-mcp-cosign.pub": "deploy/cosign.pub",
-        "/etc/containers/systemd/netrecon-mcp.container": "deploy/netrecon-mcp.container",
+            "0644",
+        ),
+        "/etc/containers/keys/netrecon-mcp-cosign.pub": ("deploy/cosign.pub", "0644"),
+        "/etc/containers/systemd/netrecon-mcp.container": (
+            "deploy/netrecon-mcp.container",
+            "0644",
+        ),
+        "/usr/local/libexec/netrecon/netrecon-pull-verify.sh": (
+            "scripts/netrecon-pull-verify.sh",
+            "0755",
+        ),
+        "/usr/local/libexec/netrecon/netrecon-offline-load.sh": (
+            "scripts/netrecon-offline-load.sh",
+            "0755",
+        ),
+        "/usr/local/libexec/netrecon/netrecon-secret-provision.sh": (
+            "scripts/netrecon-secret-provision.sh",
+            "0755",
+        ),
     }
     directories, file_entries = _storage_entries("directories"), _storage_entries("files")
     assert set(directories) == set(dirs)
     assert set(file_entries) == set(files)
-    for path, entry in list(directories.items()) + list(file_entries.items()):
-        mode = dirs.get(path, "0644")
+    for path, entry in directories.items():
+        assert re.search(rf"(?m)^      mode: {dirs[path]}$", entry)
+        assert re.search(r"(?m)^      user:\n        name: root$", entry)
+        assert re.search(r"(?m)^      group:\n        name: root$", entry)
+    for path, (source, mode) in files.items():
+        entry = file_entries[path]
         assert re.search(rf"(?m)^      mode: {mode}$", entry)
         assert re.search(r"(?m)^      user:\n        name: root$", entry)
         assert re.search(r"(?m)^      group:\n        name: root$", entry)
-    for path, source in files.items():
-        entry = file_entries[path]
         assert re.search(r"(?m)^      overwrite: true$", entry)
         inline = entry.split("        inline: |\n", 1)[1]
         if source != "deploy/cosign.pub":
@@ -178,8 +198,21 @@ def test_shell_helpers_baseline_and_nonroot(script):
     (SCRIPTS[0], [REPO + ":latest"], "Invalid image reference"),
     (SCRIPTS[0], ["ghcr.io/other/netrecon-mcp@sha256:" + "a" * 64], "Invalid image reference"),
     (SCRIPTS[0], [REPO + "@sha256:" + "z" * 64], "Invalid image reference"),
-    (SCRIPTS[1], ["/missing", "$(whoami)", "a" * 64], "Invalid hash or image ID"),
-    (SCRIPTS[1], ["/missing", "a" * 64, "b" * 63 + "; id"], "Invalid hash or image ID"),
+    (
+        SCRIPTS[1],
+        ["/missing", "$(whoami)", "sha256:" + "a" * 64, "b" * 64],
+        "Invalid hash, manifest digest, or image ID",
+    ),
+    (
+        SCRIPTS[1],
+        ["/missing", "a" * 64, "sha256:" + "z" * 64, "b" * 64],
+        "Invalid hash, manifest digest, or image ID",
+    ),
+    (
+        SCRIPTS[1],
+        ["/missing", "a" * 64, "sha256:" + "c" * 64, "b" * 63 + "; id"],
+        "Invalid hash, manifest digest, or image ID",
+    ),
     (SCRIPTS[2], ["token; id"], "Usage:"),
 ])
 def test_shell_helpers_reject_invalid_arguments_after_root_check(script, args, error):

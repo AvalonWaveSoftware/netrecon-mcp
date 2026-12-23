@@ -127,7 +127,9 @@ def test_rpm_commands_use_absolute_executable_and_option_terminators(inputs):
     assert commands[1][1:3] == ["-K", "--nosignature"]
     for command in commands:
         assert command[0] == str(rpm)
-        assert command[-2:] == ["--", str(srpm)]
+        assert command[-2] == "--"
+        assert Path(command[-1]).name == srpm.name
+        assert Path(command[-1]) != srpm
 
 
 @pytest.mark.parametrize("operation", ["read", "hash"])

@@ -5,7 +5,7 @@ import hmac
 import ipaddress
 import json
 import time
-from collections import OrderedDict, deque
+from collections import deque
 from typing import Any
 
 from .config import Config
@@ -18,6 +18,10 @@ def _rate_limit_key(client_host: str) -> str:
     except ValueError:
         return client_host
     if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        if ip.is_loopback:
+            return str(ip)
         return str(ipaddress.IPv6Network((ip, 64), strict=False))
     return client_host
 
@@ -37,7 +41,7 @@ class HttpSecurityMiddleware:
         self.max_auth_keys = max_failed_auth_keys
         self.active = 0
         self.requests: deque[float] = deque()
-        self.failures: OrderedDict[str, deque[float]] = OrderedDict()
+        self.failures: dict[str, deque[float]] = {}
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] == "lifespan":
@@ -64,7 +68,10 @@ class HttpSecurityMiddleware:
         try:
             now = time.monotonic()
             headers = scope.get("headers", [])
-            request_target_size = (len(scope.get("raw_path") or scope.get("path", "").encode("latin-1"))
+            raw_path = scope.get("raw_path")
+            if raw_path is None:
+                raw_path = scope.get("path", "").encode("utf-8", errors="replace")
+            request_target_size = (len(raw_path)
                                    + len(scope.get("query_string") or b""))
             if (len(headers) > 64 or request_target_size + sum(len(k) + len(v) for k, v in headers)
                     > self.max_header_bytes):
@@ -93,15 +100,6 @@ class HttpSecurityMiddleware:
                 await reject(400, "Query string not allowed")
                 return
             key = _rate_limit_key(client_ip)
-            if key not in self.failures and len(self.failures) >= self.max_auth_keys:
-                for existing_key, bucket in list(self.failures.items()):
-                    while bucket and bucket[0] <= now - 60:
-                        bucket.popleft()
-                    if not bucket:
-                        del self.failures[existing_key]
-                if len(self.failures) >= self.max_auth_keys:
-                    await reject(429, "Too many authentication failures", [(b"retry-after", b"10")])
-                    return
             failures = self.failures.get(key, deque())
             while failures and failures[0] <= now - 60:
                 failures.popleft()
@@ -116,9 +114,19 @@ class HttpSecurityMiddleware:
                      and hmac.compare_digest(hashlib.sha256(token_str.encode("latin-1")).digest(),
                                              self.token_digest))
             if not valid:
+                if key not in self.failures and len(self.failures) >= self.max_auth_keys:
+                    for existing_key, bucket in list(self.failures.items()):
+                        while bucket and bucket[0] <= now - 60:
+                            bucket.popleft()
+                        if not bucket:
+                            del self.failures[existing_key]
+                    if len(self.failures) >= self.max_auth_keys:
+                        log_event("rate_limited", client=client_ip, status=429,
+                                  reason="failed_auth_table_full")
+                        await reject(429, "Too many authentication failures", [(b"retry-after", b"10")])
+                        return
                 failures.append(now)
                 self.failures[key] = failures
-                self.failures.move_to_end(key)
                 log_event("auth_failed", client=client_ip, status=401, reason="invalid_credentials")
                 await reject(401, "Unauthorized", [(b"www-authenticate", b"Bearer")])
                 return

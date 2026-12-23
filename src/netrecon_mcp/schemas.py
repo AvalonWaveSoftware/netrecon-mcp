@@ -15,7 +15,7 @@ TOOL_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 TOOL_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object", "properties": {
-        "ok": {"type": "boolean"}, "tool": {"type": "string", "enum": list(TOOL_NAMES)},
+        "ok": {"type": "boolean"}, "tool": {"type": "string", "enum": [*TOOL_NAMES, "unknown"]},
         "exit_code": {"type": ["integer", "null"]}, "stdout": {"type": "string"},
         "stderr": {"type": "string"}, "truncated": {"type": "boolean"},
         "untrusted_output": {"type": "boolean"},

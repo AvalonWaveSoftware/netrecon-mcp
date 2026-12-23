@@ -78,6 +78,6 @@ def run_http(config: Config, token_digest: bytes) -> None:
     app = create_http_app(config, token_digest)
     settings = uvicorn.Config(app, host=config.bind_host, port=config.bind_port,
                               server_header=False, date_header=False, proxy_headers=False,
-                              access_log=False, limit_concurrency=16, http="h11",
+                              access_log=False, limit_concurrency=16, http="h11", ws="none",
                               h11_max_incomplete_event_size=16384, timeout_keep_alive=5)
     uvicorn.Server(settings).run()

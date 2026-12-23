@@ -1,9 +1,11 @@
 """Configuration and secret loading."""
 import hashlib
 import ipaddress
+import math
 import os
 import re
 import stat
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -118,6 +120,8 @@ def load_bearer_token_digest(path: str) -> bytes:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             st = os.fstat(fd)
+            if st.st_uid != os.geteuid():
+                raise ValueError
             if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) & 0o077:
                 raise ValueError
             chunks = bytearray()
@@ -135,6 +139,10 @@ def load_bearer_token_digest(path: str) -> bytes:
             token = token[:-1]
         if (not 43 <= len(token) <= 512 or any(c < 33 or c > 126 for c in token)
                 or len(set(token)) < 12):
+            raise ValueError
+        entropy = -sum((c / len(token)) * math.log2(c / len(token))
+                       for c in Counter(token).values())
+        if entropy < 3.0:
             raise ValueError
         return hashlib.sha256(token).digest()
     except (OSError, ValueError, TypeError) as exc:

@@ -8,9 +8,10 @@ from typing import Any
 from .config import Config
 from .runner import BusyError, CommandTimeoutError, ConcurrencyLimiter, run_command
 from .sanitize import log_event
-from .schemas import InputValidationError, validate_tool_input
+from .schemas import TOOL_NAMES, InputValidationError, validate_tool_input
 from .targets import (TargetDeniedError, TargetResolutionError, TargetValidationError,
-                      resolve_and_pin_target, validate_hostname)
+                      check_ip_allowed, resolve_and_pin_target, validate_hostname,
+                      validate_ip_literal)
 
 
 TOOL_LIMITS: dict[str, tuple[float, int, int]] = {
@@ -26,6 +27,13 @@ _DNS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="netrecon-d
 
 async def _resolve_with_timeout(target: str, allowed_cidrs: Any, resolver: Any,
                                 timeout_s: float) -> str:
+    try:
+        ip = validate_ip_literal(target)
+    except TargetValidationError:
+        pass
+    else:
+        check_ip_allowed(ip, allowed_cidrs)
+        return str(ip)
     loop = asyncio.get_running_loop()
     try:
         return await asyncio.wait_for(
@@ -73,13 +81,14 @@ def build_whois_argv(domain: str, whois_server: str | None = None) -> list[str]:
 
 
 def build_tracepath_argv(address: str) -> list[str]:
-    return ["/usr/bin/tracepath", "-n", "-m", "20", "--", address]
+    return ["/usr/bin/tracepath", "-n", "-m", "12", "--", address]
 
 
 async def execute_tool(tool_name: str, arguments: Any, config: Config,
                        limiter: ConcurrencyLimiter, *, runner: Any = run_command,
                        resolver: Any = None) -> dict[str, Any]:
-    result: dict[str, Any] = {"ok": False, "tool": tool_name, "exit_code": None,
+    safe_tool = tool_name if tool_name in TOOL_NAMES else "unknown"
+    result: dict[str, Any] = {"ok": False, "tool": safe_tool, "exit_code": None,
                               "stdout": "", "stderr": "", "truncated": False,
                               "untrusted_output": True, "error": None}
     try:
@@ -97,7 +106,7 @@ async def execute_tool(tool_name: str, arguments: Any, config: Config,
                 else:
                     argv = build_tracepath_argv(address)
             elif tool_name == "dig_lookup":
-                argv = build_dig_argv(validate_hostname(args["name"]), args["type"])
+                argv = build_dig_argv(validate_hostname(args["name"], allow_underscores=True), args["type"])
             else:
                 whois_server = None
                 if config.whois_server is not None:
@@ -117,7 +126,7 @@ async def execute_tool(tool_name: str, arguments: Any, config: Config,
                 result["ok"] = True
             elif tool_name == "ping" and any(x in (command.stdout + command.stderr).lower()
                                              for x in ("operation not permitted", "cap_net_raw")):
-                result["error"] = {"code": "CAPABILITY_UNAVAILABLE", "message": "ICMP ping is disabled in the hardened default profile (--cap-drop=ALL); re-run with opt-in --cap-add=NET_RAW to enable ping."}
+                result["error"] = {"code": "CAPABILITY_UNAVAILABLE", "message": "ICMP ping is disabled in the hardened bridged default profile (--cap-drop=ALL); use the Network=host profile (with --cap-drop=ALL and host ping_group_range) or bridged opt-in --cap-add=NET_RAW to enable ping."}
             else:
                 result["error"] = {"code": "TOOL_FAILED", "message": "Command failed"}
     except (InputValidationError, TargetValidationError):

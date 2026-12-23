@@ -47,15 +47,18 @@ def validate_ip_literal(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Add
     return ip
 
 
-def validate_hostname(value: str, *, require_domain: bool = False) -> str:
+def validate_hostname(value: str, *, require_domain: bool = False,
+                      allow_underscores: bool = False) -> str:
     if not isinstance(value, str) or not value.isascii() or not value:
         raise TargetValidationError("Invalid hostname")
     name = value.removesuffix(".")
     if not name or len(name) > 253 or len(value) > 254:
         raise TargetValidationError("Invalid hostname")
     labels = name.split(".")
-    if any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", x)
-           for x in labels):
+    label_pattern = (r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
+                     if allow_underscores else
+                     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+    if any(not re.fullmatch(label_pattern, x) for x in labels):
         raise TargetValidationError("Invalid hostname")
     if _is_numeric_ip_like(name):
         raise TargetValidationError("Invalid hostname")
@@ -100,6 +103,8 @@ def check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
         explicitly_allowed = any(address.version == net.version and address in net
                                  for net in allowed_cidrs)
         if not explicitly_allowed and (not address.is_global or address.is_reserved
+                                       or (isinstance(address, ipaddress.IPv6Address)
+                                           and address.is_site_local)
                                        or address.is_loopback or address.is_link_local):
             raise TargetDeniedError("Target address denied")
 
@@ -112,7 +117,7 @@ def resolve_and_pin_target(target: str,
     except TargetValidationError:
         name = validate_hostname(target)
         # Numeric-looking invalid addresses must not be reinterpreted by DNS.
-        if _is_numeric_ip_like(name) or name.lower().startswith("0x"):
+        if _is_numeric_ip_like(name):
             raise TargetValidationError("Invalid target") from None
         try:
             answers = (resolver(name) if resolver is not None else

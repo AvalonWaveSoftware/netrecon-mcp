@@ -1,0 +1,208 @@
+# Third-Party Licenses — netrecon-mcp Container Image
+
+## Distribution Notice
+
+`netrecon-mcp`, including its container image, cannot be shipped as a product or commercial product as is. It is for internal use only unless you purchase a commercial Nmap license (Nmap OEM, https://nmap.org/oem/) from the Nmap project. The container image bundles Fedora's `nmap` package, which carries the Nmap license (`LicenseRef-Nmap`) and does not permit this as is. The `BSD-3-Clause` license covers only `netrecon-mcp`'s own code.
+
+## Bundled Fedora 44 RPM Inventory (Generated from live image rpm -qa)
+
+NEVRA	LICENSE
+alternatives-0:1.33-5.fc44.x86_64	GPL-2.0-only
+audit-libs-0:4.2.2-2.fc44.x86_64	LGPL-2.0-or-later
+authselect-0:1.7.1-1.fc44.x86_64	GPL-3.0-or-later
+authselect-libs-0:1.7.1-1.fc44.x86_64	GPL-3.0-or-later
+bash-0:5.3.9-3.fc44.x86_64	GPL-3.0-or-later
+bind-libs-32:9.18.51^git20261102.973d8646-3.fc44.x86_64	MPL-2.0 AND ISC AND MIT AND BSD-3-Clause AND BSD-2-Clause
+bind-utils-32:9.18.51^git20261102.973d8646-3.fc44.x86_64	MPL-2.0 AND ISC AND MIT AND BSD-3-Clause AND BSD-2-Clause
+bzip2-0:1.0.8-23.fc44.x86_64	BSD-4-Clause
+bzip2-libs-0:1.0.8-23.fc44.x86_64	BSD-4-Clause
+ca-certificates-0:2026.2.92_v9.0.319-2.fc44.noarch	MIT AND GPL-2.0-or-later
+coreutils-0:9.10-5.fc44.x86_64	GPL-3.0-or-later AND GFDL-1.3-no-invariants-or-later AND LGPL-2.1-or-later AND LGPL-3.0-or-later
+coreutils-common-0:9.10-5.fc44.x86_64	GPL-3.0-or-later AND GFDL-1.3-no-invariants-or-later AND LGPL-2.1-or-later AND LGPL-3.0-or-later
+cracklib-0:2.10.3-1.fc44.x86_64	LGPL-2.1-or-later
+crypto-policies-0:20251128-3.git19878fe.fc44.noarch	LGPL-2.1-or-later
+curl-0:8.18.0-17.fc44.x86_64	curl
+cyrus-sasl-lib-0:2.1.28-35.fc44.x86_64	BSD-Attribution-HPND-disclaimer
+dnf5-0:5.4.10.0-1.fc44.x86_64	GPL-2.0-or-later AND LGPL-2.1-or-later AND LGPL-2.0-or-later
+dnf5-plugins-0:5.4.10.0-1.fc44.x86_64	LGPL-2.1-or-later AND GPL-2.0-or-later
+elfutils-default-yama-scope-0:0.197-1.fc44.noarch	GPL-2.0-or-later OR LGPL-3.0-or-later
+elfutils-libelf-0:0.197-1.fc44.x86_64	GPL-2.0-or-later OR LGPL-3.0-or-later
+elfutils-libs-0:0.197-1.fc44.x86_64	GPL-2.0-or-later OR LGPL-3.0-or-later
+expat-0:2.11.0-1.fc44.x86_64	MIT
+fedora-gpg-keys-0:44-2.noarch	MIT
+fedora-release-common-0:44-19.noarch	MIT
+fedora-release-container-0:44-19.noarch	MIT
+fedora-release-identity-container-0:44-19.noarch	MIT
+fedora-repos-0:44-2.noarch	MIT
+file-libs-0:5.48-2.fc44.x86_64	BSD-2-Clause-Darwin AND BSD-2-Clause
+filesystem-0:3.18-52.fc44.x86_64	LicenseRef-Fedora-Public-Domain
+findutils-1:4.10.0-7.fc44.x86_64	GPL-3.0-or-later
+fmt-0:11.2.0-4.fc44.x86_64	MIT
+fstrm-0:0.6.1-14.fc44.x86_64	MIT AND NTP
+gawk-0:5.3.2-3.fc44.x86_64	GPL-3.0-or-later AND GPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause
+gdbm-1:1.23-11.fc44.x86_64	GPL-3.0-or-later
+gdbm-libs-1:1.23-11.fc44.x86_64	GPL-3.0-or-later
+glib2-0:2.88.4-1.fc44.x86_64	LGPL-2.1-or-later
+glibc-0:2.43-10.fc44.x86_64	LGPL-2.1-or-later AND SunPro AND LGPL-2.1-or-later WITH GCC-exception-2.0 AND BSD-3-Clause AND GPL-2.0-or-later AND LGPL-2.1-or-later WITH GNU-compiler-exception AND GPL-2.0-only AND ISC AND LicenseRef-Fedora-Public-Domain AND HPND AND CMU-Mach AND LGPL-2.0-or-later AND Unicode-3.0 AND GFDL-1.1-or-later AND GPL-1.0-or-later AND FSFUL AND MIT AND Inner-Net-2.0 AND X11 AND GPL-2.0-or-later WITH GCC-exception-2.0 AND GFDL-1.3-only AND GFDL-1.1-only AND GPL-3.0-or-later AND GPL-3.0-or-later WITH Autoconf-exception-generic-3.0 AND GPL-3.0-or-later WITH Texinfo-exception
+glibc-common-0:2.43-10.fc44.x86_64	LGPL-2.1-or-later AND SunPro AND LGPL-2.1-or-later WITH GCC-exception-2.0 AND BSD-3-Clause AND GPL-2.0-or-later AND LGPL-2.1-or-later WITH GNU-compiler-exception AND GPL-2.0-only AND ISC AND LicenseRef-Fedora-Public-Domain AND HPND AND CMU-Mach AND LGPL-2.0-or-later AND Unicode-3.0 AND GFDL-1.1-or-later AND GPL-1.0-or-later AND FSFUL AND MIT AND Inner-Net-2.0 AND X11 AND GPL-2.0-or-later WITH GCC-exception-2.0 AND GFDL-1.3-only AND GFDL-1.1-only AND GPL-3.0-or-later AND GPL-3.0-or-later WITH Autoconf-exception-generic-3.0 AND GPL-3.0-or-later WITH Texinfo-exception
+glibc-minimal-langpack-0:2.43-10.fc44.x86_64	LGPL-2.1-or-later AND SunPro AND LGPL-2.1-or-later WITH GCC-exception-2.0 AND BSD-3-Clause AND GPL-2.0-or-later AND LGPL-2.1-or-later WITH GNU-compiler-exception AND GPL-2.0-only AND ISC AND LicenseRef-Fedora-Public-Domain AND HPND AND CMU-Mach AND LGPL-2.0-or-later AND Unicode-3.0 AND GFDL-1.1-or-later AND GPL-1.0-or-later AND FSFUL AND MIT AND Inner-Net-2.0 AND X11 AND GPL-2.0-or-later WITH GCC-exception-2.0 AND GFDL-1.3-only AND GFDL-1.1-only AND GPL-3.0-or-later AND GPL-3.0-or-later WITH Autoconf-exception-generic-3.0 AND GPL-3.0-or-later WITH Texinfo-exception
+gmp-1:6.3.0-5.fc44.x86_64	(LGPL-3.0-or-later OR GPL-2.0-or-later OR (LGPL-3.0-or-later AND GPL-2.0-or-later)) AND GFDL-1.3-invariants-or-later
+gnulib-l10n-0:20241231-2.fc44.noarch	LGPL-2.1-or-later
+gnupg2-0:2.4.9-16.fc44.x86_64	CC0-1.0 AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND (BSD-3-Clause OR LGPL-3.0-or-later OR GPL-2.0-or-later) AND CC-BY-4.0 AND MIT
+gnupg2-dirmngr-0:2.4.9-16.fc44.x86_64	CC0-1.0 AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND (BSD-3-Clause OR LGPL-3.0-or-later OR GPL-2.0-or-later) AND CC-BY-4.0 AND MIT
+gnupg2-gpg-agent-0:2.4.9-16.fc44.x86_64	CC0-1.0 AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND (BSD-3-Clause OR LGPL-3.0-or-later OR GPL-2.0-or-later) AND CC-BY-4.0 AND MIT
+gnupg2-gpgconf-0:2.4.9-16.fc44.x86_64	CC0-1.0 AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND (BSD-3-Clause OR LGPL-3.0-or-later OR GPL-2.0-or-later) AND CC-BY-4.0 AND MIT
+gnupg2-keyboxd-0:2.4.9-16.fc44.x86_64	CC0-1.0 AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND (BSD-3-Clause OR LGPL-3.0-or-later OR GPL-2.0-or-later) AND CC-BY-4.0 AND MIT
+gnupg2-verify-0:2.4.9-16.fc44.x86_64	CC0-1.0 AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND (BSD-3-Clause OR LGPL-3.0-or-later OR GPL-2.0-or-later) AND CC-BY-4.0 AND MIT
+gnutls-0:3.8.14-1.fc44.x86_64	GPL-3.0-or-later AND LGPL-2.1-or-later
+gpg-pubkey-0:36f612dcf27f7d1a48a835e4dbfcf71c6d9f90a6-6786af3b.(none)	pubkey
+grep-0:3.12-3.fc44.x86_64	GPL-3.0-or-later AND LGPL-3.0-or-later AND LGPL-2.1-or-later AND GPL-2.0-or-later AND LGPL-2.0-or-later AND GFDL-1.3-no-invariants-or-later
+gzip-0:1.14-2.fc44.x86_64	GPL-3.0-or-later AND GFDL-1.3-only
+ima-evm-utils-libs-0:1.7-1.fc44.x86_64	LGPL-2.0-or-later
+iputils-0:20250605-2.fc44.x86_64	BSD-4-Clause-UC AND GPL-2.0-or-later
+json-c-0:0.18-8.fc44.x86_64	MIT
+keyutils-libs-0:1.6.3-7.fc44.x86_64	GPL-2.0-or-later AND LGPL-2.1-or-later
+krb5-libs-0:1.22.3-1.fc44.x86_64	Brian-Gladman-2-Clause AND BSD-2-Clause AND (BSD-2-Clause OR GPL-2.0-or-later) AND BSD-2-Clause-first-lines AND BSD-3-Clause AND BSD-4-Clause AND CMU-Mach-nodoc AND FSFULLRWD AND HPND AND HPND-export2-US AND HPND-export-US AND HPND-export-US-acknowledgement AND HPND-export-US-modify AND ISC AND MIT AND MIT-CMU AND OLDAP-2.8 AND OpenVision
+libacl-0:2.4.0-1.fc44.x86_64	LGPL-2.1-or-later
+libarchive-0:3.8.7-1.fc44.x86_64	BSD-2-Clause AND FSFULLR AND GPL-2.0-or-later WITH Libtool-exception AND BSD-3-Clause AND FSFUL
+libassuan-0:2.5.7-5.fc44.x86_64	GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-3.0-or-later
+libattr-0:2.6.0-1.fc44.x86_64	LGPL-2.1-or-later
+libblkid-0:2.41.6-1.fc44.x86_64	LGPL-2.1-or-later
+libbrotli-0:1.2.1-1.fc44.x86_64	MIT
+libcap-0:2.78-1.fc44.x86_64	BSD-3-Clause OR GPL-2.0-only
+libcap-ng-0:1.0-1.fc44.x86_64	LGPL-2.0-or-later
+libcbor-0:0.13.0-2.fc44.x86_64	MIT
+libcom_err-0:1.47.3-4.fc44.x86_64	MIT
+libcurl-0:8.18.0-17.fc44.x86_64	curl
+libdnf5-0:5.4.10.0-1.fc44.x86_64	LGPL-2.1-or-later AND LGPL-2.0-or-later
+libdnf5-cli-0:5.4.10.0-1.fc44.x86_64	GPL-2.0-or-later AND LGPL-2.1-or-later
+libeconf-0:0.7.9-3.fc44.x86_64	MIT
+libevent-0:2.1.13-1.fc44.x86_64	BSD-3-Clause AND ISC AND LicenseRef-Fedora-Public-Domain
+libffi-0:3.5.2-2.fc44.x86_64	MIT AND CC-PDDC AND (GPL-3.0-or-later WITH Texinfo-exception)
+libfido2-0:1.16.0-5.fc44.x86_64	BSD-2-Clause
+libfsverity-0:1.6-4.fc44.x86_64	LicenseRef-Callaway-BSD
+libgcc-0:16.2.1-3.fc44.x86_64	GPL-3.0-or-later AND LGPL-3.0-or-later AND (GPL-3.0-or-later WITH GCC-exception-3.1) AND (GPL-3.0-or-later WITH Texinfo-exception) AND (LGPL-2.1-or-later WITH GCC-exception-2.0) AND (GPL-2.0-or-later WITH GCC-exception-2.0) AND (GPL-2.0-or-later WITH GNU-compiler-exception) AND BSL-1.0 AND GFDL-1.3-or-later AND Linux-man-pages-copyleft-2-para AND SunPro AND BSD-1-Clause AND BSD-2-Clause AND BSD-2-Clause-Views AND BSD-3-Clause AND BSD-4-Clause AND BSD-Source-Code AND Zlib AND MIT AND Apache-2.0 AND (Apache-2.0 WITH LLVM-Exception) AND ZPL-2.1 AND ISC AND LicenseRef-Fedora-Public-Domain AND HP-1986 AND curl AND Martin-Birgmeier AND HPND-Markus-Kuhn AND dtoa AND SMLNJ AND AMD-newlib AND OAR AND HPND-merchantability-variant AND HPND-Intel
+libgcrypt-0:1.12.2-1.fc44.x86_64	BSD-3-Clause AND (BSD-3-Clause OR GPL-2.0-only) AND GPL-2.0-or-later AND LGPL-2.1-or-later AND LGPL-2.0-or-later AND MIT-Modern-Variant
+libgomp-0:16.2.1-3.fc44.x86_64	GPL-3.0-or-later AND LGPL-3.0-or-later AND (GPL-3.0-or-later WITH GCC-exception-3.1) AND (GPL-3.0-or-later WITH Texinfo-exception) AND (LGPL-2.1-or-later WITH GCC-exception-2.0) AND (GPL-2.0-or-later WITH GCC-exception-2.0) AND (GPL-2.0-or-later WITH GNU-compiler-exception) AND BSL-1.0 AND GFDL-1.3-or-later AND Linux-man-pages-copyleft-2-para AND SunPro AND BSD-1-Clause AND BSD-2-Clause AND BSD-2-Clause-Views AND BSD-3-Clause AND BSD-4-Clause AND BSD-Source-Code AND Zlib AND MIT AND Apache-2.0 AND (Apache-2.0 WITH LLVM-Exception) AND ZPL-2.1 AND ISC AND LicenseRef-Fedora-Public-Domain AND HP-1986 AND curl AND Martin-Birgmeier AND HPND-Markus-Kuhn AND dtoa AND SMLNJ AND AMD-newlib AND OAR AND HPND-merchantability-variant AND HPND-Intel
+libgpg-error-0:1.58-2.fc44.x86_64	LGPL-2.1-or-later AND (BSD-3-Clause OR LGPL-2.1-or-later) AND FSFULLR AND GPL-2.0-or-later
+libibverbs-0:61.1^20260812git975bdaf-1.fc44.x86_64	GPL-2.0-only OR BSD-2-Clause AND BSD-3-Clause
+libidn2-0:2.3.8-3.fc44.x86_64	(GPL-2.0-or-later OR LGPL-3.0-or-later) AND GPL-3.0-or-later
+libksba-0:1.6.7-5.fc44.x86_64	GPL-3.0-or-later AND LGPL-2.1-or-later AND (LGPL-3.0-or-later OR GPL-2.0-or-later)
+libmaxminddb-0:1.14.1-1.fc44.x86_64	Apache-2.0 AND BSD-3-Clause
+libmodulemd-0:2.15.4-1.fc44.x86_64	MIT
+libmount-0:2.41.6-1.fc44.x86_64	LGPL-2.1-or-later
+libnghttp2-0:1.68.0-5.fc44.x86_64	MIT
+libnghttp3-0:1.19.0-1.fc44.x86_64	MIT
+libnl3-0:3.12.0-3.fc44.x86_64	LGPL-2.1-only
+libnsl2-0:2.0.1-5.fc44.x86_64	BSD-3-Clause AND LGPL-2.1-or-later
+libpcap-14:1.11.1-1.fc44.x86_64	ISC AND BSD-2-Clause AND BSD-3-Clause AND BSD-4-Clause-UC
+libpsl-0:0.21.5-7.fc44.x86_64	MIT
+libpwquality-0:1.4.5-15.fc44.x86_64	BSD-3-Clause OR GPL-2.0-or-later
+librepo-0:1.22.1-1.fc44.x86_64	LGPL-2.1-or-later
+libselinux-0:3.11-2.fc44.x86_64	LicenseRef-Fedora-Public-Domain
+libsemanage-0:3.11-1.fc44.x86_64	LGPL-2.1-or-later
+libsepol-0:3.11-1.fc44.x86_64	LGPL-2.1-or-later
+libsmartcols-0:2.41.6-1.fc44.x86_64	LGPL-2.1-or-later
+libsolv-0:0.7.41-1.fc44.x86_64	BSD-3-Clause
+libssh-0:0.12.2-1.fc44.x86_64	LGPL-2.1-or-later
+libssh-config-0:0.12.2-1.fc44.noarch	LGPL-2.1-or-later
+libssh2-0:1.11.1-9.fc44.x86_64	BSD-3-Clause
+libstdc++-0:16.2.1-3.fc44.x86_64	GPL-3.0-or-later AND LGPL-3.0-or-later AND (GPL-3.0-or-later WITH GCC-exception-3.1) AND (GPL-3.0-or-later WITH Texinfo-exception) AND (LGPL-2.1-or-later WITH GCC-exception-2.0) AND (GPL-2.0-or-later WITH GCC-exception-2.0) AND (GPL-2.0-or-later WITH GNU-compiler-exception) AND BSL-1.0 AND GFDL-1.3-or-later AND Linux-man-pages-copyleft-2-para AND SunPro AND BSD-1-Clause AND BSD-2-Clause AND BSD-2-Clause-Views AND BSD-3-Clause AND BSD-4-Clause AND BSD-Source-Code AND Zlib AND MIT AND Apache-2.0 AND (Apache-2.0 WITH LLVM-Exception) AND ZPL-2.1 AND ISC AND LicenseRef-Fedora-Public-Domain AND HP-1986 AND curl AND Martin-Birgmeier AND HPND-Markus-Kuhn AND dtoa AND SMLNJ AND AMD-newlib AND OAR AND HPND-merchantability-variant AND HPND-Intel
+libtasn1-0:4.21.0-1.fc44.x86_64	GPL-3.0-or-later AND LGPL-2.1-or-later
+libtirpc-0:1.3.8-0.rc1.fc44.x86_64	SISSL AND BSD-3-Clause
+libtool-ltdl-0:2.5.4-10.fc44.x86_64	LGPLv2+
+libunistring-0:1.1-11.fc44.x86_64	GPL-2.0-or-later OR LGPL-3.0-or-later
+libusb1-0:1.0.30-1.fc44.x86_64	LGPL-2.1-or-later
+libuuid-0:2.41.6-1.fc44.x86_64	BSD-3-Clause
+libuv-1:1.52.1-2.fc44.x86_64	MIT AND CC-BY-4.0 AND ISC AND BSD-2-Clause
+libverto-0:0.3.2-12.fc44.x86_64	MIT
+libxcrypt-0:4.5.2-3.fc44.x86_64	LGPL-2.1-or-later AND BSD-3-Clause AND BSD-2-Clause AND BSD-2-Clause-FreeBSD AND 0BSD AND CC0-1.0 AND LicenseRef-Fedora-Public-Domain
+libxml2-0:2.12.10-6.fc44.x86_64	MIT AND ISC-Veillard AND W3C
+libyaml-0:0.2.5-18.fc44.x86_64	MIT
+libzstd-0:1.6.0-1.fc44.x86_64	BSD-3-Clause OR GPL-2.0-only
+lmdb-libs-0:0.9.34-2.fc44.x86_64	OLDAP-2.8
+lua-libs-0:5.4.8-5.fc44.x86_64	MIT
+lz4-libs-0:1.10.0-4.fc44.x86_64	GPL-2.0-or-later AND BSD-2-Clause
+mpdecimal-0:4.0.1-3.fc44.x86_64	BSD-2-Clause
+mpfr-0:4.2.2-3.fc44.x86_64	LGPL-3.0-or-later
+ncurses-base-0:6.6-1.fc44.noarch	MIT-open-group
+ncurses-libs-0:6.6-1.fc44.x86_64	MIT-open-group
+nettle-0:3.10.1-3.fc44.x86_64	LGPL-3.0-or-later OR GPL-2.0-or-later
+ngtcp2-0:1.22.1-1.fc44.x86_64	MIT
+ngtcp2-crypto-ossl-0:1.22.1-1.fc44.x86_64	MIT
+nmap-4:7.92-11.fc44.x86_64	LicenseRef-Nmap
+nmap-ncat-4:7.92-11.fc44.x86_64	LicenseRef-Nmap
+npth-0:1.8-4.fc44.x86_64	LGPL-2.1-or-later
+openldap-0:2.6.16-1.fc44.x86_64	OLDAP-2.8
+openssl-libs-1:3.5.9-1.fc44.x86_64	Apache-2.0
+p11-kit-0:0.26.6-1.fc44.x86_64	BSD-3-Clause
+p11-kit-trust-0:0.26.6-1.fc44.x86_64	BSD-3-Clause
+pam-0:1.7.2-2.fc44.x86_64	BSD-3-Clause AND GPL-2.0-or-later
+pam-libs-0:1.7.2-2.fc44.x86_64	BSD-3-Clause AND GPL-2.0-or-later
+pcre2-0:10.49-1.fc44.x86_64	BSD-3-Clause AND FSFULLR AND X11 AND GPL-2.0-or-later AND FSFAP AND FSFUL AND GPL-3.0-or-later
+pcre2-syntax-0:10.49-1.fc44.noarch	BSD-3-Clause AND FSFULLR AND X11 AND GPL-2.0-or-later AND FSFAP AND FSFUL AND GPL-3.0-or-later
+popt-0:1.19-10.fc44.x86_64	MIT AND LicenseRef-Fedora-Public-Domain
+protobuf-c-0:1.5.2-2.fc44.x86_64	BSD-2-Clause
+publicsuffix-list-dafsa-0:20261213-1.fc44.noarch	MPL-2.0
+python-pip-wheel-0:26.0.1-3.fc44.noarch	MIT AND Python-2.0.1 AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MPL-2.0 AND (Apache-2.0 OR BSD-2-Clause)
+python3-0:3.14.11-1.fc44.x86_64	Python-2.0.1
+python3-annotated-types-0:0.7.0-9.fc44.noarch	MIT
+python3-anyio-0:4.13.0-2.fc44.noarch	MIT
+python3-attrs-0:25.4.0-2.fc44.noarch	MIT
+python3-certifi-0:2026.01.04-1.fc44.noarch	MPL-2.0
+python3-cffi-0:2.0.0-3.fc44.x86_64	MIT AND PSF-2.0
+python3-click-1:8.3.3-1.fc44.noarch	BSD-3-Clause
+python3-cryptography-0:50.0.0-1.fc44.x86_64	(Apache-2.0 OR BSD-3-Clause) AND PSF-2.0 AND Apache-2.0 AND BSD-3-Clause AND MIT AND (MIT OR Apache-2.0)
+python3-dotenv-0:1.2.2-1.fc44.noarch	BSD-3-Clause
+python3-h11-0:0.16.0-6.fc44.noarch	MIT
+python3-httpcore-0:1.0.9-6.fc44.noarch	BSD-3-Clause
+python3-httpx-0:0.28.1-11.fc44.noarch	BSD-3-Clause
+python3-httpx-sse-0:0.4.3-1.fc44.noarch	MIT
+python3-idna-0:3.18-1.fc44.noarch	BSD-3-Clause
+python3-jsonschema-0:4.23.0-7.fc44.noarch	MIT
+python3-jsonschema-specifications-0:2024.10.1-7.fc44.noarch	MIT
+python3-jwt+crypto-0:2.10.1-3.fc44.noarch	MIT
+python3-jwt-0:2.10.1-3.fc44.noarch	MIT
+python3-libs-0:3.14.11-1.fc44.x86_64	Python-2.0.1 AND MIT AND BSD-3-Clause AND MIT-CMU AND HPND-SMC AND BSD-2-Clause AND dtoa AND Unicode-3.0
+python3-mcp-0:1.26.0-1.fc44.noarch	MIT
+python3-pycparser-0:2.22-8.fc44.noarch	BSD-3-Clause
+python3-pydantic-0:2.12.5-4.fc44.noarch	MIT
+python3-pydantic-core-0:2.41.5-11.fc44.x86_64	(MIT OR Apache-2.0) AND MIT AND Unicode-3.0 AND Unicode-DFS-2016 AND (Apache-2.0 OR BSL-1.0) AND (BSD-2-Clause OR Apache-2.0 OR MIT) AND (Unlicense OR MIT)
+python3-pydantic-settings-0:2.15.0-2.fc44.noarch	MIT
+python3-python-multipart-0:0.0.34-1.fc44.noarch	Apache-2.0
+python3-referencing-0:0.36.2-6.fc44.noarch	MIT
+python3-rpds-py-0:0.29.0-6.fc44.x86_64	MIT AND (MIT OR Apache-2.0)
+python3-sse-starlette-0:3.2.0-1.fc44.noarch	BSD-3-Clause
+python3-starlette-0:0.52.1-2.fc44.noarch	BSD-3-Clause
+python3-typing-extensions-0:4.16.0-4.fc44.noarch	PSF-2.0
+python3-typing-inspection-0:0.4.5-2.fc44.noarch	MIT
+python3-uvicorn-0:0.40.0-1.fc44.noarch	BSD-3-Clause
+rdma-core-common-0:61.1^20260812git975bdaf-1.fc44.noarch	GPL-2.0-only OR BSD-2-Clause AND BSD-3-Clause
+readline-0:8.3-4.fc44.x86_64	GPL-3.0-or-later AND GPL-2.0-or-later AND GFDL-1.3-no-invariants-or-later
+rootfiles-0:9.0-6.fc44.noarch	LicenseRef-Not-Copyrightable
+rpm-0:6.0.2-1.fc44.x86_64	GPL-2.0-or-later
+rpm-build-libs-0:6.0.2-1.fc44.x86_64	GPL-2.0-or-later
+rpm-libs-0:6.0.2-1.fc44.x86_64	GPL-2.0-or-later OR LGPL-2.1-or-later
+rpm-sequoia-0:1.10.3-2.fc44.x86_64	LGPL-2.0-or-later AND Apache-2.0 AND BSD-3-Clause AND BSL-1.0 AND MIT AND Unicode-3.0 AND Unicode-DFS-2016 AND (Apache-2.0 OR MIT) AND (Unlicense OR MIT)
+rpm-sign-libs-0:6.0.2-1.fc44.x86_64	GPL-2.0-or-later
+sdbus-cpp-0:2.2.1-2.fc44.x86_64	LGPL-2.1-only
+sed-0:4.9-7.fc44.x86_64	GPL-3.0-or-later
+setup-0:2.15.0-28.fc44.noarch	LicenseRef-Fedora-Public-Domain
+shadow-utils-2:4.19.5-1.fc44.x86_64	BSD-3-Clause AND GPL-2.0-or-later
+sqlite-libs-0:3.51.2-3.fc44.x86_64	blessing
+sudo-0:1.9.17-11.p2.fc44.x86_64	ISC
+systemd-libs-0:259.10-1.fc44.x86_64	LGPL-2.1-or-later AND MIT
+systemd-standalone-sysusers-0:259.10-1.fc44.x86_64	LGPL-2.1-or-later AND MIT AND GPL-2.0-or-later
+tar-2:1.35-9.fc44.x86_64	GPL-3.0-or-later
+tpm2-tss-0:4.1.7-1.fc44.x86_64	BSD-2-Clause
+tzdata-0:2026f-1.fc44.noarch	LicenseRef-Fedora-Public-Domain AND (GPL-2.0-only WITH ClassPath-exception-2.0)
+util-linux-core-0:2.41.6-1.fc44.x86_64	GPL-2.0-only AND GPL-2.0-or-later AND BSD-2-Clause AND BSD-3-Clause AND BSD-4-Clause-UC AND LicenseRef-Fedora-Public-Domain
+vim-data-2:9.2.1514-1.fc44.noarch	Vim AND LGPL-2.1-or-later AND MIT AND GPL-1.0-only AND (GPL-2.0-only OR Vim) AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND GPL-2.0-or-later AND GPL-3.0-or-later AND OPUBL-1.0 AND Apache-2.0 WITH Swift-exception
+vim-minimal-2:9.2.1514-1.fc44.x86_64	Vim AND LGPL-2.1-or-later AND MIT AND GPL-1.0-only AND (GPL-2.0-only OR Vim) AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND GPL-2.0-or-later AND GPL-3.0-or-later AND OPUBL-1.0 AND Apache-2.0 WITH Swift-exception
+whois-0:5.6.6-1.fc44.x86_64	GPL-2.0-or-later
+whois-nls-0:5.6.6-1.fc44.noarch	GPL-2.0-or-later
+xz-1:5.8.2-2.fc44.x86_64	0BSD AND GPL-2.0-or-later AND LicenseRef-Fedora-Public-Domain
+xz-libs-1:5.8.2-2.fc44.x86_64	0BSD
+zchunk-libs-0:1.5.4-1.fc44.x86_64	BSD-2-Clause AND MIT
+zlib-ng-compat-0:2.3.3-3.fc44.x86_64	Zlib
+zstd-0:1.6.0-1.fc44.x86_64	BSD-3-Clause OR GPL-2.0-only

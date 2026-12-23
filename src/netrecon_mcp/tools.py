@@ -10,24 +10,53 @@ from .targets import (TargetDeniedError, TargetResolutionError, TargetValidation
                       resolve_and_pin_target, validate_hostname)
 
 
+TOOL_LIMITS: dict[str, tuple[float, int, int]] = {
+    "ping": (12.0, 16384, 8192),
+    "nmap_scan": (30.0, 65536, 8192),
+    "dig_lookup": (8.0, 32768, 8192),
+    "whois_lookup": (15.0, 65536, 8192),
+    "tracepath": (30.0, 32768, 8192),
+}
+
+
 def build_ping_argv(address: str) -> list[str]:
-    return ["ping", "-n", "-c", "4", "-W", "2", address]
+    return ["/usr/bin/ping", "-n", "-c", "4", "-W", "2", "--", address]
 
 
 def build_nmap_argv(address: str, ports: Sequence[int]) -> list[str]:
-    return ["nmap", "-n", "-Pn", "-sT", "-p", ",".join(map(str, ports)), "--", address]
+    v6 = ["-6"] if ":" in address else []
+    return [
+        "/usr/bin/nmap",
+        *v6,
+        "-n",
+        "-Pn",
+        "-sT",
+        "--max-retries",
+        "1",
+        "--host-timeout",
+        "25s",
+        "-p",
+        ",".join(str(p) for p in sorted(ports)),
+        "--",
+        address,
+    ]
 
 
 def build_dig_argv(name: str, record_type: str) -> list[str]:
-    return ["dig", "+time=3", "+tries=1", name, record_type]
+    return ["/usr/bin/dig", "+time=2", "+tries=1", "+noall", "+answer", name, record_type]
 
 
 def build_whois_argv(domain: str, whois_server: str | None = None) -> list[str]:
-    return ["whois", *(["-h", whois_server] if whois_server else []), "--", domain]
+    return [
+        "/usr/bin/whois",
+        "--no-recursion",
+        *(["-h", whois_server] if whois_server else []),
+        domain,
+    ]
 
 
 def build_tracepath_argv(address: str) -> list[str]:
-    return ["tracepath", "-n", address]
+    return ["/usr/bin/tracepath", "-n", "-m", "20", "--", address]
 
 
 async def execute_tool(tool_name: str, arguments: Any, config: Config,
@@ -53,8 +82,9 @@ async def execute_tool(tool_name: str, arguments: Any, config: Config,
             else:
                 argv = build_whois_argv(validate_hostname(args["domain"], require_domain=True),
                                         config.whois_server)
-            command = await runner(argv, timeout_s=30.0, max_stdout_bytes=65536,
-                                   max_stderr_bytes=8192)
+            timeout_s, max_stdout_bytes, max_stderr_bytes = TOOL_LIMITS[tool_name]
+            command = await runner(argv, timeout_s=timeout_s, max_stdout_bytes=max_stdout_bytes,
+                                   max_stderr_bytes=max_stderr_bytes)
             result.update(exit_code=command.exit_code, stdout=command.stdout,
                           stderr=command.stderr, truncated=command.truncated)
             if command.exit_code == 0:

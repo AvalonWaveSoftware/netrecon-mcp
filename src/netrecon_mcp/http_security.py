@@ -67,7 +67,7 @@ class HttpSecurityMiddleware:
             if len(hosts) != 1:
                 await reject(400, "Invalid host")
                 return
-            if hosts[0].decode("latin-1") not in self.config.allowed_hosts:
+            if hosts[0].decode("latin-1").lower() not in self.config.allowed_hosts:
                 await reject(403, "Host denied")
                 return
             origins = values(b"origin")

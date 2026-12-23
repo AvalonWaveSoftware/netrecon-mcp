@@ -67,18 +67,24 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         token_file = env.get("MCP_TOKEN_FILE", "/run/secrets/netrecon_token")
         if not token_file or "\x00" in token_file:
             raise ValueError
-        hosts = tuple(env.get("MCP_ALLOWED_HOSTS", "127.0.0.1:8080,localhost:8080").split(","))
-        if not all(_authority(x) for x in hosts):
+        hosts_raw = env.get("MCP_ALLOWED_HOSTS", "127.0.0.1:8080,localhost:8080")
+        hosts = tuple(x.strip().lower() for x in hosts_raw.split(","))
+        if any(not x for x in hosts) or not all(_authority(x) for x in hosts):
             raise ValueError
         origins_raw = env.get("MCP_ALLOWED_ORIGINS", "")
-        origins = tuple(origins_raw.split(",")) if origins_raw else ()
+        origins = tuple(x.strip() for x in origins_raw.split(",")) if origins_raw else ()
+        if any(not origin for origin in origins):
+            raise ValueError
         for origin in origins:
             parsed = urlsplit(origin)
             if (parsed.scheme not in ("http", "https") or not _authority(parsed.netloc)
                     or parsed.path or parsed.query or parsed.fragment):
                 raise ValueError
         cidrs_raw = env.get("MCP_ALLOWED_CIDRS", "")
-        cidrs = tuple(ipaddress.ip_network(x, strict=True) for x in cidrs_raw.split(",")) if cidrs_raw else ()
+        cidr_entries = tuple(x.strip() for x in cidrs_raw.split(",")) if cidrs_raw else ()
+        if any(not x for x in cidr_entries):
+            raise ValueError
+        cidrs = tuple(ipaddress.ip_network(x, strict=True) for x in cidr_entries)
         whois = env.get("MCP_WHOIS_SERVER")
         if whois is not None:
             whois = validate_hostname(whois)

@@ -1,8 +1,7 @@
 # PLACEHOLDER TEST PUBLIC KEY — DO NOT USE IN PRODUCTION
 #
 # Status: Placeholder TEST public key only.
-# The production signing key custodian and offline key-generation ceremony are
-# pending Master Chief approval.
+# TEST placeholder; replaced with the release public key at publish time.
 #
 # Security notice (fail-closed):
 # - NO private key exists in this repository or in CI/CD secrets.

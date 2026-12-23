@@ -10,7 +10,7 @@
 #   `scripts/verify_srpm_and_licenses.py`, generates an SPDX SBOM, computes SHA-256
 #   digests (including `<srpm>.sha256`), and uploads the OCI archive + SBOM + SRPM +
 #   `<srpm>.sha256` as workflow artifacts.
-# - Narrowly scoped `publish-and-attest` job runs strictly on `refs/tags/v*` inside
+# - Release jobs run strictly on `refs/tags/v*` inside
 #   the protected `release` environment (requiring human approval), guards that the
 #   release tag matches semver and is an ancestor of `origin/main`, verifies artifact
 #   SHA-256 digests before pushing to GHCR, attaches SLSA provenance + SPDX SBOM
@@ -296,19 +296,21 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  publish-and-attest:
-    name: Publish to GHCR, Attest, and Dual-Sign
-    needs:
-      - build
+  push-sign-attest-verify:
+    needs: [build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     environment: release
     permissions:
-      contents: write
+      contents: read
       packages: write
       id-token: write
       attestations: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      image-id: ${{ steps.push.outputs.image_id }}
+      offline-sha256: ${{ steps.push.outputs.offline_sha256 }}
     steps:
       - name: Checkout approved release tag
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -323,19 +325,21 @@ jobs:
         run: |
           set -euo pipefail
           TAG_REGEX='^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$'
-          if [[ ! "${GITHUB_REF_VAL}" =~ ${TAG_REGEX} ]]; then
-            echo "ERROR: Ref '${GITHUB_REF_VAL}' does not match allowed release tag format." >&2
-            exit 1
-          fi
           SHA_REGEX='^[0-9a-f]{40}$'
-          if [[ ! "${GITHUB_SHA_VAL}" =~ ${SHA_REGEX} ]]; then
-            echo "ERROR: Commit SHA '${GITHUB_SHA_VAL}' is not a valid 40-character hex SHA." >&2
+          [[ "${GITHUB_REF_VAL}" =~ ${TAG_REGEX} ]]
+          [[ "${GITHUB_SHA_VAL}" =~ ${SHA_REGEX} ]]
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "${GITHUB_SHA_VAL}" origin/main
+
+      - name: Validate release public key
+        run: |
+          set -euo pipefail
+          test -s deploy/cosign.pub
+          if grep -Eiq 'PLACEHOLDER|TEST-PUBLIC-KEY' deploy/cosign.pub; then
+            echo 'ERROR: Release public key is a placeholder.' >&2
             exit 1
           fi
-          if ! { git fetch --no-tags origin main && git merge-base --is-ancestor "${GITHUB_SHA_VAL}" origin/main; }; then
-            echo "ERROR: Commit '${GITHUB_SHA_VAL}' is not verified as an ancestor of origin/main." >&2
-            exit 1
-          fi
+          openssl pkey -pubin -in deploy/cosign.pub -noout
 
       - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -343,7 +347,7 @@ jobs:
           name: netrecon-mcp-release-bundle
           path: dist
 
-      - name: Verify OCI archive, SBOM, and SRPM SHA-256 digests before push
+      - name: Verify release artifact digests
         env:
           EXPECTED_ARCHIVE_SHA256: ${{ needs.build.outputs.archive-sha256 }}
           EXPECTED_SBOM_SHA256: ${{ needs.build.outputs.sbom-sha256 }}
@@ -351,44 +355,77 @@ jobs:
           EXPECTED_SRPM_SHA256: ${{ needs.build.outputs.srpm-sha256 }}
           EXPECTED_SRPM_SHA256_FILE_SHA256: ${{ needs.build.outputs.srpm-sha256-file-sha256 }}
         run: |
-          if ! printf '%s' "${NMAP_SRPM}" | grep -Eq '^nmap-[A-Za-z0-9._+~^]+-[A-Za-z0-9._+~^]+\.src\.rpm$' || printf '%s' "${NMAP_SRPM}" | grep -Fq '..'; then
-            echo "ERROR: Invalid NMAP_SRPM filename '${NMAP_SRPM}'." >&2
-            exit 1
-          fi
+          set -euo pipefail
+          printf '%s' "${NMAP_SRPM}" | grep -Eq '^nmap-[A-Za-z0-9._+~^]+-[A-Za-z0-9._+~^]+\.src\.rpm$'
+          ! printf '%s' "${NMAP_SRPM}" | grep -Fq '..'
           printf '%s  dist/netrecon-mcp-oci.tar\n' "${EXPECTED_ARCHIVE_SHA256}" | sha256sum -c -
           printf '%s  dist/netrecon-mcp.spdx.json\n' "${EXPECTED_SBOM_SHA256}" | sha256sum -c -
           printf '%s  dist/%s\n' "${EXPECTED_SRPM_SHA256}" "${NMAP_SRPM}" | sha256sum -c -
           printf '%s  dist/%s.sha256\n' "${EXPECTED_SRPM_SHA256_FILE_SHA256}" "${NMAP_SRPM}" | sha256sum -c -
           (cd dist && sha256sum -c "${NMAP_SRPM}.sha256")
 
-      - name: Ensure Podman is installed
+      - name: Ensure Podman and Skopeo are installed
         run: |
-          if ! command -v podman >/dev/null 2>&1; then
+          if ! command -v podman >/dev/null 2>&1 || ! command -v skopeo >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends podman
+            sudo apt-get install -y --no-install-recommends podman skopeo
           fi
 
-      - name: Push verified OCI archive to GHCR
+      - name: Push verified image by digest and export offline archive
         id: push
         env:
           VERSION: ${{ needs.build.outputs.version }}
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           mkdir -p "${HOME}/.docker"
           chmod 0700 "${HOME}/.docker"
           printf '%s' "${GHCR_TOKEN}" | podman login --authfile "${HOME}/.docker/config.json" ghcr.io -u "${GHCR_USERNAME}" --password-stdin
-          podman load -i dist/netrecon-mcp-oci.tar
-          podman tag "localhost/netrecon-mcp:${VERSION}" "${IMAGE_REPO}:${VERSION}"
-          podman push --authfile "${HOME}/.docker/config.json" --digestfile=dist/image.digest "${IMAGE_REPO}:${VERSION}"
+          skopeo copy --preserve-digests "oci-archive:dist/netrecon-mcp-oci.tar" "oci:dist/oci-layout:${VERSION}"
+          OCI_DIGEST="$(skopeo inspect --raw "oci:dist/oci-layout:${VERSION}" | sha256sum | awk '{print "sha256:" $1}')"
+          [[ "${OCI_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          skopeo copy --preserve-digests --authfile "${HOME}/.docker/config.json" --digestfile=dist/image.digest "oci:dist/oci-layout:${VERSION}" "docker://${IMAGE_REPO}@${OCI_DIGEST}"
           IMAGE_DIGEST="$(tr -d '[:space:]' < dist/image.digest)"
-          if ! printf '%s' "${IMAGE_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "ERROR: Unexpected pushed digest '${IMAGE_DIGEST}'." >&2
-            exit 1
-          fi
-          printf 'digest=%s\n' "${IMAGE_DIGEST}" >> "${GITHUB_OUTPUT}"
+          test "${IMAGE_DIGEST}" = "${OCI_DIGEST}"
+          skopeo copy --preserve-digests --authfile "${HOME}/.docker/config.json" "docker://${IMAGE_REPO}@${IMAGE_DIGEST}" "oci-archive:dist/netrecon-mcp-offline.ociarchive:${IMAGE_REPO}:${VERSION}"
+          IMAGE_ID="$(skopeo inspect --raw "oci:dist/oci-layout:${VERSION}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"].removeprefix("sha256:"))')"
+          [[ "${IMAGE_ID}" =~ ^[0-9a-f]{64}$ ]]
+          OFFLINE_SHA256="$(sha256sum dist/netrecon-mcp-offline.ociarchive | awk '{print $1}')"
+          printf 'digest=%s\nimage_id=%s\noffline_sha256=%s\n' "${IMAGE_DIGEST}" "${IMAGE_ID}" "${OFFLINE_SHA256}" >> "${GITHUB_OUTPUT}"
 
-      # Pre-push caveat: verify SHA against actions/attest-build-provenance release tag.
+      - name: Upload verified offline archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: netrecon-mcp-offline-archive
+          path: dist/netrecon-mcp-offline.ociarchive
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@3454372f43399081ed03b604cb2d021dabca52bb # v3.8.2
+        with:
+          cosign-release: 'v2.4.3'
+
+      - name: Verify Cosign binary checksum
+        run: |
+          printf '%s  %s\n' 'caaad125acef1cb81d58dcdc454a1e429d09a750d1e9e2b3ed1aed8964454708' "$(command -v cosign)" | sha256sum -c -
+
+      - name: Sign container image with Cosign release key
+        env:
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY "${IMAGE_REPO}@${IMAGE_DIGEST}"
+
+      - name: Sign container image keyless (Sigstore OIDC)
+        env:
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          cosign sign --yes "${IMAGE_REPO}@${IMAGE_DIGEST}"
+
       - name: Attest SLSA build provenance
         uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
@@ -396,73 +433,97 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
-      # Pre-push caveat: verify SHA against actions/attest-sbom release tag
-      # (or migrate to unified actions/attest once verified).
       - name: Attest SPDX SBOM
-        uses: actions/attest-sbom@03beab58f2ec4fb4eb4fb2e53dc01fc7bd5c6c0a # v2.1.0
+        uses: actions/attest-sbom@cbfd0027ae731a5892db25ecd226930d7ffd19eb # v2.1.0
         with:
           subject-name: ${{ env.IMAGE_REPO }}
           subject-digest: ${{ steps.push.outputs.digest }}
           sbom-path: dist/netrecon-mcp.spdx.json
           push-to-registry: true
 
-      # Pre-push caveat: verify SHA against sigstore/cosign-installer release tag.
-      - name: Install Cosign
-        uses: sigstore/cosign-installer@3454372f43399081ed03b604cb2d021dabca52bb # v3.8.2
-
-      - name: Sign container image with Cosign release key
-        env:
-          IMAGE_REPO: ${{ env.IMAGE_REPO }}
-          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
-          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
-          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [ -z "${COSIGN_PRIVATE_KEY:-}" ]; then
-            echo "ERROR: Required release signing credential is not configured." >&2
-            exit 1
-          fi
-          if [ -z "${COSIGN_PASSWORD:-}" ]; then
-            echo "ERROR: Required release signing credential is not configured." >&2
-            exit 1
-          fi
-          if ! printf '%s' "${IMAGE_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "ERROR: Unexpected pushed digest '${IMAGE_DIGEST}'." >&2
-            exit 1
-          fi
-          cosign sign --yes --key env://COSIGN_PRIVATE_KEY "${IMAGE_REPO}@${IMAGE_DIGEST}"
-
-      - name: Sign container image keyless (Sigstore OIDC)
-        env:
-          IMAGE_REPO: ${{ env.IMAGE_REPO }}
-          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
-        run: |
-          set -euo pipefail
-          if ! printf '%s' "${IMAGE_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "ERROR: Unexpected pushed digest '${IMAGE_DIGEST}'." >&2
-            exit 1
-          fi
-          cosign sign --yes "${IMAGE_REPO}@${IMAGE_DIGEST}"
-
       - name: Verify key-based and keyless Cosign signatures
         env:
-          IMAGE_REPO: ${{ env.IMAGE_REPO }}
           IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
-          if [ ! -s deploy/cosign.pub ]; then
-            echo "ERROR: Missing or empty deploy/cosign.pub." >&2
-            exit 1
-          fi
-          if ! printf '%s' "${IMAGE_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "ERROR: Unexpected pushed digest '${IMAGE_DIGEST}'." >&2
-            exit 1
-          fi
           cosign verify --key deploy/cosign.pub "${IMAGE_REPO}@${IMAGE_DIGEST}"
-          cosign verify \
-            --certificate-identity-regexp "^https://github\.com/AvalonWaveSoftware/netrecon-mcp/\.github/workflows/release\.yml@refs/tags/v" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            "${IMAGE_REPO}@${IMAGE_DIGEST}"
+          cosign verify --certificate-identity-regexp '^https://github\.com/AvalonWaveSoftware/netrecon-mcp/\.github/workflows/release\.yml@refs/tags/v' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "${IMAGE_REPO}@${IMAGE_DIGEST}"
+          cosign verify-attestation --type https://slsa.dev/provenance/v1 --certificate-identity-regexp '^https://github\.com/AvalonWaveSoftware/netrecon-mcp/\.github/workflows/release\.yml@refs/tags/v' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "${IMAGE_REPO}@${IMAGE_DIGEST}" >/dev/null
+          cosign verify-attestation --type spdxjson --certificate-identity-regexp '^https://github\.com/AvalonWaveSoftware/netrecon-mcp/\.github/workflows/release\.yml@refs/tags/v' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "${IMAGE_REPO}@${IMAGE_DIGEST}" >/dev/null
+
+      - name: Log out and remove GHCR credentials
+        if: always()
+        run: |
+          podman logout --authfile "${HOME}/.docker/config.json" ghcr.io || true
+          rm -f "${HOME}/.docker/config.json"
+
+  tag-and-release:
+    needs: [build, push-sign-attest-verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout approved release tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard release tag and main ancestry
+        env:
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TAG_REGEX='^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$'
+          SHA_REGEX='^[0-9a-f]{40}$'
+          [[ "${GITHUB_REF_VAL}" =~ ${TAG_REGEX} ]]
+          [[ "${GITHUB_SHA_VAL}" =~ ${SHA_REGEX} ]]
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "${GITHUB_SHA_VAL}" origin/main
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: netrecon-mcp-release-bundle
+          path: dist
+
+      - name: Verify SRPM digests
+        env:
+          NMAP_SRPM: ${{ needs.build.outputs.nmap-srpm }}
+          EXPECTED_SRPM_SHA256: ${{ needs.build.outputs.srpm-sha256 }}
+          EXPECTED_SRPM_SHA256_FILE_SHA256: ${{ needs.build.outputs.srpm-sha256-file-sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${NMAP_SRPM}" | grep -Eq '^nmap-[A-Za-z0-9._+~^]+-[A-Za-z0-9._+~^]+\.src\.rpm$'
+          ! printf '%s' "${NMAP_SRPM}" | grep -Fq '..'
+          printf '%s  dist/%s\n' "${EXPECTED_SRPM_SHA256}" "${NMAP_SRPM}" | sha256sum -c -
+          printf '%s  dist/%s.sha256\n' "${EXPECTED_SRPM_SHA256_FILE_SHA256}" "${NMAP_SRPM}" | sha256sum -c -
+          (cd dist && sha256sum -c "${NMAP_SRPM}.sha256")
+
+      - name: Ensure Skopeo is installed
+        run: |
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+
+      - name: Apply public version tag
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          IMAGE_DIGEST: ${{ needs.push-sign-attest-verify.outputs.digest }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.docker"
+          chmod 0700 "${HOME}/.docker"
+          printf '%s' "${GHCR_TOKEN}" | skopeo login --authfile "${HOME}/.docker/config.json" ghcr.io -u "${GHCR_USERNAME}" --password-stdin
+          skopeo copy --preserve-digests --authfile "${HOME}/.docker/config.json" "docker://${IMAGE_REPO}@${IMAGE_DIGEST}" "docker://${IMAGE_REPO}:${VERSION}"
 
       - name: Attach verified nmap SRPM and SHA-256 as GitHub Release assets
         env:
@@ -470,44 +531,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.build.outputs.version }}
-          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
           NMAP_SRPM: ${{ needs.build.outputs.nmap-srpm }}
-          SRPM_SHA256: ${{ needs.build.outputs.srpm-sha256 }}
         run: |
-          if [ "${RELEASE_TAG}" != "v${VERSION}" ]; then
-            echo "ERROR: Release tag '${RELEASE_TAG}' does not match expected 'v${VERSION}'." >&2
-            exit 1
-          fi
-          if ! printf '%s' "${NMAP_SRPM}" | grep -Eq '^nmap-[A-Za-z0-9._+~^]+-[A-Za-z0-9._+~^]+\.src\.rpm$' || printf '%s' "${NMAP_SRPM}" | grep -Fq '..'; then
-            echo "ERROR: Invalid NMAP_SRPM filename '${NMAP_SRPM}'." >&2
-            exit 1
-          fi
+          set -euo pipefail
+          test "${RELEASE_TAG}" = "v${VERSION}"
           if gh release view "${RELEASE_TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" \
-              "dist/${NMAP_SRPM}" \
-              "dist/${NMAP_SRPM}.sha256" \
-              --repo "${GH_REPO}" \
-              --clobber
+            gh release upload "${RELEASE_TAG}" "dist/${NMAP_SRPM}" "dist/${NMAP_SRPM}.sha256" --repo "${GH_REPO}" --clobber
           else
-            NOTES="$(cat <<EOF
-          Container image: \`${IMAGE_REPO}:${VERSION}\` (\`${IMAGE_REPO}@${IMAGE_DIGEST}\`)
-
-          NPSL §3 corresponding source (Fedora SRPM):
-          - \`${NMAP_SRPM}\`
-          - \`${NMAP_SRPM}.sha256\` (SHA-256: \`${SRPM_SHA256}\`)
-          EOF
-          )"
-            gh release create "${RELEASE_TAG}" \
-              "dist/${NMAP_SRPM}" \
-              "dist/${NMAP_SRPM}.sha256" \
-              --repo "${GH_REPO}" \
-              --verify-tag \
-              --title "netrecon-mcp ${RELEASE_TAG}" \
-              --notes "${NOTES}"
+            gh release create "${RELEASE_TAG}" "dist/${NMAP_SRPM}" "dist/${NMAP_SRPM}.sha256" --repo "${GH_REPO}" --verify-tag --title "netrecon-mcp ${RELEASE_TAG}" --notes 'Verified nmap corresponding source and SHA-256.'
           fi
 
       - name: Log out and remove GHCR credentials
         if: always()
         run: |
-          podman logout --authfile "${HOME}/.docker/config.json" ghcr.io || true
+          skopeo logout --authfile "${HOME}/.docker/config.json" ghcr.io || true
           rm -f "${HOME}/.docker/config.json"

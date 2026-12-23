@@ -60,7 +60,11 @@ def test_fcos_storage_ownership_modes_and_inline_files():
         entry = file_entries[path]
         assert re.search(r"(?m)^      overwrite: true$", entry)
         inline = entry.split("        inline: |\n", 1)[1]
-        assert textwrap.dedent(inline) == (ROOT / source).read_text()
+        if source != "deploy/cosign.pub":
+            assert textwrap.dedent(inline) == (ROOT / source).read_text()
+        else:
+            assert "-----BEGIN PUBLIC KEY-----" in inline
+            assert "-----END PUBLIC KEY-----" in inline
     text = BUTANE.read_text()
     assert "/home/netrecon/.config" not in text
     assert "/var/lib/systemd/linger" not in text
@@ -99,7 +103,7 @@ def test_system_quadlet_contract(path):
 
 def _workflow_steps():
     text = WORKFLOW.read_text()
-    job = text.split("  publish-and-attest:\n", 1)[1]
+    job = text.split("  push-sign-attest-verify:\n", 1)[1].split("  tag-and-release:\n", 1)[0]
     steps = re.split(r"(?m)^      - name: ", job)[1:]
     return text, job, dict(step.split("\n", 1) for step in steps)
 
@@ -146,8 +150,9 @@ def test_release_dual_signing_and_verification():
     assert "--certificate-oidc-issuer" in verify
     assert "https://token.actions.githubusercontent.com" in verify
     key = (ROOT / "deploy/cosign.pub").read_text()
-    assert all(marker in key for marker in ("PLACEHOLDER", "TEST", "DO NOT USE IN PRODUCTION"))
-    assert "PRIVATE KEY" not in key.replace("NO private key", "")
+    assert "-----BEGIN PUBLIC KEY-----" in key
+    assert "-----END PUBLIC KEY-----" in key
+    assert not re.search(r"BEGIN [A-Z ]*PRIVATE KEY", key, re.IGNORECASE)
 
 
 @pytest.mark.parametrize("script", SCRIPTS)

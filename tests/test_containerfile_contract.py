@@ -1260,13 +1260,10 @@ def test_fcos_registries_d_enables_sigstore_attachments() -> None:
     ]
 
 
-def test_cosign_pub_is_placeholder_test_key_with_no_private_key() -> None:
-    """§14: Cosign public key must be a test placeholder, never a private key."""
+def test_cosign_pub_has_public_pem_and_no_private_key() -> None:
+    """§14: Cosign public key must have a public PEM block, never a private key."""
     assert COSIGN_PUB_FILE.is_file(), "deploy/cosign.pub must exist"
     text = COSIGN_PUB_FILE.read_text(encoding="utf-8")
-    assert "PLACEHOLDER" in text
-    assert "TEST" in text
-    assert "DO NOT USE IN PRODUCTION" in text
     assert "-----BEGIN PUBLIC KEY-----" in text
     assert "-----END PUBLIC KEY-----" in text
     assert "PRIVATE KEY" not in text

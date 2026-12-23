@@ -94,6 +94,14 @@ def _make_testable_offline_script(
             "check_file /etc/containers/policy.json",
             ": # policy file check bypassed for unit test",
         ),
+        (
+            "image_lockfile=/run/lock/netrecon-image.lock",
+            f'image_lockfile="{tmp_path / "netrecon-image.lock"}"',
+        ),
+        (
+            'check_ancestors "$image_lockfile"',
+            ": # image lock ancestor check bypassed under /tmp",
+        ),
     ]
     for old, new in replacements:
         assert old in script_text, f"Expected snippet missing from script: {old}"

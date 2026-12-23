@@ -2,7 +2,7 @@
 # Invoke as root with a clean environment, e.g.: env -i /usr/local/libexec/netrecon/netrecon-offline-load.sh ... (or sudo with env_reset).
 set -euo pipefail
 umask 077
-unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE XDG_CONFIG_HOME XDG_DATA_HOME REGISTRY_AUTH_FILE
+unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE CONTAINERS_REGISTRIES_CONF CONTAINERS_STORAGE_CONF STORAGE_DRIVER STORAGE_OPTS REGISTRY_AUTH_FILE TMPDIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR CONTAINER_HOST CONTAINER_CONNECTION CONTAINER_SSHKEY
 export HOME="/root" PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL="C" IFS=$' \t\n'
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -45,9 +45,11 @@ expected_id="$(normalize_sha256 "$expected_id_arg")" || fail "Invalid hash, mani
 offline_dir=/var/lib/netrecon-mcp/offline
 archive="$offline_dir/netrecon-mcp.ociarchive"
 lockfile="$offline_dir/.netrecon-offline-load.lock"
+image_lockfile=/run/lock/netrecon-image.lock
 [[ "$source_path" == /* && ! -L "$source_path" && -f "$source_path" && -r "$source_path" ]] || fail "Invalid staging archive"
 [[ "$source_path" != "$archive" && ! "$source_path" -ef "$archive" ]] || fail "Staging archive is the destination"
 [[ "$source_path" != "$lockfile" && ! "$source_path" -ef "$lockfile" ]] || fail "Staging archive is the lockfile"
+[[ "$source_path" != "$image_lockfile" && ! "$source_path" -ef "$image_lockfile" ]] || fail "Staging archive is the image store lockfile"
 check_ancestors "$archive"
 [[ "$(stat -c '%u:%g:%a' -- "$offline_dir")" == 0:0:700 ]] || fail "Offline directory must be root-owned and mode 0700"
 check_file /etc/containers/policy.json
@@ -58,9 +60,13 @@ fi
 exec 9>"$lockfile"
 flock -n 9 || fail "Offline load lock is already held"
 tmp=''
+loaded_unverified=0
 cleanup() {
     local status=$? failed=0
     trap - EXIT
+    if [[ "${loaded_unverified:-0}" == 1 ]]; then
+        cleanup_newly_loaded_images || true
+    fi
     if [[ -n "$tmp" ]]; then rm -f -- "$tmp" || failed=1; fi
     rm -f -- "$archive" || failed=1
     if (( failed )); then
@@ -69,7 +75,15 @@ cleanup() {
     fi
     exit "$status"
 }
+on_signal() {
+    local sig="$1"
+    trap - INT TERM HUP
+    exit $((128 + sig))
+}
 trap cleanup EXIT
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+trap 'on_signal 1' HUP
 tmp="$(mktemp -- "$offline_dir/.netrecon-mcp.XXXXXXXX")" || fail "Cannot create staging file"
 cat -- "$source_path" > "$tmp"
 actual_hash="$(sha256sum -- "$tmp")"; actual_hash="${actual_hash%% *}"
@@ -79,6 +93,13 @@ tmp=''
 archive_manifest_digest="$(skopeo inspect --raw --policy /etc/containers/policy.json "oci-archive:$archive" | sha256sum)" || fail "Archive manifest inspection failed"
 archive_manifest_digest="${archive_manifest_digest%% *}"
 [[ "$archive_manifest_digest" == "$expected_digest" ]] || fail "Archive manifest digest mismatch"
+check_ancestors "$image_lockfile"
+[[ ! -L "$image_lockfile" ]] || fail "Untrusted image store lockfile"
+if [[ -e "$image_lockfile" ]]; then
+    [[ -f "$image_lockfile" ]] || fail "Untrusted image store lockfile"
+fi
+exec 8>"$image_lockfile"
+flock -w 30 8 || fail "Timed out waiting for image store lock"
 declare -A preexisting_ids=()
 preexisting_output="$(podman images --no-trunc -q)" || fail "Cannot list existing images"
 while IFS= read -r existing_id; do
@@ -126,10 +147,13 @@ cleanup_newly_loaded_images() {
 fail_after_load() {
     local msg="$1"
     if ! cleanup_newly_loaded_images; then
+        loaded_unverified=0
         fail "$msg (image cleanup also failed)"
     fi
+    loaded_unverified=0
     fail "$msg"
 }
+loaded_unverified=1
 if ! load_output="$(podman load --signature-policy /etc/containers/policy.json -i "$archive")"; then
     fail_after_load "Image load failed"
 fi
@@ -187,4 +211,5 @@ fi
 if [[ "$resolved_id" != "$expected_id" || "$verified_expected_id" != 1 ]]; then
     fail_after_load "Pinned GHCR manifest digest resolved to unexpected image ID"
 fi
+loaded_unverified=0
 printf 'Verified manifest digest: sha256:%s\nVerified image ID: sha256:%s\n' "$expected_digest" "$expected_id"

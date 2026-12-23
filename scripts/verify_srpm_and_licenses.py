@@ -658,13 +658,15 @@ def verify_third_party_licenses(
     manifest_path: Path,
     third_party_path: Path,
     notice_path: Path,
+    manifest_rows: list[ManifestRow] | None = None,
 ) -> list[str]:
     """Verify THIRD-PARTY-LICENSES against NOTICE and rpm-manifest.txt.
 
     Returns a list of error strings (empty list indicates all checks passed).
     """
     errors: list[str] = []
-    manifest_rows = parse_rpm_manifest(Path(manifest_path))
+    if manifest_rows is None:
+        manifest_rows = parse_rpm_manifest(Path(manifest_path))
     manifest_map = {row.nevra: row.license_expr for row in manifest_rows}
 
     notice_text = _read_regular_text_file(Path(notice_path), label="NOTICE")
@@ -814,22 +816,36 @@ def _snapshot_srpm_to_private(srpm_path: Path, private_path: Path) -> str:
             dest_fd = os.open(
                 private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
             )
-            dest_file = os.fdopen(dest_fd, "wb")
-            dest_fd = None
-            with dest_file:
-                digest = hashlib.sha256()
-                total_bytes = 0
-                while True:
-                    chunk = src_file.read(HASH_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    total_bytes += len(chunk)
-                    if total_bytes > MAX_SRPM_BYTES:
-                        raise ValueError(
-                            f"SRPM exceeds maximum allowed size of {MAX_SRPM_BYTES} bytes"
-                        )
-                    dest_file.write(chunk)
-                    digest.update(chunk)
+            try:
+                dest_file = os.fdopen(dest_fd, "wb")
+                dest_fd = None
+                with dest_file:
+                    digest = hashlib.sha256()
+                    total_bytes = 0
+                    while True:
+                        chunk = src_file.read(HASH_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_SRPM_BYTES:
+                            raise ValueError(
+                                f"SRPM exceeds maximum allowed size of {MAX_SRPM_BYTES} bytes"
+                            )
+                        dest_file.write(chunk)
+                        digest.update(chunk)
+            except BaseException:
+                try:
+                    if dest_fd is not None:
+                        try:
+                            os.close(dest_fd)
+                        finally:
+                            dest_fd = None
+                finally:
+                    try:
+                        os.unlink(private_path)
+                    except FileNotFoundError:
+                        pass
+                raise
     finally:
         try:
             if dest_fd is not None:
@@ -847,10 +863,12 @@ def verify_srpm_match(
     srpm_name: str | None = None,
     srpm_file: Path | None = None,
     image_nmap_srpm: str | None = None,
+    manifest_rows: list[ManifestRow] | None = None,
 ) -> dict[str, str | bool]:
     """Verify nmap SRPM name, image RPM query, and SRPM file/header against rpm-manifest.txt."""
     manifest_path = Path(manifest_path)
-    manifest_rows = parse_rpm_manifest(manifest_path)
+    if manifest_rows is None:
+        manifest_rows = parse_rpm_manifest(manifest_path)
     expected = _expected_nmap_srpm_from_rows(manifest_rows, manifest_path)
     result: dict[str, str | bool] = {
         "expected_srpm": expected,
@@ -997,23 +1015,36 @@ def main(argv: list[str] | None = None) -> int:
 
     errors: list[str] = []
     srpm_summary: dict[str, str | bool] | None = None
+    manifest_rows: list[ManifestRow] | None = None
 
     try:
-        errors.extend(
-            verify_third_party_licenses(args.manifest, args.third_party, args.notice)
-        )
+        manifest_rows = parse_rpm_manifest(args.manifest)
     except (ValueError, OSError) as exc:
         errors.append(str(exc))
 
-    try:
-        srpm_summary = verify_srpm_match(
-            args.manifest,
-            srpm_name=args.srpm_name,
-            srpm_file=args.srpm_file,
-            image_nmap_srpm=args.image_nmap_srpm,
-        )
-    except (ValueError, OSError, RuntimeError) as exc:
-        errors.append(str(exc))
+    if manifest_rows is not None:
+        try:
+            errors.extend(
+                verify_third_party_licenses(
+                    args.manifest,
+                    args.third_party,
+                    args.notice,
+                    manifest_rows=manifest_rows,
+                )
+            )
+        except (ValueError, OSError) as exc:
+            errors.append(str(exc))
+
+        try:
+            srpm_summary = verify_srpm_match(
+                args.manifest,
+                srpm_name=args.srpm_name,
+                srpm_file=args.srpm_file,
+                image_nmap_srpm=args.image_nmap_srpm,
+                manifest_rows=manifest_rows,
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            errors.append(str(exc))
 
     if errors:
         for err in errors:

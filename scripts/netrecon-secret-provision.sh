@@ -2,7 +2,7 @@
 # Invoke as root with a clean environment, e.g.: env -i /usr/local/libexec/netrecon/netrecon-secret-provision.sh ... (or sudo with env_reset).
 set -euo pipefail
 umask 077
-unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE XDG_CONFIG_HOME XDG_DATA_HOME REGISTRY_AUTH_FILE
+unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE CONTAINERS_REGISTRIES_CONF CONTAINERS_STORAGE_CONF STORAGE_DRIVER STORAGE_OPTS REGISTRY_AUTH_FILE TMPDIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR CONTAINER_HOST CONTAINER_CONNECTION CONTAINER_SSHKEY
 export HOME="/root" PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL="C" IFS=$' \t\n'
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -39,8 +39,25 @@ if [[ -n "$file" ]]; then
 else
     exec 3<&0
 fi
+tmp=''
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -n "$tmp" ]]; then
+        rm -f -- "$tmp" || status=1
+    fi
+    exit "$status"
+}
+on_signal() {
+    local sig="$1"
+    trap - INT TERM HUP
+    exit $((128 + sig))
+}
+trap cleanup EXIT
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+trap 'on_signal 1' HUP
 tmp="$(mktemp -- /tmp/netrecon-secret.XXXXXXXX)" || fail "Cannot create temporary file"
-trap 'rm -f -- "$tmp"' EXIT
 head -c 4097 <&3 > "$tmp"
 exec 3<&-
 size="$(wc -c < "$tmp")"

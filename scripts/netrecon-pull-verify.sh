@@ -2,10 +2,14 @@
 # Invoke as root with a clean environment, e.g.: env -i /usr/local/libexec/netrecon/netrecon-pull-verify.sh ... (or sudo with env_reset).
 set -euo pipefail
 umask 077
-unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE XDG_CONFIG_HOME XDG_DATA_HOME REGISTRY_AUTH_FILE
+unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE CONTAINERS_REGISTRIES_CONF CONTAINERS_STORAGE_CONF STORAGE_DRIVER STORAGE_OPTS REGISTRY_AUTH_FILE TMPDIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR CONTAINER_HOST CONTAINER_CONNECTION CONTAINER_SSHKEY
 export HOME="/root" PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL="C" IFS=$' \t\n'
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+normalize_sha256() {
+    [[ "$#" == 1 && "$1" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || return 1
+    printf '%s\n' "${1#sha256:}"
+}
 check_ancestors() {
     local path="$1" dir metadata uid gid mode
     [[ "$path" == /* && "$path" != *'/../'* && "$path" != */.. && "$path" != *'/./'* && "$path" != */. ]] || fail "Invalid path"
@@ -37,8 +41,20 @@ IMAGE_REF="$1"
 check_file /etc/containers/policy.json
 check_file /etc/containers/registries.d/netrecon-mcp.yaml
 check_file /etc/containers/keys/netrecon-mcp-cosign.pub
+image_lockfile=/run/lock/netrecon-image.lock
+check_ancestors "$image_lockfile"
+[[ ! -L "$image_lockfile" ]] || fail "Untrusted image store lockfile"
+if [[ -e "$image_lockfile" ]]; then
+    [[ -f "$image_lockfile" ]] || fail "Untrusted image store lockfile"
+fi
+exec 8>"$image_lockfile"
+flock -w 30 8 || fail "Timed out waiting for image store lock"
 podman pull --signature-policy /etc/containers/policy.json -- "$IMAGE_REF"
 inspection="$(podman image inspect --format '{{.Digest}} {{.Id}}' -- "$IMAGE_REF")" || fail "Image inspection failed"
+[[ "$inspection" != *$'\n'* ]] || fail "Image digest or ID verification failed"
 read -r digest image_id extra <<< "$inspection"
-[[ "$digest" == "${IMAGE_REF##*@}" && "$image_id" =~ ^sha256:[0-9a-f]{64}$ && -z "${extra:-}" ]] || fail "Image digest or ID verification failed"
-printf 'Verified digest: %s\nImage ID: %s\n' "$digest" "$image_id"
+expected_digest="${IMAGE_REF##*@sha256:}"
+norm_digest="$(normalize_sha256 "${digest:-}")" || fail "Image digest or ID verification failed"
+norm_image_id="$(normalize_sha256 "${image_id:-}")" || fail "Image digest or ID verification failed"
+[[ "$norm_digest" == "$expected_digest" && -z "${extra:-}" ]] || fail "Image digest or ID verification failed"
+printf 'Verified digest: sha256:%s\nImage ID: sha256:%s\n' "$norm_digest" "$norm_image_id"

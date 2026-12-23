@@ -97,12 +97,16 @@ jobs:
 
       - name: Verify OCI image labels
         run: |
-          podman image inspect localhost/netrecon-mcp:ci | python3 - <<'PY'
+          INSPECT_JSON="$(mktemp)"
+          trap 'rm -f "${INSPECT_JSON}"' EXIT
+          podman image inspect localhost/netrecon-mcp:ci > "${INSPECT_JSON}"
+          python3 - "${INSPECT_JSON}" <<'PY'
           import json
           import os
           import sys
 
-          data = json.load(sys.stdin)
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
           assert len(data) == 1, f"Expected 1 inspected image, got {len(data)}"
           labels = data[0]["Config"]["Labels"] or {}
 

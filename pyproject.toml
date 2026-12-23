@@ -7,7 +7,7 @@ name = "netrecon-mcp"
 version = "0.1.0"
 license = "BSD-3-Clause"
 requires-python = ">=3.12"
-dependencies = ["mcp>=1.26.0", "uvicorn>=0.30"]
+dependencies = ["mcp>=1.26.0,<2", "uvicorn>=0.30"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.8", "PyYAML==6.0.3"]

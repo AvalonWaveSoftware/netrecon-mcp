@@ -33,7 +33,7 @@ def test_release_and_ci_contracts():
     assert 'push-sign-attest-verify' in release['jobs']['tag-and-release']['needs']
     assert 'actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0' in release_text
     project = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']
-    assert project['dependencies'] == ['mcp>=1.26.0', 'uvicorn>=0.30']
+    assert project['dependencies'] == ['mcp>=1.26.0,<2', 'uvicorn>=0.30']
     assert 'PyYAML==6.0.3' in project['optional-dependencies']['dev']
     ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
     steps = ci['jobs']['test-and-lint']['steps']

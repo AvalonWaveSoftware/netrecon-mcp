@@ -1,0 +1,421 @@
+"""Schema validation, command/flag injection defense, argv templates, and ping capability tests (V-01..V-04, V-37)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from typing import Any
+
+import pytest
+
+from netrecon_mcp.config import load_config
+from netrecon_mcp.runner import CommandResult, CommandTimeoutError, ConcurrencyLimiter
+from netrecon_mcp.schemas import (
+    DIG_RECORD_TYPES,
+    ERROR_CODES,
+    TOOL_INPUT_SCHEMAS,
+    TOOL_NAMES,
+    TOOL_OUTPUT_SCHEMA,
+    InputValidationError,
+    validate_tool_input,
+)
+from netrecon_mcp.tools import (
+    build_dig_argv,
+    build_nmap_argv,
+    build_ping_argv,
+    build_tracepath_argv,
+    build_whois_argv,
+    execute_tool,
+)
+
+
+def _target_key(tool_name: str) -> str:
+    props = TOOL_INPUT_SCHEMAS[tool_name]["properties"]
+    for key, spec in props.items():
+        if spec.get("type") == "string" and "enum" not in spec:
+            return key
+    raise AssertionError(f"No string target field found for {tool_name}: {props}")
+
+
+def _dig_type_key() -> str:
+    props = TOOL_INPUT_SCHEMAS["dig_lookup"]["properties"]
+    for key, spec in props.items():
+        if "enum" in spec:
+            return key
+    raise AssertionError(f"No enum record type field found in dig_lookup: {props}")
+
+
+def _valid_args(tool_name: str, target_value: str | None = None) -> dict[str, Any]:
+    tkey = _target_key(tool_name)
+    if tool_name == "ping":
+        return {tkey: target_value if target_value is not None else "93.184.216.34"}
+    if tool_name == "nmap_scan":
+        return {
+            tkey: target_value if target_value is not None else "93.184.216.34",
+            "ports": [80, 443],
+        }
+    if tool_name == "dig_lookup":
+        return {
+            tkey: target_value if target_value is not None else "example.com",
+            _dig_type_key(): "A",
+        }
+    if tool_name == "whois_lookup":
+        return {tkey: target_value if target_value is not None else "example.com"}
+    if tool_name == "tracepath":
+        return {tkey: target_value if target_value is not None else "93.184.216.34"}
+    raise AssertionError(f"Unexpected tool: {tool_name}")
+
+
+def test_schema_constants_and_strict_bounds() -> None:
+    assert TOOL_NAMES == ("ping", "nmap_scan", "dig_lookup", "whois_lookup", "tracepath")
+    assert ERROR_CODES == (
+        "INVALID_INPUT",
+        "TARGET_DENIED",
+        "RESOLUTION_FAILED",
+        "CAPABILITY_UNAVAILABLE",
+        "BUSY",
+        "TIMEOUT",
+        "TOOL_FAILED",
+        "INTERNAL_ERROR",
+    )
+    assert DIG_RECORD_TYPES == (
+        "A",
+        "AAAA",
+        "CNAME",
+        "MX",
+        "NS",
+        "PTR",
+        "SOA",
+        "TXT",
+        "CAA",
+        "SRV",
+    )
+    assert set(TOOL_INPUT_SCHEMAS.keys()) == set(TOOL_NAMES)
+
+    for tool_name, schema in TOOL_INPUT_SCHEMAS.items():
+        assert schema.get("type") == "object"
+        assert schema.get("additionalProperties") is False
+        tkey = _target_key(tool_name)
+        tprop = schema["properties"][tkey]
+        assert tprop["minLength"] == 1
+        assert tprop["maxLength"] == 253
+
+    ports_prop = TOOL_INPUT_SCHEMAS["nmap_scan"]["properties"]["ports"]
+    assert ports_prop["type"] == "array"
+    assert ports_prop["minItems"] == 1
+    assert ports_prop["maxItems"] == 20
+    assert ports_prop["uniqueItems"] is True
+    assert ports_prop["items"]["type"] == "integer"
+    assert ports_prop["items"]["minimum"] == 1
+    assert ports_prop["items"]["maximum"] == 65535
+
+    dig_type_prop = TOOL_INPUT_SCHEMAS["dig_lookup"]["properties"][_dig_type_key()]
+    assert tuple(dig_type_prop["enum"]) == DIG_RECORD_TYPES
+
+    expected_output_fields = {
+        "ok",
+        "tool",
+        "exit_code",
+        "stdout",
+        "stderr",
+        "truncated",
+        "untrusted_output",
+        "error",
+    }
+    assert expected_output_fields.issubset(set(TOOL_OUTPUT_SCHEMA["properties"].keys()))
+
+
+@pytest.mark.parametrize("tool_name", TOOL_NAMES)
+def test_validate_tool_input_rejects_extra_properties_and_bad_shapes(
+    tool_name: str,
+) -> None:
+    with pytest.raises(InputValidationError):
+        validate_tool_input("nonexistent_tool", {})
+
+    for bad_shape in (None, [], "string", 42, True):
+        with pytest.raises(InputValidationError):
+            validate_tool_input(tool_name, bad_shape)
+
+    with pytest.raises(InputValidationError):
+        validate_tool_input(tool_name, {})
+
+    args_with_extra = _valid_args(tool_name)
+    args_with_extra["unexpected_field"] = "injected"
+    with pytest.raises(InputValidationError):
+        validate_tool_input(tool_name, args_with_extra)
+
+    tkey = _target_key(tool_name)
+    for bad_len in ("", "a" * 254):
+        bad_args = _valid_args(tool_name, bad_len)
+        with pytest.raises(InputValidationError):
+            validate_tool_input(tool_name, bad_args)
+
+    non_str_args = _valid_args(tool_name)
+    non_str_args[tkey] = 12345
+    with pytest.raises(InputValidationError):
+        validate_tool_input(tool_name, non_str_args)
+
+
+@pytest.mark.parametrize(
+    "bad_ports",
+    [
+        [],
+        [True],
+        [False],
+        [80, True],
+        [0],
+        [-1],
+        [65536],
+        [80, 443, 80],
+        list(range(1, 22)),
+        ["80"],
+        [80.0],
+        "80,443",
+    ],
+)
+def test_validate_nmap_ports_rejects_invalid_values(bad_ports: Any) -> None:
+    args = _valid_args("nmap_scan")
+    args["ports"] = bad_ports
+    with pytest.raises(InputValidationError):
+        validate_tool_input("nmap_scan", args)
+
+
+def test_validate_nmap_ports_accepts_20_unique_ports() -> None:
+    args = _valid_args("nmap_scan")
+    args["ports"] = list(range(1, 21))
+    validated = validate_tool_input("nmap_scan", args)
+    assert validated["ports"] == list(range(1, 21))
+
+
+@pytest.mark.parametrize("bad_rr", ["AXFR", "IXFR", "ANY", "a", "", "HINFO", 1])
+def test_validate_dig_rejects_disallowed_record_types(bad_rr: Any) -> None:
+    args = _valid_args("dig_lookup")
+    args[_dig_type_key()] = bad_rr
+    with pytest.raises(InputValidationError):
+        validate_tool_input("dig_lookup", args)
+
+
+@pytest.mark.parametrize("rr", DIG_RECORD_TYPES)
+def test_validate_dig_accepts_all_allowlisted_record_types(rr: str) -> None:
+    args = _valid_args("dig_lookup")
+    args[_dig_type_key()] = rr
+    validated = validate_tool_input("dig_lookup", args)
+    assert validated[_dig_type_key()] == rr
+
+
+INJECTION_PAYLOADS = [
+    "example.com; id",
+    "example.com && whoami",
+    "example.com | cat /etc/passwd",
+    "$(id)",
+    "`id`",
+    "example.com\nid",
+    "93.184.216.34;id",
+    "example.com > /tmp/out",
+    "example.com\x00.evil",
+]
+
+FLAG_INJECTION_PAYLOADS = [
+    "-c",
+    "--help",
+    "-h",
+    "+trace",
+    "@1.1.1.1",
+    "-oN=/tmp/pwn",
+    "--script=vuln",
+    "-6",
+    "--",
+]
+
+
+@pytest.mark.parametrize("tool_name", TOOL_NAMES)
+@pytest.mark.parametrize("payload", INJECTION_PAYLOADS + FLAG_INJECTION_PAYLOADS)
+def test_execute_tool_rejects_command_and_flag_injection(
+    tool_name: str, payload: str
+) -> None:
+    """V-01, V-02: Command and flag injection payloads fail with INVALID_INPUT and never execute."""
+    cfg = load_config({})
+    limiter = ConcurrencyLimiter()
+    runner_called = False
+
+    async def spy_runner(*args: Any, **kwargs: Any) -> CommandResult:
+        nonlocal runner_called
+        runner_called = True
+        return CommandResult(exit_code=0, stdout="", stderr="", truncated=False)
+
+    def spy_resolver(host: str) -> list[str]:
+        return ["93.184.216.34"]
+
+    res = asyncio.run(
+        execute_tool(
+            tool_name,
+            _valid_args(tool_name, payload),
+            cfg,
+            limiter,
+            runner=spy_runner,
+            resolver=spy_resolver,
+        )
+    )
+    assert runner_called is False
+    assert res["ok"] is False
+    assert res["tool"] == tool_name
+    assert res["untrusted_output"] is True
+    assert res["error"] is not None
+    assert res["error"]["code"] == "INVALID_INPUT"
+
+
+def test_fixed_argv_templates() -> None:
+    """V-03: Verify fixed argv templates use absolute binaries and safe bounded flags."""
+    ping_v4 = build_ping_argv("93.184.216.34")
+    assert os.path.isabs(ping_v4[0]) and os.path.basename(ping_v4[0]) == "ping"
+    assert "-n" in ping_v4
+    assert "-c" in ping_v4
+    assert ping_v4[-1] == "93.184.216.34"
+    assert not any(tok in ("sh", "bash", "-c;") for tok in ping_v4)
+
+    ping_v6 = build_ping_argv("2606:2800:220:1:248:1893:25c8:1946")
+    assert ping_v6[-1] == "2606:2800:220:1:248:1893:25c8:1946"
+
+    nmap_v4 = build_nmap_argv("93.184.216.34", [80, 443])
+    assert os.path.isabs(nmap_v4[0]) and os.path.basename(nmap_v4[0]) == "nmap"
+    assert "-sT" in nmap_v4
+    assert "-Pn" in nmap_v4
+    assert "-n" in nmap_v4
+    assert "80,443" in nmap_v4 or "-p80,443" in nmap_v4
+    assert nmap_v4[-1] == "93.184.216.34"
+    forbidden_nmap = {
+        "-sS",
+        "-sU",
+        "-sC",
+        "-sV",
+        "-A",
+        "-O",
+        "--script",
+        "-oN",
+        "-oX",
+        "-oG",
+        "-oA",
+        "-iL",
+    }
+    assert forbidden_nmap.isdisjoint(set(nmap_v4))
+
+    nmap_v6 = build_nmap_argv("2606:2800:220:1:248:1893:25c8:1946", [443])
+    assert "-6" in nmap_v6
+    assert nmap_v6[-1] == "2606:2800:220:1:248:1893:25c8:1946"
+
+    dig_argv = build_dig_argv("example.com", "MX")
+    assert os.path.isabs(dig_argv[0]) and os.path.basename(dig_argv[0]) == "dig"
+    assert "example.com" in dig_argv
+    assert "MX" in dig_argv
+    assert not any(arg.startswith("@") for arg in dig_argv)
+    assert "-f" not in dig_argv
+
+    whois_default = build_whois_argv("example.com")
+    assert os.path.isabs(whois_default[0]) and os.path.basename(whois_default[0]) == "whois"
+    assert whois_default[-1] == "example.com"
+    assert "-h" not in whois_default
+
+    whois_custom = build_whois_argv("example.com", "whois.iana.org")
+    assert "-h" in whois_custom
+    assert "whois.iana.org" in whois_custom
+    assert whois_custom[-1] == "example.com"
+
+    trace_argv = build_tracepath_argv("93.184.216.34")
+    assert os.path.isabs(trace_argv[0]) and os.path.basename(trace_argv[0]) == "tracepath"
+    assert "-n" in trace_argv
+    assert trace_argv[-1] == "93.184.216.34"
+
+
+def test_ping_capability_unavailable_detection_vs_success() -> None:
+    """V-37: Detect missing CAP_NET_RAW cleanly without crashing, and succeed when permitted."""
+    cfg = load_config({})
+    limiter = ConcurrencyLimiter()
+
+    async def cap_denied_runner(*args: Any, **kwargs: Any) -> CommandResult:
+        return CommandResult(
+            exit_code=2,
+            stdout="",
+            stderr=(
+                "ping: socktype: SOCK_RAW\n"
+                "ping: socket: Operation not permitted\n"
+                "ping: => missing cap_net_raw+p capability or setuid?\n"
+            ),
+            truncated=False,
+        )
+
+    denied = asyncio.run(
+        execute_tool(
+            "ping",
+            _valid_args("ping", "93.184.216.34"),
+            cfg,
+            limiter,
+            runner=cap_denied_runner,
+        )
+    )
+    assert denied["ok"] is False
+    assert denied["tool"] == "ping"
+    assert denied["untrusted_output"] is True
+    assert denied["error"] is not None
+    assert denied["error"]["code"] == "CAPABILITY_UNAVAILABLE"
+    assert "NET_RAW" in denied["error"]["message"]
+
+    async def ok_runner(*args: Any, **kwargs: Any) -> CommandResult:
+        return CommandResult(
+            exit_code=0,
+            stdout="3 packets transmitted, 3 received, 0% packet loss\n",
+            stderr="",
+            truncated=False,
+        )
+
+    ok_res = asyncio.run(
+        execute_tool(
+            "ping",
+            _valid_args("ping", "93.184.216.34"),
+            cfg,
+            limiter,
+            runner=ok_runner,
+        )
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["tool"] == "ping"
+    assert ok_res["exit_code"] == 0
+    assert ok_res["error"] is None
+    assert ok_res["untrusted_output"] is True
+    assert "3 received" in ok_res["stdout"]
+
+
+def test_execute_tool_maps_timeout_and_busy_errors() -> None:
+    """V-04: Tool execution errors map to closed structured error codes."""
+    cfg = load_config({})
+    limiter = ConcurrencyLimiter()
+
+    async def timeout_runner(*args: Any, **kwargs: Any) -> CommandResult:
+        raise CommandTimeoutError("command timed out")
+
+    timed_out = asyncio.run(
+        execute_tool(
+            "dig_lookup",
+            _valid_args("dig_lookup"),
+            cfg,
+            limiter,
+            runner=timeout_runner,
+        )
+    )
+    assert timed_out["ok"] is False
+    assert timed_out["error"]["code"] == "TIMEOUT"
+    assert timed_out["untrusted_output"] is True
+
+    async def run_busy_case() -> dict[str, Any]:
+        async with limiter.acquire("dig_lookup"):
+            return await execute_tool(
+                "dig_lookup",
+                _valid_args("dig_lookup"),
+                cfg,
+                limiter,
+                runner=timeout_runner,
+            )
+
+    busy_res = asyncio.run(run_busy_case())
+    assert busy_res["ok"] is False
+    assert busy_res["error"]["code"] == "BUSY"
+    assert busy_res["untrusted_output"] is True

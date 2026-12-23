@@ -1,0 +1,299 @@
+"""Target validation, SSRF policy, and resolve-once IP pinning tests (V-06, V-07)."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+from typing import Any
+
+import pytest
+
+from netrecon_mcp.config import load_config
+from netrecon_mcp.runner import CommandResult, ConcurrencyLimiter
+from netrecon_mcp.schemas import TOOL_INPUT_SCHEMAS
+from netrecon_mcp.targets import (
+    TargetDeniedError,
+    TargetResolutionError,
+    TargetValidationError,
+    check_ip_allowed,
+    resolve_and_pin_target,
+    validate_hostname,
+    validate_ip_literal,
+)
+from netrecon_mcp.tools import execute_tool
+
+
+BLOCKED_DEFAULT_IPS = [
+    # Loopback
+    "127.0.0.1",
+    "127.255.255.254",
+    "::1",
+    # RFC 1918 private
+    "10.0.0.1",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.168.1.1",
+    # Cloud metadata & IPv4 link-local
+    "169.254.169.254",
+    "169.254.0.1",
+    # IPv6 link-local & ULA
+    "fe80::1",
+    "fc00::1",
+    "fd12:3456:789a::1",
+    # CGNAT (RFC 6598)
+    "100.64.0.1",
+    "100.127.255.254",
+    # Unspecified
+    "0.0.0.0",
+    "::",
+    # Multicast
+    "224.0.0.1",
+    "239.255.255.250",
+    "ff02::1",
+    # Broadcast
+    "255.255.255.255",
+    # Reserved / non-global
+    "198.18.0.1",
+    "240.0.0.1",
+    # IPv4-mapped IPv6
+    "::ffff:127.0.0.1",
+    "::ffff:10.0.0.1",
+    "::ffff:169.254.169.254",
+    "::ffff:192.168.1.1",
+    "::ffff:0.0.0.0",
+    "::ffff:255.255.255.255",
+    # 6to4 embedding 127.0.0.1 and 169.254.169.254
+    "2002:7f00:0001::1",
+    "2002:a9fe:a9fe::1",
+    # Teredo embedding client 127.0.0.1 (0x7f000001 XOR 0xffffffff == 0x80fffffe)
+    "2001:0000:0000:0000:0000:ffff:80ff:fffe",
+]
+
+
+@pytest.mark.parametrize("raw_ip", BLOCKED_DEFAULT_IPS)
+def test_check_ip_allowed_blocks_non_global_and_special_ranges(raw_ip: str) -> None:
+    """V-06: All loopback, RFC1918, metadata, link-local, ULA, CGNAT, multicast, broadcast, mapped IPs denied."""
+    ip = validate_ip_literal(raw_ip)
+    with pytest.raises(TargetDeniedError):
+        check_ip_allowed(ip)
+
+
+@pytest.mark.parametrize(
+    "public_ip",
+    [
+        "93.184.216.34",
+        "1.1.1.1",
+        "8.8.8.8",
+        "2606:2800:220:1:248:1893:25c8:1946",
+    ],
+)
+def test_check_ip_allowed_permits_global_unicast(public_ip: str) -> None:
+    ip = validate_ip_literal(public_ip)
+    check_ip_allowed(ip)
+    assert resolve_and_pin_target(public_ip) == str(ip)
+
+
+@pytest.mark.parametrize(
+    "malformed_ip",
+    [
+        "0177.0.0.1",
+        "012.0.0.1",
+        "0x7f000001",
+        "0x7f.0.0.1",
+        "2130706433",
+        "127.1",
+        "fe80::1%eth0",
+        "::1%lo",
+        "[::1]",
+        "1.1.1.1:80",
+        " 1.1.1.1",
+        "1.1.1.1\n",
+        "1.1.1.1\u00a0",
+    ],
+)
+def test_validate_ip_literal_rejects_obfuscated_and_noncanonical_forms(
+    malformed_ip: str,
+) -> None:
+    """V-06: Octal, hex, single-int, short-form, zone-ID, bracketed, and port-suffixed IPs rejected."""
+    with pytest.raises(TargetValidationError):
+        validate_ip_literal(malformed_ip)
+
+
+@pytest.mark.parametrize(
+    "always_denied",
+    [
+        "169.254.169.254",
+        "::ffff:169.254.169.254",
+        "0.0.0.0",
+        "::",
+        "255.255.255.255",
+        "224.0.0.1",
+        "ff02::1",
+    ],
+)
+def test_allowed_cidrs_never_overrides_hard_deny_list(always_denied: str) -> None:
+    """V-06: Even broad MCP_ALLOWED_CIDRS never permits metadata, multicast, unspecified, or broadcast."""
+    broad_allow = (
+        ipaddress.ip_network("0.0.0.0/0"),
+        ipaddress.ip_network("::/0"),
+        ipaddress.ip_network("169.254.169.254/32"),
+        ipaddress.ip_network("224.0.0.0/4"),
+        ipaddress.ip_network("ff00::/8"),
+    )
+    ip = validate_ip_literal(always_denied)
+    with pytest.raises(TargetDeniedError):
+        check_ip_allowed(ip, allowed_cidrs=broad_allow)
+
+
+def test_allowed_cidrs_opt_in_permits_configured_private_subnet_only() -> None:
+    allowed = (
+        ipaddress.ip_network("10.10.0.0/16"),
+        ipaddress.ip_network("fd00:abcd::/32"),
+    )
+    check_ip_allowed(validate_ip_literal("10.10.5.20"), allowed_cidrs=allowed)
+    check_ip_allowed(validate_ip_literal("fd00:abcd::1"), allowed_cidrs=allowed)
+
+    with pytest.raises(TargetDeniedError):
+        check_ip_allowed(validate_ip_literal("10.20.5.20"), allowed_cidrs=allowed)
+    with pytest.raises(TargetDeniedError):
+        check_ip_allowed(validate_ip_literal("192.168.1.1"), allowed_cidrs=allowed)
+    with pytest.raises(TargetDeniedError):
+        check_ip_allowed(validate_ip_literal("127.0.0.1"), allowed_cidrs=allowed)
+
+
+def test_validate_hostname_rules() -> None:
+    assert validate_hostname("example.com") == "example.com"
+    assert validate_hostname("example.com.") == "example.com"
+    assert validate_hostname("sub-1.example.co.uk", require_domain=True) == "sub-1.example.co.uk"
+
+    for bad in (
+        "",
+        "-leading.example.com",
+        "trailing-.example.com",
+        "+flag.example.com",
+        "@1.1.1.1",
+        "bad..example.com",
+        "bad host.com",
+        "bad;id.com",
+        "exämple.com",
+        "a" * 64 + ".com",
+        ("a" * 60 + ".") * 5 + "com",
+    ):
+        with pytest.raises(TargetValidationError):
+            validate_hostname(bad)
+
+    for not_a_domain in ("localhost", "93.184.216.34", "foo.123", "123.456"):
+        with pytest.raises(TargetValidationError):
+            validate_hostname(not_a_domain, require_domain=True)
+
+
+@pytest.mark.parametrize(
+    "mixed_answers",
+    [
+        ["93.184.216.34", "127.0.0.1"],
+        ["93.184.216.34", "169.254.169.254"],
+        ["93.184.216.34", "10.0.0.5"],
+        ["93.184.216.34", "::ffff:127.0.0.1"],
+        ["2606:2800:220:1:248:1893:25c8:1946", "fe80::1"],
+    ],
+)
+def test_resolve_and_pin_rejects_mixed_public_and_private_answers(
+    mixed_answers: list[str],
+) -> None:
+    """V-07: If ANY DNS answer violates policy, the entire request is denied."""
+    with pytest.raises(TargetDeniedError):
+        resolve_and_pin_target("dual.example.com", resolver=lambda _: mixed_answers)
+
+
+def test_resolve_and_pin_rejects_empty_resolution() -> None:
+    with pytest.raises(TargetResolutionError):
+        resolve_and_pin_target("nxdomain.example.com", resolver=lambda _: [])
+
+
+def test_resolve_and_pin_resolves_once_and_pins_numeric_ip() -> None:
+    """V-07: Hostname is resolved exactly once and pinned to canonical numeric IP."""
+    calls = 0
+
+    def rebinding_resolver(host: str) -> list[str]:
+        nonlocal calls
+        calls += 1
+        assert host == "example.com"
+        if calls == 1:
+            return ["93.184.216.34", "93.184.216.35"]
+        return ["127.0.0.1"]
+
+    pinned = resolve_and_pin_target("example.com", resolver=rebinding_resolver)
+    assert calls == 1
+    assert pinned == "93.184.216.34"
+
+
+def _target_key(tool_name: str) -> str:
+    props = TOOL_INPUT_SCHEMAS[tool_name]["properties"]
+    for key, spec in props.items():
+        if spec.get("type") == "string" and "enum" not in spec:
+            return key
+    raise AssertionError(f"No string target field found for {tool_name}: {props}")
+
+
+@pytest.mark.parametrize("tool_name", ["ping", "nmap_scan", "tracepath"])
+def test_execute_tool_passes_pinned_numeric_ip_not_hostname(tool_name: str) -> None:
+    """V-07: Child subprocess receives the pinned numeric IP and resolver is invoked once."""
+    cfg = load_config({})
+    limiter = ConcurrencyLimiter()
+    resolve_calls = 0
+    captured_argv: list[str] = []
+
+    def one_shot_resolver(host: str) -> list[str]:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        if resolve_calls == 1:
+            return ["93.184.216.34"]
+        return ["127.0.0.1"]
+
+    async def capture_runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        captured_argv.extend(argv)
+        return CommandResult(exit_code=0, stdout="ok\n", stderr="", truncated=False)
+
+    args: dict[str, Any] = {_target_key(tool_name): "example.com"}
+    if tool_name == "nmap_scan":
+        args["ports"] = [443]
+
+    res = asyncio.run(
+        execute_tool(
+            tool_name,
+            args,
+            cfg,
+            limiter,
+            runner=capture_runner,
+            resolver=one_shot_resolver,
+        )
+    )
+    assert res["ok"] is True
+    assert resolve_calls == 1
+    assert "93.184.216.34" in captured_argv
+    assert "example.com" not in captured_argv
+
+
+def test_execute_tool_denies_ssrf_hostname_without_running_child() -> None:
+    cfg = load_config({})
+    limiter = ConcurrencyLimiter()
+    ran = False
+
+    async def spy_runner(*args: Any, **kwargs: Any) -> CommandResult:
+        nonlocal ran
+        ran = True
+        return CommandResult(exit_code=0, stdout="", stderr="", truncated=False)
+
+    res = asyncio.run(
+        execute_tool(
+            "nmap_scan",
+            {_target_key("nmap_scan"): "rebind.example.com", "ports": [80]},
+            cfg,
+            limiter,
+            runner=spy_runner,
+            resolver=lambda _: ["93.184.216.34", "169.254.169.254"],
+        )
+    )
+    assert ran is False
+    assert res["ok"] is False
+    assert res["error"]["code"] == "TARGET_DENIED"

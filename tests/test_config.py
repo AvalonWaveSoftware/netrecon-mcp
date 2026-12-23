@@ -1,0 +1,273 @@
+"""Configuration and bearer-token loading tests (V-14, V-15)."""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import os
+import secrets
+from pathlib import Path
+
+import pytest
+
+from netrecon_mcp.config import (
+    Config,
+    ConfigError,
+    load_bearer_token_digest,
+    load_config,
+)
+
+
+def test_load_config_defaults() -> None:
+    cfg = load_config({})
+    assert isinstance(cfg, Config)
+    assert cfg.transport == "streamable-http"
+    assert cfg.bind_host == "127.0.0.1"
+    assert cfg.bind_port == 8080
+    assert cfg.token_file == "/run/secrets/netrecon_token"
+    assert cfg.allowed_hosts == ("127.0.0.1:8080", "localhost:8080")
+    assert cfg.allowed_origins == ()
+    assert cfg.allowed_cidrs == ()
+    assert cfg.whois_server is None
+
+
+def test_load_config_valid_custom_values() -> None:
+    cfg = load_config(
+        {
+            "MCP_TRANSPORT": "streamable-http",
+            "MCP_BIND_HOST": "0.0.0.0",
+            "MCP_BIND_PORT": "9443",
+            "MCP_TOKEN_FILE": "/run/secrets/custom_token",
+            "MCP_ALLOWED_HOSTS": "MCP.Example.Internal:9443, 127.0.0.1:9443",
+            "MCP_ALLOWED_ORIGINS": "https://app.example.com, https://admin.example.com",
+            "MCP_ALLOWED_CIDRS": "10.10.0.0/16, fd00:1234::/32",
+            "MCP_WHOIS_SERVER": "whois.iana.org",
+        }
+    )
+    assert cfg.transport == "streamable-http"
+    assert cfg.bind_host == "0.0.0.0"
+    assert cfg.bind_port == 9443
+    assert cfg.token_file == "/run/secrets/custom_token"
+    assert cfg.allowed_hosts == ("mcp.example.internal:9443", "127.0.0.1:9443")
+    assert cfg.allowed_origins == (
+        "https://app.example.com",
+        "https://admin.example.com",
+    )
+    assert cfg.allowed_cidrs == (
+        ipaddress.ip_network("10.10.0.0/16"),
+        ipaddress.ip_network("fd00:1234::/32"),
+    )
+    assert cfg.whois_server == "whois.iana.org"
+
+    with pytest.raises(AttributeError):
+        cfg.bind_port = 8081  # type: ignore[misc]
+
+
+def test_load_config_stdio_transport() -> None:
+    cfg = load_config({"MCP_TRANSPORT": "stdio"})
+    assert cfg.transport == "stdio"
+
+
+@pytest.mark.parametrize("bad_transport", ["sse", "http", "grpc", "websocket", "STDIO "])
+def test_load_config_rejects_invalid_transport(bad_transport: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config({"MCP_TRANSPORT": bad_transport})
+
+
+@pytest.mark.parametrize("bad_port", ["0", "-1", "65536", "99999", "abc", "8080.0"])
+def test_load_config_rejects_invalid_port(bad_port: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config({"MCP_BIND_PORT": bad_port})
+
+
+@pytest.mark.parametrize(
+    "bad_hosts",
+    [
+        "*",
+        "*.example.com",
+        "127.0.0.1:*",
+        "127.0.0.1:8080,*",
+    ],
+)
+def test_load_config_rejects_wildcard_allowed_hosts(bad_hosts: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config({"MCP_ALLOWED_HOSTS": bad_hosts})
+
+
+@pytest.mark.parametrize(
+    "bad_origins",
+    [
+        "*",
+        "https://*.example.com",
+        "https://app.example.com,*",
+    ],
+)
+def test_load_config_rejects_wildcard_allowed_origins(bad_origins: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config({"MCP_ALLOWED_ORIGINS": bad_origins})
+
+
+@pytest.mark.parametrize(
+    "bad_cidrs",
+    [
+        "not-a-cidr",
+        "999.0.0.1/24",
+        "10.0.0.0/33",
+        "fd00::/129",
+    ],
+)
+def test_load_config_rejects_invalid_cidrs(bad_cidrs: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config({"MCP_ALLOWED_CIDRS": bad_cidrs})
+
+
+@pytest.mark.parametrize(
+    "bad_whois",
+    [
+        "-h evil.example",
+        "-whois.example.com",
+        "whois.example.com;id",
+        "bad host.example",
+        "whois.example.com\n--help",
+    ],
+)
+def test_load_config_rejects_invalid_whois_server(bad_whois: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config({"MCP_WHOIS_SERVER": bad_whois})
+
+
+def test_load_config_never_accepts_env_var_token(ephemeral_token: str) -> None:
+    """V-15: Bearer tokens must never be loaded from environment variables."""
+    env = {
+        "MCP_TOKEN": ephemeral_token,
+        "MCP_BEARER_TOKEN": ephemeral_token,
+        "BEARER_TOKEN": ephemeral_token,
+    }
+    try:
+        cfg = load_config(env)
+    except ConfigError:
+        return
+
+    assert not hasattr(cfg, "token")
+    assert not hasattr(cfg, "bearer_token")
+    assert cfg.token_file == "/run/secrets/netrecon_token"
+
+
+def test_load_bearer_token_digest_valid_and_single_newline(
+    tmp_path: Path, ephemeral_token: str
+) -> None:
+    expected = hashlib.sha256(ephemeral_token.encode("ascii")).digest()
+    assert len(expected) == 32
+
+    plain_path = tmp_path / "tok_plain"
+    plain_path.write_text(ephemeral_token, encoding="ascii")
+    assert load_bearer_token_digest(str(plain_path)) == expected
+
+    lf_path = tmp_path / "tok_lf"
+    lf_path.write_bytes(ephemeral_token.encode("ascii") + b"\n")
+    assert load_bearer_token_digest(str(lf_path)) == expected
+
+    crlf_path = tmp_path / "tok_crlf"
+    crlf_path.write_bytes(ephemeral_token.encode("ascii") + b"\r\n")
+    assert load_bearer_token_digest(str(crlf_path)) == expected
+
+
+def test_load_bearer_token_digest_rejects_missing_file(tmp_path: Path) -> None:
+    missing = tmp_path / "does_not_exist"
+    with pytest.raises(ConfigError):
+        load_bearer_token_digest(str(missing))
+
+
+def test_load_bearer_token_digest_rejects_empty_file(tmp_path: Path) -> None:
+    empty = tmp_path / "empty_tok"
+    empty.write_bytes(b"")
+    with pytest.raises(ConfigError):
+        load_bearer_token_digest(str(empty))
+
+
+def test_load_bearer_token_digest_rejects_short_token_without_leak(
+    tmp_path: Path,
+) -> None:
+    short_tok = secrets.token_urlsafe(24)
+    assert len(short_tok) < 43
+    tok_path = tmp_path / "short_tok"
+    tok_path.write_text(short_tok, encoding="ascii")
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_bearer_token_digest(str(tok_path))
+    assert short_tok not in str(exc_info.value)
+
+
+def test_load_bearer_token_digest_rejects_overlong_token_without_leak(
+    tmp_path: Path,
+) -> None:
+    long_tok = secrets.token_urlsafe(420)
+    assert len(long_tok) > 512
+    tok_path = tmp_path / "long_tok"
+    tok_path.write_text(long_tok, encoding="ascii")
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_bearer_token_digest(str(tok_path))
+    assert long_tok[:32] not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda t: f" {t}",
+        lambda t: f"{t[:20]} {t[20:]}",
+        lambda t: f"{t[:20]}\t{t[20:]}",
+        lambda t: f"{t}\n\n",
+        lambda t: f"{t[:20]}\x00{t[20:]}",
+        lambda t: f"{t[:20]}\x1b{t[20:]}",
+    ],
+)
+def test_load_bearer_token_digest_rejects_whitespace_and_control_chars(
+    tmp_path: Path, ephemeral_token: str, mutator: object
+) -> None:
+    bad_val = mutator(ephemeral_token)  # type: ignore[operator]
+    tok_path = tmp_path / "bad_tok"
+    tok_path.write_bytes(bad_val.encode("ascii"))
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_bearer_token_digest(str(tok_path))
+    assert ephemeral_token[:16] not in str(exc_info.value)
+
+
+def test_load_bearer_token_digest_rejects_non_ascii(
+    tmp_path: Path, ephemeral_token: str
+) -> None:
+    bad_bytes = (ephemeral_token[:20] + "é" + ephemeral_token[20:]).encode("utf-8")
+    tok_path = tmp_path / "non_ascii_tok"
+    tok_path.write_bytes(bad_bytes)
+
+    with pytest.raises(ConfigError):
+        load_bearer_token_digest(str(tok_path))
+
+
+def test_load_bearer_token_digest_rejects_symlink(
+    tmp_path: Path, ephemeral_token: str
+) -> None:
+    real_path = tmp_path / "real_tok"
+    real_path.write_text(ephemeral_token, encoding="ascii")
+    link_path = tmp_path / "link_tok"
+    link_path.symlink_to(real_path)
+
+    with pytest.raises(ConfigError):
+        load_bearer_token_digest(str(link_path))
+
+
+def test_load_bearer_token_digest_rejects_fifo_nonblocking(tmp_path: Path) -> None:
+    fifo_path = tmp_path / "tok_fifo"
+    os.mkfifo(fifo_path)
+
+    with pytest.raises(ConfigError):
+        load_bearer_token_digest(str(fifo_path))
+
+
+def test_load_bearer_token_digest_rejects_directory(tmp_path: Path) -> None:
+    subdir = tmp_path / "tok_dir"
+    subdir.mkdir()
+
+    with pytest.raises(ConfigError):
+        load_bearer_token_digest(str(subdir))

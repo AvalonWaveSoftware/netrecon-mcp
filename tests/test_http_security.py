@@ -1,0 +1,627 @@
+"""Pure-ASGI HTTP security middleware tests (V-05, V-13, V-15..V-25)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import json
+import secrets
+from typing import Any
+
+from netrecon_mcp import http_security
+from netrecon_mcp.config import Config, load_config
+from netrecon_mcp.http_security import HttpSecurityMiddleware
+
+
+async def send_asgi_request(
+    app: Any,
+    *,
+    method: str = "POST",
+    path: str = "/mcp",
+    query_string: bytes = b"",
+    headers: list[tuple[bytes, bytes]] | None = None,
+    body: bytes = b"",
+    chunks: list[bytes] | None = None,
+    chunk_delay: float = 0.0,
+    add_content_length: bool = True,
+    client: tuple[str, int] = ("127.0.0.1", 54321),
+) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+    raw_headers: list[tuple[bytes, bytes]] = list(headers or [])
+    if chunks is None and add_content_length:
+        has_cl = any(k.lower() == b"content-length" for k, _ in raw_headers)
+        if not has_cl:
+            raw_headers.append((b"content-length", str(len(body)).encode("ascii")))
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii", errors="ignore"),
+        "query_string": query_string,
+        "root_path": "",
+        "headers": raw_headers,
+        "client": client,
+        "server": ("127.0.0.1", 8080),
+    }
+
+    body_chunks = list(chunks) if chunks is not None else [body]
+    idx = 0
+
+    async def receive() -> dict[str, Any]:
+        nonlocal idx
+        if chunk_delay > 0:
+            await asyncio.sleep(chunk_delay)
+        if idx < len(body_chunks):
+            chunk = body_chunks[idx]
+            idx += 1
+            return {
+                "type": "http.request",
+                "body": chunk,
+                "more_body": idx < len(body_chunks),
+            }
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    status_code = 0
+    response_headers: list[tuple[bytes, bytes]] = []
+    response_body = bytearray()
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code, response_headers
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+            response_headers = [
+                (k.lower(), v) for k, v in message.get("headers", [])
+            ]
+        elif message["type"] == "http.response.body":
+            response_body.extend(message.get("body", b""))
+
+    await app(scope, receive, send)
+    return status_code, response_headers, bytes(response_body)
+
+
+def _header_values(headers: list[tuple[bytes, bytes]], name: bytes) -> list[str]:
+    target = name.lower()
+    return [v.decode("latin-1") for k, v in headers if k.lower() == target]
+
+
+def _make_echo_app(received_bodies: list[bytes] | None = None) -> Any:
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            msg = await receive()
+            if msg["type"] == "lifespan.startup":
+                await send({"type": "lifespan.startup.complete"})
+            return
+
+        buf = bytearray()
+        while True:
+            event = await receive()
+            buf.extend(event.get("body", b""))
+            if not event.get("more_body", False):
+                break
+        if received_bodies is not None:
+            received_bodies.append(bytes(buf))
+
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"server", b"uvicorn-should-be-stripped"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload})
+
+    return app
+
+
+def _valid_headers(
+    token: str,
+    *,
+    host: bytes = b"127.0.0.1:8080",
+    content_type: bytes = b"application/json",
+    accept: bytes | None = b"application/json",
+    origin: bytes | None = None,
+) -> list[tuple[bytes, bytes]]:
+    hdrs: list[tuple[bytes, bytes]] = [
+        (b"host", host),
+        (b"authorization", f"Bearer {token}".encode("ascii")),
+        (b"content-type", content_type),
+    ]
+    if accept is not None:
+        hdrs.append((b"accept", accept))
+    if origin is not None:
+        hdrs.append((b"origin", origin))
+    return hdrs
+
+
+def _valid_rpc_body() -> bytes:
+    return json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode(
+        "utf-8"
+    )
+
+
+def _make_middleware(
+    token: str,
+    *,
+    app: Any = None,
+    config: Config | None = None,
+    **kwargs: Any,
+) -> HttpSecurityMiddleware:
+    cfg = config or load_config({})
+    digest = hashlib.sha256(token.encode("ascii")).digest()
+    return HttpSecurityMiddleware(app or _make_echo_app(), cfg, digest, **kwargs)
+
+
+def test_lifespan_passthrough(ephemeral_token: str) -> None:
+    mw = _make_middleware(ephemeral_token)
+    events: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "lifespan.startup"}
+
+    async def send(msg: dict[str, Any]) -> None:
+        events.append(msg)
+
+    asyncio.run(mw({"type": "lifespan"}, receive, send))
+    assert events == [{"type": "lifespan.startup.complete"}]
+
+
+def test_valid_request_succeeds_replays_body_and_strips_server_header(
+    ephemeral_token: str,
+) -> None:
+    """Baseline + V-25: Valid request passes through and strips Server response header."""
+    seen: list[bytes] = []
+    mw = _make_middleware(ephemeral_token, app=_make_echo_app(seen))
+    body = _valid_rpc_body()
+
+    status, headers, resp_body = asyncio.run(
+        send_asgi_request(mw, headers=_valid_headers(ephemeral_token), body=body)
+    )
+    assert status == 200
+    assert seen == [body]
+    assert _header_values(headers, b"server") == []
+    assert _header_values(headers, b"access-control-allow-origin") == []
+    assert json.loads(resp_body)["result"]["ok"] is True
+
+
+def test_http_security_uses_constant_time_compare_digest() -> None:
+    """V-16: Verify middleware source uses hmac.compare_digest for bearer verification."""
+    source = inspect.getsource(http_security)
+    assert "compare_digest" in source
+    assert "sha256" in source
+
+
+def test_bearer_auth_rejects_missing_wrong_malformed_duplicate_and_querystring(
+    ephemeral_token: str,
+) -> None:
+    """V-05, V-15, V-16: Missing/wrong/malformed/duplicate/query-string tokens -> 401 + WWW-Authenticate."""
+    wrong_token = secrets.token_urlsafe(32)
+    mw = _make_middleware(ephemeral_token, global_rate_per_min=100, failed_auth_per_min=100)
+    body = _valid_rpc_body()
+
+    bad_header_sets: list[tuple[list[tuple[bytes, bytes]], bytes]] = [
+        # Missing Authorization
+        ([(b"host", b"127.0.0.1:8080"), (b"content-type", b"application/json")], b""),
+        # Wrong token
+        (_valid_headers(wrong_token), b""),
+        # Malformed schemes
+        (
+            [
+                (b"host", b"127.0.0.1:8080"),
+                (b"authorization", f"Basic {ephemeral_token}".encode("ascii")),
+                (b"content-type", b"application/json"),
+            ],
+            b"",
+        ),
+        (
+            [
+                (b"host", b"127.0.0.1:8080"),
+                (b"authorization", b"Bearer"),
+                (b"content-type", b"application/json"),
+            ],
+            b"",
+        ),
+        (
+            [
+                (b"host", b"127.0.0.1:8080"),
+                (b"authorization", b"Bearer "),
+                (b"content-type", b"application/json"),
+            ],
+            b"",
+        ),
+        (
+            [
+                (b"host", b"127.0.0.1:8080"),
+                (b"authorization", f"Bearer {ephemeral_token} extra".encode("ascii")),
+                (b"content-type", b"application/json"),
+            ],
+            b"",
+        ),
+        # Duplicate Authorization headers
+        (
+            [
+                (b"host", b"127.0.0.1:8080"),
+                (b"authorization", f"Bearer {ephemeral_token}".encode("ascii")),
+                (b"authorization", f"Bearer {ephemeral_token}".encode("ascii")),
+                (b"content-type", b"application/json"),
+            ],
+            b"",
+        ),
+        # Query-string token without Authorization header
+        (
+            [(b"host", b"127.0.0.1:8080"), (b"content-type", b"application/json")],
+            f"access_token={ephemeral_token}".encode("ascii"),
+        ),
+        # Query-string token even alongside valid Authorization header
+        (
+            _valid_headers(ephemeral_token),
+            f"token={ephemeral_token}".encode("ascii"),
+        ),
+    ]
+
+    for hdrs, qs in bad_header_sets:
+        status, resp_hdrs, _ = asyncio.run(
+            send_asgi_request(mw, headers=hdrs, query_string=qs, body=body)
+        )
+        assert status == 401, f"Expected 401 for headers={hdrs}, qs={qs!r}, got {status}"
+        www_auth = _header_values(resp_hdrs, b"www-authenticate")
+        assert any("bearer" in val.lower() for val in www_auth)
+
+
+def test_host_header_dns_rebinding_protection(ephemeral_token: str) -> None:
+    """V-17: Missing/duplicate Host -> 400; unlisted Host -> 403; exact allowed Host -> 200."""
+    mw = _make_middleware(ephemeral_token)
+    body = _valid_rpc_body()
+
+    # Missing Host -> 400
+    no_host = [
+        (b"authorization", f"Bearer {ephemeral_token}".encode("ascii")),
+        (b"content-type", b"application/json"),
+    ]
+    status, _, _ = asyncio.run(send_asgi_request(mw, headers=no_host, body=body))
+    assert status == 400
+
+    # Duplicate Host -> 400
+    dup_host = [
+        (b"host", b"127.0.0.1:8080"),
+        (b"host", b"localhost:8080"),
+        (b"authorization", f"Bearer {ephemeral_token}".encode("ascii")),
+        (b"content-type", b"application/json"),
+    ]
+    status, _, _ = asyncio.run(send_asgi_request(mw, headers=dup_host, body=body))
+    assert status == 400
+
+    # Unlisted Host -> 403
+    for bad_host in (b"evil.example", b"127.0.0.1:9999", b"localhost"):
+        status, _, _ = asyncio.run(
+            send_asgi_request(
+                mw, headers=_valid_headers(ephemeral_token, host=bad_host), body=body
+            )
+        )
+        assert status == 403
+
+    # Case-insensitive exact match -> 200
+    status, _, _ = asyncio.run(
+        send_asgi_request(
+            mw, headers=_valid_headers(ephemeral_token, host=b"LOCALHOST:8080"), body=body
+        )
+    )
+    assert status == 200
+
+
+def test_origin_allowlist_and_no_cors_wildcard(ephemeral_token: str) -> None:
+    """V-18: Foreign/duplicate Origin -> 403; absent/allowed Origin -> 200; never wildcard CORS."""
+    cfg = load_config({"MCP_ALLOWED_ORIGINS": "https://trusted.example"})
+    mw = _make_middleware(ephemeral_token, config=cfg)
+    body = _valid_rpc_body()
+
+    # Foreign Origin -> 403
+    status, hdrs, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            headers=_valid_headers(ephemeral_token, origin=b"https://evil.example"),
+            body=body,
+        )
+    )
+    assert status == 403
+    assert "*" not in _header_values(hdrs, b"access-control-allow-origin")
+
+    # Duplicate Origin -> 403
+    dup_origin = _valid_headers(ephemeral_token, origin=b"https://trusted.example") + [
+        (b"origin", b"https://trusted.example")
+    ]
+    status, _, _ = asyncio.run(send_asgi_request(mw, headers=dup_origin, body=body))
+    assert status == 403
+
+    # Absent Origin -> 200
+    status, hdrs, _ = asyncio.run(
+        send_asgi_request(mw, headers=_valid_headers(ephemeral_token, origin=None), body=body)
+    )
+    assert status == 200
+    assert "*" not in _header_values(hdrs, b"access-control-allow-origin")
+
+    # Allowed Origin -> 200, no wildcard
+    status, hdrs, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            headers=_valid_headers(ephemeral_token, origin=b"https://trusted.example"),
+            body=body,
+        )
+    )
+    assert status == 200
+    assert "*" not in _header_values(hdrs, b"access-control-allow-origin")
+
+
+def test_body_size_cap_content_length_and_streamed_overflow(
+    ephemeral_token: str,
+) -> None:
+    """V-19: Body > 64 KiB (declared Content-Length or streamed chunks) -> 413."""
+    mw = _make_middleware(ephemeral_token, max_body_bytes=65536)
+    oversized = b'{"x":"' + (b"a" * 65540) + b'"}'
+
+    # Declared Content-Length overflow -> 413
+    status, _, _ = asyncio.run(
+        send_asgi_request(mw, headers=_valid_headers(ephemeral_token), body=oversized)
+    )
+    assert status == 413
+
+    # Streamed chunk overflow without Content-Length -> 413
+    chunks = [b"a" * 20000, b"b" * 20000, b"c" * 20000, b"d" * 10000]
+    status, _, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            headers=_valid_headers(ephemeral_token),
+            chunks=chunks,
+            add_content_length=False,
+        )
+    )
+    assert status == 413
+
+
+def test_oversized_headers_rejected_431(ephemeral_token: str) -> None:
+    mw = _make_middleware(ephemeral_token, max_header_bytes=16384)
+    hdrs = _valid_headers(ephemeral_token) + [(b"x-padding", b"A" * 17000)]
+    status, _, _ = asyncio.run(
+        send_asgi_request(mw, headers=hdrs, body=_valid_rpc_body())
+    )
+    assert status == 431
+
+
+def test_content_encoding_content_type_and_accept_validation(
+    ephemeral_token: str,
+) -> None:
+    """V-20, V-21: Content-Encoding -> 415; wrong Content-Type -> 415; wrong Accept -> 406."""
+    mw = _make_middleware(ephemeral_token)
+    body = _valid_rpc_body()
+
+    # Content-Encoding rejected -> 415
+    hdrs_ce = _valid_headers(ephemeral_token) + [(b"content-encoding", b"gzip")]
+    status, _, _ = asyncio.run(send_asgi_request(mw, headers=hdrs_ce, body=body))
+    assert status == 415
+
+    # Wrong Content-Type -> 415
+    status, _, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            headers=_valid_headers(ephemeral_token, content_type=b"text/plain"),
+            body=body,
+        )
+    )
+    assert status == 415
+
+    # Content-Type with charset -> 200
+    status, _, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            headers=_valid_headers(
+                ephemeral_token, content_type=b"application/json; charset=utf-8"
+            ),
+            body=body,
+        )
+    )
+    assert status == 200
+
+    # Wrong Accept -> 406
+    status, _, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            headers=_valid_headers(ephemeral_token, accept=b"text/html"),
+            body=body,
+        )
+    )
+    assert status == 406
+
+    # Accept */* and absent Accept -> 200
+    for ok_accept in (b"*/*", b"application/json, text/event-stream", None):
+        status, _, _ = asyncio.run(
+            send_asgi_request(
+                mw,
+                headers=_valid_headers(ephemeral_token, accept=ok_accept),
+                body=body,
+            )
+        )
+        assert status == 200
+
+
+def test_path_and_method_enforcement(ephemeral_token: str) -> None:
+    """V-22: Unknown path -> 404; non-POST methods -> 405 + Allow: POST."""
+    mw = _make_middleware(ephemeral_token)
+    hdrs = _valid_headers(ephemeral_token)
+    body = _valid_rpc_body()
+
+    for bad_path in ("/", "/health", "/mcp/extra", "/sse"):
+        status, _, _ = asyncio.run(
+            send_asgi_request(mw, path=bad_path, headers=hdrs, body=body)
+        )
+        assert status == 404
+
+    for bad_method in ("GET", "DELETE", "PUT", "PATCH"):
+        status, resp_hdrs, _ = asyncio.run(
+            send_asgi_request(mw, method=bad_method, headers=hdrs, body=b"")
+        )
+        assert status == 405
+        allow_vals = _header_values(resp_hdrs, b"allow")
+        assert any("POST" in v for v in allow_vals)
+
+
+def test_json_depth_batch_and_malformed_json_rejected(ephemeral_token: str) -> None:
+    """V-23: JSON depth > 16, JSON-RPC batch array, and malformed JSON -> 400."""
+    mw = _make_middleware(ephemeral_token, max_json_depth=16)
+    hdrs = _valid_headers(ephemeral_token)
+
+    deep_obj: dict[str, Any] = {"leaf": 1}
+    for _ in range(20):
+        deep_obj = {"nested": deep_obj}
+    status, _, _ = asyncio.run(
+        send_asgi_request(mw, headers=hdrs, body=json.dumps(deep_obj).encode("utf-8"))
+    )
+    assert status == 400
+
+    deep_list_body = b'{"a":' + (b"[" * 20) + b"1" + (b"]" * 20) + b"}"
+    status, _, _ = asyncio.run(
+        send_asgi_request(mw, headers=hdrs, body=deep_list_body)
+    )
+    assert status == 400
+
+    batch_body = json.dumps(
+        [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}]
+    ).encode("utf-8")
+    status, _, _ = asyncio.run(send_asgi_request(mw, headers=hdrs, body=batch_body))
+    assert status == 400
+
+    status, _, _ = asyncio.run(
+        send_asgi_request(mw, headers=hdrs, body=b"{not-valid-json")
+    )
+    assert status == 400
+
+
+def test_slow_body_timeout_408_and_request_timeout_504(ephemeral_token: str) -> None:
+    """V-24: Slow request body -> 408; slow downstream handler -> 504."""
+    mw_slow_body = _make_middleware(ephemeral_token, body_read_timeout_s=0.15)
+    status, _, _ = asyncio.run(
+        send_asgi_request(
+            mw_slow_body,
+            headers=_valid_headers(ephemeral_token),
+            chunks=[b'{"jsonrpc":', b'"2.0"}'],
+            chunk_delay=0.35,
+            add_content_length=False,
+        )
+    )
+    assert status == 408
+
+    async def slow_downstream(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await asyncio.sleep(0.5)
+
+    mw_slow_app = _make_middleware(
+        ephemeral_token, app=slow_downstream, request_timeout_s=0.15
+    )
+    status, _, _ = asyncio.run(
+        send_asgi_request(
+            mw_slow_app, headers=_valid_headers(ephemeral_token), body=_valid_rpc_body()
+        )
+    )
+    assert status == 504
+
+
+def test_concurrency_global_rate_and_failed_auth_burst_limits(
+    ephemeral_token: str,
+) -> None:
+    """V-13, V-24: Concurrency cap, global rate cap, and failed-auth burst -> 429 + Retry-After."""
+
+    async def test_concurrency() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        in_flight = 0
+
+        async def blocking_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            nonlocal in_flight
+            in_flight += 1
+            if in_flight >= 2:
+                entered.set()
+            await release.wait()
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b'{"ok":true}'})
+
+        mw = _make_middleware(
+            ephemeral_token,
+            app=blocking_app,
+            max_concurrent_requests=2,
+            global_rate_per_min=100,
+        )
+        hdrs = _valid_headers(ephemeral_token)
+        body = _valid_rpc_body()
+
+        t1 = asyncio.create_task(send_asgi_request(mw, headers=hdrs, body=body))
+        t2 = asyncio.create_task(send_asgi_request(mw, headers=hdrs, body=body))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+        status3, resp_hdrs3, _ = await send_asgi_request(mw, headers=hdrs, body=body)
+        assert status3 == 429
+        assert _header_values(resp_hdrs3, b"retry-after") != []
+
+        release.set()
+        res1, res2 = await asyncio.gather(t1, t2)
+        assert res1[0] == 200 and res2[0] == 200
+
+    asyncio.run(test_concurrency())
+
+    # Global rate limit
+    mw_rate = _make_middleware(ephemeral_token, global_rate_per_min=3)
+    hdrs = _valid_headers(ephemeral_token)
+    body = _valid_rpc_body()
+    for _ in range(3):
+        st, _, _ = asyncio.run(send_asgi_request(mw_rate, headers=hdrs, body=body))
+        assert st == 200
+    st4, hdrs4, _ = asyncio.run(send_asgi_request(mw_rate, headers=hdrs, body=body))
+    assert st4 == 429
+    assert _header_values(hdrs4, b"retry-after") != []
+
+    # Failed-auth burst limit
+    wrong = secrets.token_urlsafe(32)
+    mw_auth = _make_middleware(
+        ephemeral_token, global_rate_per_min=100, failed_auth_per_min=3
+    )
+    bad_hdrs = _valid_headers(wrong)
+    for _ in range(3):
+        st, _, _ = asyncio.run(send_asgi_request(mw_auth, headers=bad_hdrs, body=body))
+        assert st == 401
+    st_burst, hdrs_burst, _ = asyncio.run(
+        send_asgi_request(mw_auth, headers=bad_hdrs, body=body)
+    )
+    assert st_burst == 429
+    assert _header_values(hdrs_burst, b"retry-after") != []
+
+
+def test_unhandled_downstream_exception_sanitized_500(ephemeral_token: str) -> None:
+    """V-25: Unhandled exceptions return sanitized 500 JSON with zero token or traceback leakage."""
+
+    async def crashing_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        raise RuntimeError(f"SecretInternalDetail token={ephemeral_token}")
+
+    mw = _make_middleware(ephemeral_token, app=crashing_app)
+    status, headers, resp_body = asyncio.run(
+        send_asgi_request(
+            mw, headers=_valid_headers(ephemeral_token), body=_valid_rpc_body()
+        )
+    )
+    assert status == 500
+    assert _header_values(headers, b"server") == []
+    text = resp_body.decode("utf-8", errors="replace")
+    assert ephemeral_token not in text
+    assert "SecretInternalDetail" not in text
+    assert "Traceback" not in text
+    # Must be valid JSON
+    json.loads(text)

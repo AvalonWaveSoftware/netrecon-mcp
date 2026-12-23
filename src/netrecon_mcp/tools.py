@@ -1,0 +1,81 @@
+"""Fixed command construction and tool dispatch."""
+import asyncio
+from collections.abc import Sequence
+from typing import Any
+
+from .config import Config
+from .runner import BusyError, CommandTimeoutError, ConcurrencyLimiter, run_command
+from .schemas import InputValidationError, validate_tool_input
+from .targets import (TargetDeniedError, TargetResolutionError, TargetValidationError,
+                      resolve_and_pin_target, validate_hostname)
+
+
+def build_ping_argv(address: str) -> list[str]:
+    return ["ping", "-n", "-c", "4", "-W", "2", address]
+
+
+def build_nmap_argv(address: str, ports: Sequence[int]) -> list[str]:
+    return ["nmap", "-n", "-Pn", "-sT", "-p", ",".join(map(str, ports)), "--", address]
+
+
+def build_dig_argv(name: str, record_type: str) -> list[str]:
+    return ["dig", "+time=3", "+tries=1", name, record_type]
+
+
+def build_whois_argv(domain: str, whois_server: str | None = None) -> list[str]:
+    return ["whois", *(["-h", whois_server] if whois_server else []), "--", domain]
+
+
+def build_tracepath_argv(address: str) -> list[str]:
+    return ["tracepath", "-n", address]
+
+
+async def execute_tool(tool_name: str, arguments: Any, config: Config,
+                       limiter: ConcurrencyLimiter, *, runner: Any = run_command,
+                       resolver: Any = None) -> dict[str, Any]:
+    result: dict[str, Any] = {"ok": False, "tool": tool_name, "exit_code": None,
+                              "stdout": "", "stderr": "", "truncated": False,
+                              "untrusted_output": True, "error": None}
+    try:
+        args = validate_tool_input(tool_name, arguments)
+        async with limiter.acquire(tool_name):
+            if tool_name in ("ping", "nmap_scan", "tracepath"):
+                address = await asyncio.to_thread(resolve_and_pin_target, args["target"],
+                                                  config.allowed_cidrs, resolver)
+                if tool_name == "ping":
+                    argv = build_ping_argv(address)
+                elif tool_name == "nmap_scan":
+                    argv = build_nmap_argv(address, args["ports"])
+                else:
+                    argv = build_tracepath_argv(address)
+            elif tool_name == "dig_lookup":
+                argv = build_dig_argv(validate_hostname(args["name"]), args["type"])
+            else:
+                argv = build_whois_argv(validate_hostname(args["domain"], require_domain=True),
+                                        config.whois_server)
+            command = await runner(argv, timeout_s=30.0, max_stdout_bytes=65536,
+                                   max_stderr_bytes=8192)
+            result.update(exit_code=command.exit_code, stdout=command.stdout,
+                          stderr=command.stderr, truncated=command.truncated)
+            if command.exit_code == 0:
+                result["ok"] = True
+            elif tool_name == "ping" and any(x in (command.stdout + command.stderr).lower()
+                                             for x in ("operation not permitted", "cap_net_raw")):
+                result["error"] = {"code": "CAPABILITY_UNAVAILABLE", "message": "ICMP ping is disabled in the hardened default profile (--cap-drop=ALL); re-run with opt-in --cap-add=NET_RAW to enable ping."}
+            else:
+                result["error"] = {"code": "TOOL_FAILED", "message": "Command failed"}
+    except (InputValidationError, TargetValidationError):
+        result["error"] = {"code": "INVALID_INPUT", "message": "Invalid tool input"}
+    except TargetDeniedError:
+        result["error"] = {"code": "TARGET_DENIED", "message": "Target denied"}
+    except TargetResolutionError:
+        result["error"] = {"code": "RESOLUTION_FAILED", "message": "Target resolution failed"}
+    except BusyError:
+        result["error"] = {"code": "BUSY", "message": "Server busy"}
+    except CommandTimeoutError:
+        result["error"] = {"code": "TIMEOUT", "message": "Command timed out"}
+    except OSError:
+        result["error"] = {"code": "TOOL_FAILED", "message": "Command unavailable"}
+    except Exception:
+        result["error"] = {"code": "INTERNAL_ERROR", "message": "Internal error"}
+    return result

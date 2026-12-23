@@ -1,0 +1,188 @@
+"""Pure ASGI request security layer."""
+import asyncio
+import hashlib
+import hmac
+import json
+import time
+from collections import OrderedDict, deque
+from typing import Any
+from urllib.parse import parse_qsl
+
+from .config import Config
+
+
+class HttpSecurityMiddleware:
+    def __init__(self, app: Any, config: Config, token_digest: bytes, *, max_body_bytes: int = 65536,
+                 max_header_bytes: int = 16384, max_json_depth: int = 16,
+                 body_read_timeout_s: float = 10.0, request_timeout_s: float = 35.0,
+                 max_concurrent_requests: int = 8, global_rate_per_min: int = 30,
+                 failed_auth_per_min: int = 10, max_failed_auth_keys: int = 1024):
+        self.app, self.config, self.token_digest = app, config, token_digest
+        self.max_body_bytes, self.max_header_bytes, self.max_json_depth = max_body_bytes, max_header_bytes, max_json_depth
+        self.body_timeout, self.request_timeout = body_read_timeout_s, request_timeout_s
+        self.max_concurrent, self.global_rate, self.auth_rate = max_concurrent_requests, global_rate_per_min, failed_auth_per_min
+        self.max_auth_keys = max_failed_auth_keys
+        self.active = 0
+        self.requests: deque[float] = deque()
+        self.failures: OrderedDict[str, deque[float]] = OrderedDict()
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            return
+
+        async def reject(status: int, message: str, headers: list[tuple[bytes, bytes]] | None = None) -> None:
+            body = json.dumps({"error": message}).encode()
+            await send({"type": "http.response.start", "status": status,
+                        "headers": [(b"content-type", b"application/json"),
+                                    (b"content-length", str(len(body)).encode()), *(headers or [])]})
+            await send({"type": "http.response.body", "body": body})
+
+        retry = [(b"retry-after", b"60")]
+        if self.active >= self.max_concurrent:
+            await reject(429, "Too many requests", retry)
+            return
+        self.active += 1
+        started = False
+        try:
+            now = time.monotonic()
+            while self.requests and self.requests[0] <= now - 60:
+                self.requests.popleft()
+            if len(self.requests) >= self.global_rate:
+                await reject(429, "Too many requests", retry)
+                return
+            self.requests.append(now)
+            headers = scope.get("headers", [])
+            if sum(len(k) + len(v) for k, v in headers) > self.max_header_bytes:
+                await reject(431, "Headers too large")
+                return
+            if scope.get("path") != "/mcp":
+                await reject(404, "Not found")
+                return
+            def values(name: bytes) -> list[bytes]:
+                return [v for k, v in headers if k.lower() == name]
+            hosts = values(b"host")
+            if len(hosts) != 1:
+                await reject(400, "Invalid host")
+                return
+            if hosts[0].decode("latin-1") not in self.config.allowed_hosts:
+                await reject(403, "Host denied")
+                return
+            origins = values(b"origin")
+            if len(origins) > 1 or (origins and origins[0].decode("latin-1") not in self.config.allowed_origins):
+                await reject(403, "Origin denied")
+                return
+            key = str((scope.get("client") or ("unknown",))[0])
+            failures = self.failures.get(key, deque())
+            while failures and failures[0] <= now - 60:
+                failures.popleft()
+            if len(failures) >= self.auth_rate:
+                await reject(429, "Too many requests", retry)
+                return
+            auth = values(b"authorization")
+            parts = auth[0].split() if len(auth) == 1 else []
+            query = scope.get("query_string", b"")
+            query_has_token = any(k.lower() in ("token", "access_token", "authorization")
+                                  for k, _ in parse_qsl(query.decode("latin-1"), keep_blank_values=True))
+            valid = (not query_has_token and len(parts) == 2 and parts[0].lower() == b"bearer"
+                     and hmac.compare_digest(hashlib.sha256(parts[1]).digest(), self.token_digest))
+            if not valid:
+                failures.append(now)
+                self.failures[key] = failures
+                self.failures.move_to_end(key)
+                while len(self.failures) > self.max_auth_keys:
+                    self.failures.popitem(last=False)
+                await reject(401, "Unauthorized", [(b"www-authenticate", b"Bearer")])
+                return
+            if scope.get("method") != "POST":
+                await reject(405, "Method not allowed", [(b"allow", b"POST")])
+                return
+            if values(b"content-encoding"):
+                await reject(415, "Unsupported encoding")
+                return
+            content_type = values(b"content-type")
+            if len(content_type) != 1 or content_type[0].split(b";", 1)[0].strip().lower() != b"application/json":
+                await reject(415, "Unsupported content type")
+                return
+            accept = values(b"accept")
+            def permits_json(part: bytes) -> bool:
+                segments = [x.strip().lower() for x in part.split(b";")]
+                if segments[0] not in (b"application/json", b"*/*"):
+                    return False
+                for parameter in segments[1:]:
+                    key, separator, value = parameter.partition(b"=")
+                    if separator and key.strip() == b"q":
+                        try:
+                            return 0 < float(value.strip()) <= 1
+                        except ValueError:
+                            return False
+                return True
+            if accept and not any(permits_json(part) for value in accept for part in value.split(b",")):
+                await reject(406, "Not acceptable")
+                return
+            lengths = values(b"content-length")
+            if len(lengths) > 1 or (lengths and (not lengths[0].isdigit() or
+                    len(lengths[0]) > 20 or int(lengths[0]) > self.max_body_bytes)):
+                await reject(413, "Body too large")
+                return
+            async def read_body() -> bytes:
+                body = bytearray()
+                while True:
+                    message = await receive()
+                    if message["type"] != "http.request":
+                        raise ValueError
+                    chunk = message.get("body", b"")
+                    if len(body) + len(chunk) > self.max_body_bytes:
+                        raise OverflowError
+                    body.extend(chunk)
+                    if not message.get("more_body", False):
+                        return bytes(body)
+            try:
+                body = await asyncio.wait_for(read_body(), self.body_timeout)
+            except TimeoutError:
+                await reject(408, "Request timeout")
+                return
+            except OverflowError:
+                await reject(413, "Body too large")
+                return
+            except ValueError:
+                await reject(400, "Invalid request")
+                return
+            try:
+                document = json.loads(body, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+                def depth(value: Any) -> int:
+                    if isinstance(value, dict):
+                        return 1 + max((depth(v) for v in value.values()), default=0)
+                    if isinstance(value, list):
+                        return 1 + max((depth(v) for v in value), default=0)
+                    return 0
+                if not isinstance(document, dict) or depth(document) > self.max_json_depth:
+                    raise ValueError
+            except (ValueError, UnicodeError, RecursionError):
+                await reject(400, "Invalid JSON")
+                return
+            delivered = False
+            async def replay() -> dict[str, Any]:
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await receive()
+            async def filtered_send(message: dict[str, Any]) -> None:
+                nonlocal started
+                if message["type"] == "http.response.start":
+                    started = True
+                    message = dict(message, headers=[(k, v) for k, v in message.get("headers", []) if k.lower() != b"server"])
+                await send(message)
+            try:
+                await asyncio.wait_for(self.app(scope, replay, filtered_send), self.request_timeout)
+            except TimeoutError:
+                if not started:
+                    await reject(504, "Request timeout")
+            except Exception:
+                if not started:
+                    await reject(500, "Internal error")
+        finally:
+            self.active -= 1

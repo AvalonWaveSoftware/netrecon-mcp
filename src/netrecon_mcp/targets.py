@@ -1,0 +1,104 @@
+"""Validate targets and pin DNS results to authorized numeric addresses."""
+import ipaddress
+import re
+import socket
+from collections.abc import Callable, Sequence
+
+
+class TargetValidationError(ValueError):
+    pass
+
+
+class TargetDeniedError(ValueError):
+    pass
+
+
+class TargetResolutionError(ValueError):
+    pass
+
+
+def validate_ip_literal(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if not isinstance(value, str) or not value.isascii() or any(c in value for c in "%[]"):
+        raise TargetValidationError("Invalid IP literal")
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise TargetValidationError("Invalid IP literal") from exc
+    return ip
+
+
+def validate_hostname(value: str, *, require_domain: bool = False) -> str:
+    if not isinstance(value, str) or not value.isascii() or not value:
+        raise TargetValidationError("Invalid hostname")
+    name = value.removesuffix(".")
+    if not name or len(name) > 253 or len(value) > 254:
+        raise TargetValidationError("Invalid hostname")
+    labels = name.split(".")
+    if any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", x)
+           for x in labels):
+        raise TargetValidationError("Invalid hostname")
+    if require_domain:
+        try:
+            ipaddress.ip_address(name)
+        except ValueError:
+            pass
+        else:
+            raise TargetValidationError("A domain name is required")
+        if len(labels) < 2 or labels[-1].isdigit():
+            raise TargetValidationError("A domain name is required")
+    return name.lower()
+
+
+def check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+                     allowed_cidrs: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] = ()) -> None:
+    if not isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        raise TargetDeniedError("Target address denied")
+    embedded = []
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            embedded.append(ip.ipv4_mapped)
+        elif int(ip) >> 32 == 0 and int(ip) > 1:
+            embedded.append(ipaddress.IPv4Address(int(ip) & 0xffffffff))
+        if ip.sixtofour:
+            embedded.append(ip.sixtofour)
+        if ip.teredo:
+            embedded.extend(ip.teredo)
+    addresses = embedded if isinstance(ip, ipaddress.IPv6Address) and (ip.ipv4_mapped or (int(ip) >> 32 == 0 and int(ip) > 1)) else [ip, *embedded]
+    for address in addresses:
+        if (address.is_unspecified or address.is_multicast
+                or address == ipaddress.ip_address("169.254.169.254")
+                or address == ipaddress.ip_address("255.255.255.255")):
+            raise TargetDeniedError("Target address denied")
+        explicitly_allowed = any(address.version == net.version and address in net
+                                 for net in allowed_cidrs)
+        if not explicitly_allowed and (not address.is_global or address.is_reserved
+                                       or address.is_loopback or address.is_link_local):
+            raise TargetDeniedError("Target address denied")
+
+
+def resolve_and_pin_target(target: str,
+                           allowed_cidrs: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] = (),
+                           resolver: Callable[[str], Sequence[str]] | None = None) -> str:
+    try:
+        ip = validate_ip_literal(target)
+    except TargetValidationError:
+        name = validate_hostname(target)
+        # Numeric-looking invalid addresses must not be reinterpreted by DNS.
+        if re.fullmatch(r"[0-9.]+", name) or name.lower().startswith("0x"):
+            raise TargetValidationError("Invalid target")
+        try:
+            answers = (resolver(name) if resolver is not None else
+                       [item[4][0] for item in socket.getaddrinfo(
+                           name, None, proto=socket.IPPROTO_TCP)])
+            addresses = [validate_ip_literal(item) for item in answers]
+        except TargetValidationError as exc:
+            raise TargetResolutionError("Invalid DNS response") from exc
+        except (OSError, ValueError, TypeError) as exc:
+            raise TargetResolutionError("Target resolution failed") from exc
+        if not addresses:
+            raise TargetResolutionError("Target resolution failed")
+        for ip in addresses:
+            check_ip_allowed(ip, allowed_cidrs)
+        return str(addresses[0])
+    check_ip_allowed(ip, allowed_cidrs)
+    return str(ip)

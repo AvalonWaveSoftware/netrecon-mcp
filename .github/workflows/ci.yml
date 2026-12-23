@@ -13,8 +13,7 @@ on:
       - "feat/**"
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -152,6 +151,7 @@ jobs:
               /app/licenses/NOTICE \
               /app/licenses/NMAP-LICENSE.txt \
               /app/licenses/SOURCE-POINTERS.txt \
+              /app/licenses/THIRD-PARTY-LICENSES \
               /app/rpm-manifest.txt \
               /app/licenses/rpm-license-files.txt \
               /usr/share/licenses/nmap/LICENSE \
@@ -164,6 +164,7 @@ jobs:
               /app/licenses/NOTICE \
               /app/licenses/NMAP-LICENSE.txt \
               /app/licenses/SOURCE-POINTERS.txt \
+              /app/licenses/THIRD-PARTY-LICENSES \
               /app/rpm-manifest.txt \
               /app/licenses/rpm-license-files.txt; do
               test "$(stat -c "%u:%g:%a" "$f")" = "0:0:444"
@@ -216,3 +217,15 @@ jobs:
           print("Zero file capabilities confirmed.")
           PY
           '
+
+      - name: Verify image RPM manifest and licenses
+        run: |
+          IMAGE_NMAP_SRPM="$(podman run --rm --entrypoint /usr/bin/rpm localhost/netrecon-mcp:ci -q --qf '%{SOURCERPM}\n' nmap)"
+          podman run --rm --entrypoint /bin/cat localhost/netrecon-mcp:ci /app/rpm-manifest.txt > "${RUNNER_TEMP}/image-rpm-manifest.txt"
+          test -s "${RUNNER_TEMP}/image-rpm-manifest.txt"
+          diff -u rpm-manifest.txt "${RUNNER_TEMP}/image-rpm-manifest.txt"
+          python3 scripts/verify_srpm_and_licenses.py \
+            --manifest rpm-manifest.txt \
+            --third-party THIRD-PARTY-LICENSES \
+            --notice NOTICE \
+            --image-nmap-srpm "${IMAGE_NMAP_SRPM}"

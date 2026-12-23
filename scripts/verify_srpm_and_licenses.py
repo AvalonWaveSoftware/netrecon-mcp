@@ -52,7 +52,7 @@ def _read_regular_text_file(path: Path, *, label: str) -> str:
     path = Path(path)
     if path.is_symlink():
         raise ValueError(f"{label} must not be a symlink: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -88,7 +88,7 @@ def _sha256_regular_file(path: Path, *, label: str) -> str:
     path = Path(path)
     if path.is_symlink():
         raise ValueError(f"{label} must not be a symlink: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -172,6 +172,23 @@ def parse_rpm_manifest(manifest_path: Path) -> list[ManifestRow]:
         seen_nevras.add(nevra)
         rows.append(ManifestRow(nevra=nevra, sourcerpm=sourcerpm, license_expr=license_expr))
     return rows
+
+
+def extract_spdx_licenses_from_manifest(manifest_path: Path) -> list[str]:
+    """Return sorted unique license and exception tokens, including our own license."""
+    tokens = {"BSD-3-Clause"}
+    for row in parse_rpm_manifest(manifest_path):
+        for token in re.split(r"\s+|[()]", row.license_expr):
+            if token and token not in {"AND", "OR", "WITH"}:
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+:-]*", token):
+                    raise ValueError(f"Invalid license token: {token!r}")
+                tokens.add(token)
+    return sorted(tokens)
+
+
+def format_oci_licenses_label(manifest_path: Path) -> str:
+    """Format the complete manifest license token inventory for the OCI label."""
+    return " AND ".join(extract_spdx_licenses_from_manifest(manifest_path))
 
 
 def parse_srpm_nvr(srpm_filename: str) -> tuple[str, str, str]:
@@ -341,11 +358,11 @@ def verify_srpm_match(
     srpm_name: str | None = None,
     srpm_file: Path | None = None,
     image_nmap_srpm: str | None = None,
-) -> dict[str, str]:
+) -> dict[str, str | bool]:
     """Verify nmap SRPM name, image RPM query, and SRPM file/header against rpm-manifest.txt."""
     manifest_path = Path(manifest_path)
     expected = get_expected_nmap_srpm(manifest_path)
-    result: dict[str, str] = {
+    result: dict[str, str | bool] = {
         "expected_srpm": expected,
         "manifest": str(manifest_path),
     }
@@ -384,43 +401,52 @@ def verify_srpm_match(
         result["srpm_file"] = str(srpm_path)
         result["srpm_sha256"] = sha256_hex
 
-        if RPM_BIN.is_file() and os.access(RPM_BIN, os.X_OK):
-            cmd = [
-                "rpm",
-                "-qp",
-                "--qf",
-                "%{NAME}-%{VERSION}-%{RELEASE}.src.rpm",
-                str(srpm_path),
-            ]
+        if not RPM_BIN.is_file() or not os.access(RPM_BIN, os.X_OK):
+            raise RuntimeError(f"RPM executable is missing or not executable: {RPM_BIN}")
+
+        nmap_rows = [row for row in parse_rpm_manifest(manifest_path)
+                     if row.nevra.rsplit("-", 2)[0] == "nmap"]
+        if len(nmap_rows) != 1:
+            raise ValueError("Expected exactly one nmap package in rpm-manifest")
+        version = nmap_rows[0].nevra.rsplit("-", 2)[1]
+        epoch_parts = version.split(":")
+        if len(epoch_parts) > 2 or (len(epoch_parts) == 2 and not epoch_parts[0].isdigit()):
+            raise ValueError(f"Invalid nmap epoch in manifest: {nmap_rows[0].nevra!r}")
+        expected_epoch = epoch_parts[0] if len(epoch_parts) == 2 else "0"
+
+        commands = [
+            [str(RPM_BIN), "-qp", "--qf",
+             "%{SOURCEPACKAGE}\t%{SOURCERPM}\t%{NAME}\t%{EPOCHNUM}\t"
+             "%{NAME}-%{VERSION}-%{RELEASE}.src.rpm", "--", str(srpm_path)],
+            [str(RPM_BIN), "-K", "--nosignature", "--", str(srpm_path)],
+        ]
+        outputs = []
+        for cmd in commands:
             try:
                 proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    shell=False,
+                    cmd, capture_output=True, text=True, check=False, shell=False,
                     timeout=RPM_QUERY_TIMEOUT_SECONDS,
                     env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
                 )
             except (OSError, subprocess.SubprocessError) as exc:
-                raise ValueError(
-                    f"Failed to execute rpm header query on {srpm_path}: {exc}"
-                ) from exc
-
+                raise ValueError(f"Failed to execute RPM verification on {srpm_path}: {exc}") from exc
             if proc.returncode != 0:
-                stderr_msg = proc.stderr.strip() or f"exit code {proc.returncode}"
-                raise ValueError(f"RPM header query failed for {srpm_path}: {stderr_msg}")
+                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+                raise ValueError(f"RPM verification failed for {srpm_path}: {detail}")
+            outputs.append(proc.stdout)
 
-            header_srpm = proc.stdout.strip()
-            if header_srpm != expected:
-                raise ValueError(
-                    f"RPM header NEVRA mismatch for {srpm_path}: "
-                    f"got {header_srpm!r}, expected {expected!r}"
-                )
-            result["rpm_header_verified"] = "true"
-            result["rpm_header_srpm"] = header_srpm
-        else:
-            result["rpm_header_verified"] = "skipped"
+        fields = outputs[0].strip().split("\t")
+        expected_fields = ["1", "(none)", "nmap", expected_epoch, expected]
+        if fields != expected_fields:
+            raise ValueError(
+                f"RPM header mismatch for {srpm_path}: got {fields!r}, "
+                f"expected {expected_fields!r}"
+            )
+        result.update({
+            "sourcepackage": fields[0], "sourcerpm": fields[1], "name": fields[2],
+            "epoch": fields[3], "rpm_header_srpm": fields[4],
+            "rpm_header_verified": "true", "digest_check_ok": True,
+        })
 
     return result
 
@@ -476,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     errors: list[str] = []
-    srpm_summary: dict[str, str] | None = None
+    srpm_summary: dict[str, str | bool] | None = None
 
     try:
         errors.extend(
@@ -492,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
             srpm_file=args.srpm_file,
             image_nmap_srpm=args.image_nmap_srpm,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         errors.append(str(exc))
 
     if errors:

@@ -135,10 +135,31 @@ def _make_testable_offline_script(
 def _write_stub_podman(mock_bin: Path, log_file: Path, body: str) -> Path:
     stub = mock_bin / "podman"
     stub.write_text(
-        "#!/usr/bin/env bash\n"
+        "#!/usr/bin/bash\n"
         "set -euo pipefail\n"
         f'printf "%s\\n" "$*" >> "{log_file}"\n'
         f"{body}\n"
+    )
+    stub.chmod(0o755)
+    return stub
+
+
+def _write_stub_skopeo(
+    mock_bin: Path,
+    manifest_file: Path,
+    log_file: Path | None = None,
+) -> Path:
+    stub = mock_bin / "skopeo"
+    log_line = f'printf "%s\\n" "$*" >> "{log_file}"\n' if log_file is not None else ""
+    stub.write_text(
+        "#!/usr/bin/bash\n"
+        "set -euo pipefail\n"
+        f"{log_line}"
+        'if [[ "$1" == "inspect" && "$2" == "--raw" && "$3" == "--policy" ]]; then\n'
+        f'    cat -- "{manifest_file}"\n'
+        "    exit 0\n"
+        "fi\n"
+        "exit 2\n"
     )
     stub.chmod(0o755)
     return stub
@@ -175,7 +196,7 @@ def test_m3_helper_scripts_sanitize_environment_and_signature_policy(script: Pat
     assert 'PATH="/usr/sbin:/usr/bin:/sbin:/bin"' in exported
     assert 'LC_ALL="C"' in exported
     assert "IFS=$' \\t\\n'" in exported
-    assert "--policy /etc/containers/policy.json" not in text
+    assert not re.search(r"\bpodman\b[^\n]*--policy\b", text)
 
 
 def test_m3_podman_signature_policy_flags() -> None:
@@ -188,7 +209,11 @@ def test_m3_podman_signature_policy_flags() -> None:
     assert (
         'podman load --signature-policy /etc/containers/policy.json -i "$archive"' in offline_text
     )
-    assert "--policy /etc/containers/policy.json" not in offline_text
+    assert not re.search(r"\bpodman\b[^\n]*--policy\b", offline_text)
+    assert (
+        'skopeo inspect --raw --policy /etc/containers/policy.json "oci-archive:$archive"'
+        in offline_text
+    )
 
 
 def test_h4_offline_load_validates_four_args_and_manifest_resolution() -> None:
@@ -224,7 +249,7 @@ def test_m2_offline_load_cleans_up_on_image_id_mismatch(tmp_path: Path) -> None:
     """NR-F5-M2: Image ID mismatch removes loaded image via podman rmi and deletes archive."""
     text = OFFLINE_SCRIPT.read_text()
     assert "podman rmi --force --" in text
-    assert "cleanup_loaded_images" in text
+    assert "cleanup_newly_loaded_images" in text
 
     mock_bin = tmp_path / "bin"
     mock_bin.mkdir()
@@ -232,17 +257,24 @@ def test_m2_offline_load_cleans_up_on_image_id_mismatch(tmp_path: Path) -> None:
     offline_dir.mkdir(mode=0o700)
     log_file = tmp_path / "podman.log"
 
-    expected_digest = "1" * 64
+    manifest_bytes = b'{"schemaVersion":2,"test":"id-mismatch"}'
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_bytes(manifest_bytes)
+    expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
     expected_id = "2" * 64
     wrong_id = "9" * 64
     staged, archive_sha = _create_staged_archive(tmp_path)
 
+    _write_stub_skopeo(mock_bin, manifest_file)
     _write_stub_podman(
         mock_bin,
         log_file,
         textwrap.dedent(
             f"""\
             case "$1" in
+                images)
+                    exit 0
+                    ;;
                 load)
                     printf 'Loaded image: sha256:{wrong_id}\\n'
                     ;;
@@ -273,7 +305,7 @@ def test_m2_offline_load_cleans_up_on_image_id_mismatch(tmp_path: Path) -> None:
         line.startswith("load --signature-policy /etc/containers/policy.json -i ")
         for line in log_lines
     )
-    assert f"rmi --force -- sha256:{wrong_id}" in log_lines
+    assert f"rmi --force -- {wrong_id}" in log_lines
     assert not (offline_dir / "netrecon-mcp.ociarchive").exists()
     assert not list(offline_dir.glob(".netrecon-mcp.*"))
 
@@ -300,17 +332,24 @@ def test_m2_offline_load_cleans_up_on_manifest_digest_mismatch(
     offline_dir.mkdir(mode=0o700)
     log_file = tmp_path / "podman.log"
 
-    expected_digest = "3" * 64
+    manifest_bytes = b'{"schemaVersion":2,"test":"manifest-mismatch"}'
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_bytes(manifest_bytes)
+    expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
     expected_id = "4" * 64
     target_ref = f"{REPO}@sha256:{expected_digest}"
     staged, archive_sha = _create_staged_archive(tmp_path)
 
+    _write_stub_skopeo(mock_bin, manifest_file)
     _write_stub_podman(
         mock_bin,
         log_file,
         textwrap.dedent(
             f"""\
             case "$1" in
+                images)
+                    exit 0
+                    ;;
                 load)
                     printf 'Loaded image: sha256:{expected_id}\\n'
                     ;;
@@ -347,7 +386,7 @@ def test_m2_offline_load_cleans_up_on_manifest_digest_mismatch(
     assert result.returncode != 0
     assert expected_error in result.stderr
     log_lines = log_file.read_text().splitlines()
-    assert f"rmi --force -- sha256:{expected_id}" in log_lines
+    assert f"rmi --force -- {expected_id}" in log_lines
     assert not (offline_dir / "netrecon-mcp.ociarchive").exists()
 
 
@@ -359,17 +398,24 @@ def test_h4_offline_load_succeeds_when_digest_and_image_id_match(tmp_path: Path)
     offline_dir.mkdir(mode=0o700)
     log_file = tmp_path / "podman.log"
 
-    expected_digest = "5" * 64
+    manifest_bytes = b'{"schemaVersion":2,"test":"happy-path"}'
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_bytes(manifest_bytes)
+    expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
     expected_id = "6" * 64
     target_ref = f"{REPO}@sha256:{expected_digest}"
     staged, archive_sha = _create_staged_archive(tmp_path)
 
+    _write_stub_skopeo(mock_bin, manifest_file)
     _write_stub_podman(
         mock_bin,
         log_file,
         textwrap.dedent(
             f"""\
             case "$1" in
+                images)
+                    exit 0
+                    ;;
                 load)
                     printf 'Loaded image: {target_ref}\\n'
                     ;;
@@ -568,13 +614,11 @@ def test_l3_butane_installs_helper_scripts_byte_identically() -> None:
 
 
 def test_butane_cosign_placeholder_comment_is_neutral() -> None:
-    """Butane cosign.pub placeholder uses neutral comment without approval reference."""
+    """Butane cosign.pub omits approval notes and matches deploy/cosign.pub."""
     text = BUTANE.read_text()
     assert "pending Master Chief approval" not in text
 
     parsed = _parse_butane()
     files = {entry["path"]: entry for entry in parsed["storage"]["files"]}
     cosign_inline = files["/etc/containers/keys/netrecon-mcp-cosign.pub"]["contents"]["inline"]
-    assert "# TEST placeholder; replaced with the release public key at publish time." in (
-        cosign_inline
-    )
+    assert cosign_inline == (ROOT / "deploy/cosign.pub").read_text()

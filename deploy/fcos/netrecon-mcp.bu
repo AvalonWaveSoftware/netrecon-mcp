@@ -184,7 +184,8 @@ storage:
         name: root
       contents:
         inline: |
-          #!/usr/bin/env bash
+          #!/usr/bin/bash -p
+          # Invoke as root with a clean environment, e.g.: env -i /usr/local/libexec/netrecon/netrecon-pull-verify.sh ... (or sudo with env_reset).
           set -euo pipefail
           umask 077
           unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE XDG_CONFIG_HOME XDG_DATA_HOME REGISTRY_AUTH_FILE
@@ -236,13 +237,18 @@ storage:
         name: root
       contents:
         inline: |
-          #!/usr/bin/env bash
+          #!/usr/bin/bash -p
+          # Invoke as root with a clean environment, e.g.: env -i /usr/local/libexec/netrecon/netrecon-offline-load.sh ... (or sudo with env_reset).
           set -euo pipefail
           umask 077
           unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE XDG_CONFIG_HOME XDG_DATA_HOME REGISTRY_AUTH_FILE
           export HOME="/root" PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL="C" IFS=$' \t\n'
 
           fail() { printf '%s\n' "$*" >&2; exit 1; }
+          normalize_sha256() {
+              [[ "$#" == 1 && "$1" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || return 1
+              printf '%s\n' "${1#sha256:}"
+          }
           check_ancestors() {
               local path="$1" dir metadata uid gid mode
               [[ "$path" == /* && "$path" != *'/../'* && "$path" != */.. && "$path" != *'/./'* && "$path" != */. ]] || fail "Invalid path"
@@ -272,9 +278,9 @@ storage:
           expected_hash="$2"
           expected_digest_arg="$3"
           expected_id_arg="$4"
-          [[ "$expected_hash" =~ ^[0-9a-f]{64}$ && "$expected_digest_arg" =~ ^(sha256:)?[0-9a-f]{64}$ && "$expected_id_arg" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || fail "Invalid hash, manifest digest, or image ID"
-          expected_digest="${expected_digest_arg#sha256:}"
-          expected_id="${expected_id_arg#sha256:}"
+          [[ "$expected_hash" =~ ^[0-9a-f]{64}$ ]] || fail "Invalid hash, manifest digest, or image ID"
+          expected_digest="$(normalize_sha256 "$expected_digest_arg")" || fail "Invalid hash, manifest digest, or image ID"
+          expected_id="$(normalize_sha256 "$expected_id_arg")" || fail "Invalid hash, manifest digest, or image ID"
           offline_dir=/var/lib/netrecon-mcp/offline
           archive="$offline_dir/netrecon-mcp.ociarchive"
           lockfile="$offline_dir/.netrecon-offline-load.lock"
@@ -309,15 +315,63 @@ storage:
           [[ "$actual_hash" == "$expected_hash" ]] || fail "Archive SHA-256 mismatch"
           mv -f -- "$tmp" "$archive"
           tmp=''
-          load_output="$(podman load --signature-policy /etc/containers/policy.json -i "$archive")" || fail "Image load failed"
+          archive_manifest_digest="$(skopeo inspect --raw --policy /etc/containers/policy.json "oci-archive:$archive" | sha256sum)" || fail "Archive manifest inspection failed"
+          archive_manifest_digest="${archive_manifest_digest%% *}"
+          [[ "$archive_manifest_digest" == "$expected_digest" ]] || fail "Archive manifest digest mismatch"
+          declare -A preexisting_ids=()
+          preexisting_output="$(podman images --no-trunc -q)" || fail "Cannot list existing images"
+          while IFS= read -r existing_id; do
+              [[ -n "$existing_id" ]] || continue
+              norm_existing_id="$(normalize_sha256 "$existing_id")" || fail "Invalid existing image ID"
+              preexisting_ids["$norm_existing_id"]=1
+          done <<< "$preexisting_output"
           loaded_ids=()
-          cleanup_loaded_images() {
-              local id
-              (( ${#loaded_ids[@]} )) || return 0
-              for id in "${loaded_ids[@]}"; do
-                  podman rmi --force -- "$id" >/dev/null 2>&1 || true
-              done
+          cleanup_newly_loaded_images() {
+              local id current_output current_id norm_id failed=0
+              local -A cleanup_targets=()
+              if (( ${#loaded_ids[@]} )); then
+                  for id in "${loaded_ids[@]}"; do
+                      if [[ -z "${preexisting_ids[$id]+x}" ]]; then
+                          cleanup_targets["$id"]=1
+                      fi
+                  done
+              fi
+              if current_output="$(podman images --no-trunc -q)"; then
+                  while IFS= read -r current_id; do
+                      [[ -n "$current_id" ]] || continue
+                      if norm_id="$(normalize_sha256 "$current_id")"; then
+                          if [[ -z "${preexisting_ids[$norm_id]+x}" ]]; then
+                              cleanup_targets["$norm_id"]=1
+                          fi
+                      else
+                          printf 'Image cleanup failed: invalid image ID %s\n' "$current_id" >&2
+                          failed=1
+                      fi
+                  done <<< "$current_output"
+              else
+                  printf '%s\n' 'Image cleanup failed: cannot list images' >&2
+                  failed=1
+              fi
+              if (( ${#cleanup_targets[@]} )); then
+                  for id in "${!cleanup_targets[@]}"; do
+                      if ! podman rmi --force -- "$id" >/dev/null; then
+                          printf 'Image cleanup failed for %s\n' "$id" >&2
+                          failed=1
+                      fi
+                  done
+              fi
+              return "$failed"
           }
+          fail_after_load() {
+              local msg="$1"
+              if ! cleanup_newly_loaded_images; then
+                  fail "$msg (image cleanup also failed)"
+              fi
+              fail "$msg"
+          }
+          if ! load_output="$(podman load --signature-policy /etc/containers/policy.json -i "$archive")"; then
+              fail_after_load "Image load failed"
+          fi
           loaded_refs=()
           invalid_ref=0
           while IFS= read -r line; do
@@ -334,42 +388,43 @@ storage:
           done <<< "$load_output"
           if (( ${#loaded_refs[@]} == 0 )); then
               if (( invalid_ref )); then
-                  fail "Invalid loaded image reference"
+                  fail_after_load "Invalid loaded image reference"
               fi
-              fail "No loaded image could be verified"
+              fail_after_load "No loaded image could be verified"
           fi
           mismatch=0
+          verified_expected_id=0
           for ref in "${loaded_refs[@]}"; do
-              if ! image_id="$(podman image inspect --format '{{.Id}}' -- "$ref" 2>/dev/null)"; then
+              if ! raw_image_id="$(podman image inspect --format '{{.Id}}' -- "$ref" 2>/dev/null)"; then
                   mismatch=1
                   continue
               fi
-              if [[ "$image_id" =~ ^(sha256:)?[0-9a-f]{64}$ ]]; then
-                  loaded_ids+=("$image_id")
+              if ! image_id="$(normalize_sha256 "$raw_image_id")"; then
+                  mismatch=1
+                  continue
+              fi
+              loaded_ids+=("$image_id")
+              if [[ "$image_id" == "$expected_id" ]]; then
+                  verified_expected_id=1
               else
-                  mismatch=1
-                  continue
-              fi
-              if [[ "$image_id" != "sha256:$expected_id" ]]; then
                   mismatch=1
               fi
           done
           if (( invalid_ref )); then
-              cleanup_loaded_images
-              fail "Invalid loaded image reference"
+              fail_after_load "Invalid loaded image reference"
           fi
-          if (( mismatch )); then
-              cleanup_loaded_images
-              fail "Loaded image ID mismatch"
+          if (( mismatch || ! verified_expected_id )); then
+              fail_after_load "Loaded image ID mismatch"
           fi
           target_ref="ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${expected_digest}"
-          resolved_id="$(podman image inspect --format '{{.Id}}' -- "$target_ref" 2>/dev/null)" || {
-              cleanup_loaded_images
-              fail "Pinned GHCR manifest digest does not resolve locally"
-          }
-          if [[ ! "$resolved_id" =~ ^(sha256:)?[0-9a-f]{64}$ || "${resolved_id#sha256:}" != "$expected_id" ]]; then
-              cleanup_loaded_images
-              fail "Pinned GHCR manifest digest resolved to unexpected image ID"
+          if ! raw_resolved_id="$(podman image inspect --format '{{.Id}}' -- "$target_ref" 2>/dev/null)"; then
+              fail_after_load "Pinned GHCR manifest digest does not resolve locally"
+          fi
+          if ! resolved_id="$(normalize_sha256 "$raw_resolved_id")"; then
+              fail_after_load "Pinned GHCR manifest digest resolved to unexpected image ID"
+          fi
+          if [[ "$resolved_id" != "$expected_id" || "$verified_expected_id" != 1 ]]; then
+              fail_after_load "Pinned GHCR manifest digest resolved to unexpected image ID"
           fi
           printf 'Verified manifest digest: sha256:%s\nVerified image ID: sha256:%s\n' "$expected_digest" "$expected_id"
     - path: /usr/local/libexec/netrecon/netrecon-secret-provision.sh
@@ -381,7 +436,8 @@ storage:
         name: root
       contents:
         inline: |
-          #!/usr/bin/env bash
+          #!/usr/bin/bash -p
+          # Invoke as root with a clean environment, e.g.: env -i /usr/local/libexec/netrecon/netrecon-secret-provision.sh ... (or sudo with env_reset).
           set -euo pipefail
           umask 077
           unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE XDG_CONFIG_HOME XDG_DATA_HOME REGISTRY_AUTH_FILE

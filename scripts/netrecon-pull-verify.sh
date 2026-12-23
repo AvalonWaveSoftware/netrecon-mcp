@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/usr/bin/bash -p
+# Invoke as root with a clean environment, e.g.: env -i /usr/local/libexec/netrecon/netrecon-pull-verify.sh ... (or sudo with env_reset).
 set -euo pipefail
 umask 077
 unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE XDG_CONFIG_HOME XDG_DATA_HOME REGISTRY_AUTH_FILE

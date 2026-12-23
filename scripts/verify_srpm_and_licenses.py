@@ -52,8 +52,8 @@ NON_SPDX_TOKEN_MAP: dict[str, str] = {
     "ClassPath-exception-2.0": "Classpath-exception-2.0",
 }
 
-# Documented non-license RPM database metadata tokens excluded from OCI SPDX
-# license expressions (specifically "pubkey" from gpg-pubkey pseudo-packages).
+# Documented non-license RPM database metadata token excluded ONLY on standalone
+# gpg-pubkey pseudo-package rows (sourcerpm == "(none)", license == "pubkey").
 IGNORED_NON_LICENSE_TOKENS: frozenset[str] = frozenset({"pubkey"})
 
 # Canonical SPDX exception identifiers permitted ONLY on the right-hand side of
@@ -366,17 +366,42 @@ def _tokenize_spdx_expression(expr: str) -> list[tuple[str, str]]:
     return tokens
 
 
-def _parse_spdx_expression(
-    expr: str, *, allow_manifest_normalization: bool
-) -> list[str]:
-    """Parse and validate an SPDX expression, preserving '<license> WITH <exception>' pairs.
+@dataclass(frozen=True)
+class _SpdxLicense:
+    """Atomic SPDX license expression: '<LicenseID>' or '<LicenseID> WITH <ExceptionID>'."""
 
-    Enforces fail-closed SPDX 2.x grammar (WITH > AND > OR, balanced parentheses up to
-    MAX_SPDX_PAREN_DEPTH). Never splits on WITH to emit standalone exceptions.
+    license_id: str
+    exception_id: str | None = None
+
+
+@dataclass(frozen=True)
+class _SpdxAnd:
+    """SPDX conjunction ('A AND B')."""
+
+    children: tuple[_SpdxNode, ...]
+
+
+@dataclass(frozen=True)
+class _SpdxOr:
+    """SPDX disjunction ('A OR B')."""
+
+    children: tuple[_SpdxNode, ...]
+
+
+_SpdxNode = _SpdxLicense | _SpdxAnd | _SpdxOr
+
+
+def _parse_spdx_ast(
+    expr: str, *, allow_manifest_normalization: bool
+) -> _SpdxNode:
+    """Parse and validate an SPDX expression into an AST.
+
+    Enforces fail-closed SPDX 2.x grammar (parentheses > WITH > AND > OR,
+    balanced parentheses up to MAX_SPDX_PAREN_DEPTH). Never drops non-license
+    tokens (such as 'pubkey') and never splits WITH into standalone exceptions.
     """
     tokens = _tokenize_spdx_expression(expr)
     index = 0
-    terms: list[str] = []
 
     def peek() -> tuple[str, str] | None:
         return tokens[index] if index < len(tokens) else None
@@ -392,21 +417,27 @@ def _parse_spdx_expression(
         index += 1
         return tok[1]
 
-    def parse_or(depth: int) -> None:
+    def parse_or(depth: int) -> _SpdxNode:
         nonlocal index
-        parse_and(depth)
+        branches: list[_SpdxNode] = [parse_and(depth)]
         while (tok := peek()) is not None and tok[0] == "OR":
             index += 1
-            parse_and(depth)
+            branches.append(parse_and(depth))
+        if len(branches) == 1:
+            return branches[0]
+        return _SpdxOr(tuple(branches))
 
-    def parse_and(depth: int) -> None:
+    def parse_and(depth: int) -> _SpdxNode:
         nonlocal index
-        parse_atom(depth)
+        conjuncts: list[_SpdxNode] = [parse_atom(depth)]
         while (tok := peek()) is not None and tok[0] == "AND":
             index += 1
-            parse_atom(depth)
+            conjuncts.append(parse_atom(depth))
+        if len(conjuncts) == 1:
+            return conjuncts[0]
+        return _SpdxAnd(tuple(conjuncts))
 
-    def parse_atom(depth: int) -> None:
+    def parse_atom(depth: int) -> _SpdxNode:
         nonlocal index
         tok = peek()
         if tok is None:
@@ -417,9 +448,9 @@ def _parse_spdx_expression(
                     f"SPDX expression exceeds maximum nesting depth ({MAX_SPDX_PAREN_DEPTH})"
                 )
             index += 1
-            parse_or(depth + 1)
+            node = parse_or(depth + 1)
             consume("RPAREN")
-            return
+            return node
         if tok[0] != "ID":
             raise ValueError(f"Unexpected token {tok[1]!r} in SPDX expression: {expr!r}")
 
@@ -446,11 +477,7 @@ def _parse_spdx_expression(
                 raise ValueError(
                     f"Unknown or non-SPDX exception token after WITH: {raw_exception!r}"
                 )
-            terms.append(f"{norm_license} WITH {norm_exception}")
-            return
-
-        if allow_manifest_normalization and raw_license in IGNORED_NON_LICENSE_TOKENS:
-            return
+            return _SpdxLicense(license_id=norm_license, exception_id=norm_exception)
 
         norm_license = (
             NON_SPDX_TOKEN_MAP.get(raw_license, raw_license)
@@ -463,49 +490,130 @@ def _parse_spdx_expression(
             )
         if not _is_valid_spdx_license_id(norm_license):
             raise ValueError(f"Unknown or non-SPDX license token: {raw_license!r}")
-        terms.append(norm_license)
+        return _SpdxLicense(license_id=norm_license)
 
-    parse_or(0)
+    root = parse_or(0)
     if index != len(tokens):
         raise ValueError(
             f"Unexpected trailing token {tokens[index][1]!r} in SPDX expression: {expr!r}"
         )
-    return terms
+    return root
+
+
+def _split_top_level_and(node: _SpdxNode) -> list[_SpdxNode]:
+    """Split a top-level SPDX AND tree into its conjuncts while preserving OR nodes."""
+    if isinstance(node, _SpdxAnd):
+        conjuncts: list[_SpdxNode] = []
+        for child in node.children:
+            conjuncts.extend(_split_top_level_and(child))
+        return conjuncts
+    return [node]
+
+
+def _format_spdx_node(node: _SpdxNode, *, parent_op: str | None = None) -> str:
+    """Format a validated SPDX AST node unambiguously.
+
+    Parenthesizes AND nodes inside OR for clarity and wraps OR nodes inside AND
+    or as top-level conjuncts so precedence is unambiguous when joined with AND.
+    """
+    if isinstance(node, _SpdxLicense):
+        if node.exception_id is not None:
+            return f"{node.license_id} WITH {node.exception_id}"
+        return node.license_id
+    if isinstance(node, _SpdxAnd):
+        rendered = " AND ".join(
+            _format_spdx_node(child, parent_op="AND") for child in node.children
+        )
+        return f"({rendered})" if parent_op == "OR" else rendered
+    rendered = " OR ".join(
+        _format_spdx_node(child, parent_op="OR") for child in node.children
+    )
+    return f"({rendered})" if parent_op in {"AND", "TOP_CONJUNCT"} else rendered
+
+
+def _canonicalize_spdx_node(node: _SpdxNode) -> _SpdxNode:
+    """Deterministically flatten, deduplicate, and sort an SPDX AST node."""
+    if isinstance(node, _SpdxLicense):
+        return node
+    if isinstance(node, _SpdxAnd):
+        flattened_and: list[_SpdxNode] = []
+        for child in node.children:
+            canon = _canonicalize_spdx_node(child)
+            if isinstance(canon, _SpdxAnd):
+                flattened_and.extend(canon.children)
+            else:
+                flattened_and.append(canon)
+        unique_and: dict[str, _SpdxNode] = {}
+        for child in flattened_and:
+            unique_and[_format_spdx_node(child, parent_op="AND")] = child
+        ordered_and = tuple(unique_and[key] for key in sorted(unique_and))
+        if len(ordered_and) == 1:
+            return ordered_and[0]
+        return _SpdxAnd(ordered_and)
+
+    flattened_or: list[_SpdxNode] = []
+    for child in node.children:
+        canon = _canonicalize_spdx_node(child)
+        if isinstance(canon, _SpdxOr):
+            flattened_or.extend(canon.children)
+        else:
+            flattened_or.append(canon)
+    unique_or: dict[str, _SpdxNode] = {}
+    for child in flattened_or:
+        unique_or[_format_spdx_node(child, parent_op="OR")] = child
+    ordered_or = tuple(unique_or[key] for key in sorted(unique_or))
+    if len(ordered_or) == 1:
+        return ordered_or[0]
+    return _SpdxOr(ordered_or)
+
+
+def _is_gpg_pubkey_pseudo_package(row: ManifestRow) -> bool:
+    """Return True only for a standalone gpg-pubkey RPM pseudo-package row."""
+    return (
+        row.nevra.startswith("gpg-pubkey-")
+        and row.sourcerpm == "(none)"
+        and row.license_expr.strip() in IGNORED_NON_LICENSE_TOKENS
+    )
 
 
 def validate_oci_licenses_expression(expr: str) -> list[str]:
     """Validate an OCI org.opencontainers.image.licenses SPDX expression.
 
-    Rejects standalone SPDX exceptions, non-license metadata tokens (e.g. pubkey),
-    unnormalized legacy tokens, unknown non-SPDX identifiers, and malformed
-    AND/OR/WITH grammar. Returns the validated license terms in expression order.
+    Parses and validates the full SPDX grammar (AND, OR, WITH, parentheses),
+    rejecting standalone SPDX exceptions, non-license metadata tokens (e.g.
+    pubkey), unnormalized legacy tokens, unknown non-SPDX identifiers,
+    unbalanced/empty parentheses, and malformed operator sequences. Returns
+    the top-level AND conjunct strings in expression order.
     """
-    terms = _parse_spdx_expression(expr, allow_manifest_normalization=False)
-    if not terms:
-        raise ValueError(f"OCI licenses expression contains no license terms: {expr!r}")
-    return terms
+    ast = _parse_spdx_ast(expr, allow_manifest_normalization=False)
+    conjuncts = _split_top_level_and(ast)
+    return [_format_spdx_node(conjunct, parent_op="TOP_CONJUNCT") for conjunct in conjuncts]
 
 
 def extract_spdx_licenses_from_manifest(manifest_path: Path) -> list[str]:
-    """Return sorted unique normalized SPDX license terms, including our own license.
+    """Return sorted unique canonical SPDX top-level AND conjuncts, including BSD-3-Clause.
 
-    Each term is either "<LicenseID>" or "<LicenseID> WITH <ExceptionID>".
-    Known legacy tokens are normalized via NON_SPDX_TOKEN_MAP, documented
-    non-license RPM metadata tokens in IGNORED_NON_LICENSE_TOKENS are dropped,
-    and unknown or malformed tokens fail closed with ValueError.
+    Each conjunct is a canonicalized "<LicenseID>", "<LicenseID> WITH <ExceptionID>",
+    or parenthesized OR expression "(X OR Y)" preserving SPDX disjunction and WITH
+    structure without flattening OR into AND. Known legacy tokens are normalized via
+    NON_SPDX_TOKEN_MAP; standalone gpg-pubkey pseudo-package rows with sourcerpm
+    "(none)" and license in IGNORED_NON_LICENSE_TOKENS are skipped, while any other
+    occurrence of "pubkey" or unknown/malformed expressions fails closed with ValueError.
     """
-    terms: set[str] = {"BSD-3-Clause"}
+    conjuncts: set[str] = {"BSD-3-Clause"}
     for row in parse_rpm_manifest(manifest_path):
+        if _is_gpg_pubkey_pseudo_package(row):
+            continue
         try:
-            row_terms = _parse_spdx_expression(
-                row.license_expr, allow_manifest_normalization=True
-            )
+            ast = _parse_spdx_ast(row.license_expr, allow_manifest_normalization=True)
         except ValueError as exc:
             raise ValueError(
                 f"Invalid SPDX license expression for {row.nevra}: {exc}"
             ) from exc
-        terms.update(row_terms)
-    return sorted(terms)
+        canonical_ast = _canonicalize_spdx_node(ast)
+        for conjunct in _split_top_level_and(canonical_ast):
+            conjuncts.add(_format_spdx_node(conjunct, parent_op="TOP_CONJUNCT"))
+    return sorted(conjuncts)
 
 
 def format_oci_licenses_label(manifest_path: Path) -> str:

@@ -111,7 +111,8 @@ def check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
 
 def resolve_and_pin_target(target: str,
                            allowed_cidrs: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] = (),
-                           resolver: Callable[[str], Sequence[str]] | None = None) -> str:
+                           resolver: Callable[[str], Sequence[str]] | None = None, *,
+                           extra_policy: Callable | None = None, max_answers: int = 32) -> str:
     try:
         ip = validate_ip_literal(target)
     except TargetValidationError:
@@ -121,9 +122,13 @@ def resolve_and_pin_target(target: str,
             raise TargetValidationError("Invalid target") from None
         try:
             answers = (resolver(name) if resolver is not None else
-                       [item[4][0] for item in socket.getaddrinfo(
-                           name, None, proto=socket.IPPROTO_TCP)])
-            addresses = [validate_ip_literal(item) for item in answers]
+                       (item[4][0] for item in socket.getaddrinfo(
+                           name, None, proto=socket.IPPROTO_TCP)))
+            addresses = []
+            for item in answers:
+                if len(addresses) >= max_answers:
+                    raise TargetResolutionError("Too many DNS answers")
+                addresses.append(validate_ip_literal(item))
         except TargetValidationError as exc:
             raise TargetResolutionError("Invalid DNS response") from exc
         except (OSError, ValueError, TypeError) as exc:
@@ -132,6 +137,10 @@ def resolve_and_pin_target(target: str,
             raise TargetResolutionError("Target resolution failed") from None
         for ip in addresses:
             check_ip_allowed(ip, allowed_cidrs)
+            if extra_policy is not None:
+                extra_policy(ip)
         return str(addresses[0])
     check_ip_allowed(ip, allowed_cidrs)
+    if extra_policy is not None:
+        extra_policy(ip)
     return str(ip)

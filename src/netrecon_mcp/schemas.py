@@ -3,7 +3,7 @@ from typing import Any
 
 ERROR_CODES = ("INVALID_INPUT", "TARGET_DENIED", "RESOLUTION_FAILED", "CAPABILITY_UNAVAILABLE",
                "BUSY", "TIMEOUT", "TOOL_FAILED", "INTERNAL_ERROR")
-TOOL_NAMES = ("ping", "nmap_scan", "dig_lookup", "whois_lookup", "tracepath")
+TOOL_NAMES = ("ping", "nmap_scan", "dig_lookup", "whois_lookup", "tracepath", "http_check")
 DIG_RECORD_TYPES = ("A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "TXT", "CAA", "SRV")
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 253}
 TOOL_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
@@ -12,10 +12,17 @@ TOOL_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
     "dig_lookup": {"type": "object", "properties": {"name": dict(_TEXT), "type": {"type": "string", "enum": list(DIG_RECORD_TYPES)}}, "required": ["name", "type"], "additionalProperties": False},
     "whois_lookup": {"type": "object", "properties": {"domain": dict(_TEXT)}, "required": ["domain"], "additionalProperties": False},
     "tracepath": {"type": "object", "properties": {"target": dict(_TEXT)}, "required": ["target"], "additionalProperties": False},
+    "http_check": {"type": "object", "properties": {
+        "url": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "method": {"type": "string", "enum": ["GET", "HEAD"]},
+        "timeout_s": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10},
+        "max_redirects": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0}},
+        "required": ["url", "method"], "additionalProperties": False},
 }
+TOOL_SCHEMAS = TOOL_INPUT_SCHEMAS
 TOOL_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object", "properties": {
-        "ok": {"type": "boolean"}, "tool": {"type": "string", "enum": [*TOOL_NAMES, "unknown"]},
+        "ok": {"type": "boolean"}, "tool": {"type": "string", "enum": [*TOOL_NAMES[:-1], "unknown"]},
         "exit_code": {"type": ["integer", "null"]}, "stdout": {"type": "string"},
         "stderr": {"type": "string"}, "truncated": {"type": "boolean"},
         "untrusted_output": {"type": "boolean"},
@@ -27,6 +34,25 @@ TOOL_OUTPUT_SCHEMA: dict[str, Any] = {
 }
 
 
+HTTP_CHECK_OUTPUT_SCHEMA = {
+    "type": "object", "properties": {**TOOL_OUTPUT_SCHEMA["properties"],
+        "tool": {"type": "string", "enum": ["http_check"]},
+        "exit_code": {"type": "null"}, "stdout": {"type": "string", "enum": [""]},
+        "stderr": {"type": "string", "enum": [""]},
+        "untrusted_output": {"type": "boolean", "enum": [True]},
+        "data": {"type": "object", "properties": {
+            "status_code": {"type": ["integer", "null"]},
+            "headers": {"type": "array", "items": {"type": "object", "properties": {
+                "name": {"type": "string"}, "value": {"type": "string"}},
+                "required": ["name", "value"], "additionalProperties": False}},
+            "final_url": {"type": ["string", "null"]},
+            "elapsed_ms": {"type": "integer"}, "redirects_followed": {"type": "integer"},
+            "tls": {"type": ["object", "null"]}},
+            "required": ["status_code", "headers", "final_url", "elapsed_ms", "redirects_followed", "tls"],
+            "additionalProperties": False}},
+    "required": [*TOOL_OUTPUT_SCHEMA["required"], "data"], "additionalProperties": False}
+
+
 class InputValidationError(ValueError):
     pass
 
@@ -35,18 +61,21 @@ def validate_tool_input(tool_name: str, arguments: Any) -> dict[str, Any]:
     if tool_name not in TOOL_INPUT_SCHEMAS or not isinstance(arguments, dict):
         raise InputValidationError("Invalid tool input")
     schema = TOOL_INPUT_SCHEMAS[tool_name]
-    if set(arguments) != set(schema["required"]):
+    if not set(schema["required"]) <= set(arguments) or not set(arguments) <= set(schema["properties"]):
         raise InputValidationError("Invalid tool input")
     for key, value in arguments.items():
         prop = schema["properties"][key]
         if prop["type"] == "string":
-            if not isinstance(value, str) or not 1 <= len(value) <= 253:
+            if not isinstance(value, str) or not prop.get("minLength", 1) <= len(value) <= prop.get("maxLength", 253):
                 raise InputValidationError("Invalid tool input")
             if "enum" in prop and value not in prop["enum"]:
+                raise InputValidationError("Invalid tool input")
+        elif prop["type"] == "integer":
+            if type(value) is not int or not prop["minimum"] <= value <= prop["maximum"]:
                 raise InputValidationError("Invalid tool input")
         else:
             if (not isinstance(value, list) or not 1 <= len(value) <= 20
                     or any(type(x) is not int or not 1 <= x <= 65535 for x in value)
                     or len(set(value)) != len(value)):
                 raise InputValidationError("Invalid tool input")
-    return dict(arguments)
+    return {**{k: v["default"] for k, v in schema["properties"].items() if "default" in v}, **arguments}

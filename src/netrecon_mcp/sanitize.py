@@ -28,3 +28,13 @@ def log_event(event: str, **fields: Any) -> None:
             continue
         safe[sanitize_log_str(key)] = sanitize_log_str(str(value))
     print(json.dumps(safe, ensure_ascii=True), file=sys.stderr, flush=True)
+
+
+def sanitize_single_line(text: str, max_len: int = 8192) -> str:
+    """Remove terminal escapes and control characters from untrusted text."""
+    if max_len < 0:
+        raise ValueError("Invalid output limit")
+    text = _ESCAPE.sub("", text)
+    return "".join(" " if c in "\r\n\t" else c for c in text
+                   if ord(c) not in _BIDI and (c in "\r\n\t" or
+                   (ord(c) >= 32 and not 0x7f <= ord(c) <= 0x9f)))[:max_len]

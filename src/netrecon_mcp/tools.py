@@ -6,6 +6,7 @@ from functools import partial
 from typing import Any
 
 from .config import Config
+from .http_check import run_http_check
 from .runner import BusyError, CommandTimeoutError, ConcurrencyLimiter, run_command
 from .sanitize import log_event
 from .schemas import TOOL_NAMES, InputValidationError, validate_tool_input
@@ -15,6 +16,7 @@ from .targets import (TargetDeniedError, TargetResolutionError, TargetValidation
 
 
 TOOL_LIMITS: dict[str, tuple[float, int, int]] = {
+    "http_check": (20.0, 0, 0),
     "ping": (12.0, 16384, 8192),
     "nmap_scan": (30.0, 65536, 8192),
     "dig_lookup": (8.0, 32768, 8192),
@@ -91,44 +93,25 @@ async def execute_tool(tool_name: str, arguments: Any, config: Config,
     result: dict[str, Any] = {"ok": False, "tool": safe_tool, "exit_code": None,
                               "stdout": "", "stderr": "", "truncated": False,
                               "untrusted_output": True, "error": None}
+    if tool_name == "http_check":
+        result["data"] = {"status_code": None, "headers": [], "final_url": None,
+                          "elapsed_ms": 0, "redirects_followed": 0, "tls": None}
     try:
         args = validate_tool_input(tool_name, arguments)
         async with limiter.acquire(tool_name):
             timeout_s, max_stdout_bytes, max_stderr_bytes = TOOL_LIMITS[tool_name]
-            resolution_started = asyncio.get_running_loop().time()
-            if tool_name in ("ping", "nmap_scan", "tracepath"):
-                address = await _resolve_with_timeout(args["target"], config.allowed_cidrs,
-                                                      resolver, timeout_s)
-                if tool_name == "ping":
-                    argv = build_ping_argv(address)
-                elif tool_name == "nmap_scan":
-                    argv = build_nmap_argv(address, args["ports"])
-                else:
-                    argv = build_tracepath_argv(address)
-            elif tool_name == "dig_lookup":
-                argv = build_dig_argv(validate_hostname(args["name"], allow_underscores=True), args["type"])
+            if tool_name == "http_check":
+                task = asyncio.create_task(asyncio.to_thread(
+                    run_http_check, **args, allowed_cidrs=config.allowed_cidrs, resolver=resolver))
+                try:
+                    result = await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await task
+                    raise
             else:
-                domain = validate_hostname(args["domain"], require_domain=True)
-                whois_server = None
-                if config.whois_server is not None:
-                    whois_server = await _resolve_with_timeout(config.whois_server,
-                                                               config.allowed_cidrs, resolver,
-                                                               timeout_s)
-                argv = build_whois_argv(domain, whois_server)
-            timeout_s -= asyncio.get_running_loop().time() - resolution_started
-            if timeout_s <= 0.1:
-                raise CommandTimeoutError("Command timed out")
-            command = await runner(argv, timeout_s=timeout_s, max_stdout_bytes=max_stdout_bytes,
-                                   max_stderr_bytes=max_stderr_bytes)
-            result.update(exit_code=command.exit_code, stdout=command.stdout,
-                          stderr=command.stderr, truncated=command.truncated)
-            if command.exit_code == 0:
-                result["ok"] = True
-            elif tool_name == "ping" and any(x in (command.stdout + command.stderr).lower()
-                                             for x in ("operation not permitted", "cap_net_raw")):
-                result["error"] = {"code": "CAPABILITY_UNAVAILABLE", "message": "ICMP ping failed due to missing socket permissions (--cap-drop=ALL); run under the Network=host profile with --cap-drop=ALL and host net.ipv4.ping_group_range to enable unprivileged ICMP ping."}
-            else:
-                result["error"] = {"code": "TOOL_FAILED", "message": "Command failed"}
+                result = await _execute_command_tool(tool_name, args, config, runner, resolver,
+                                                     timeout_s, max_stdout_bytes, max_stderr_bytes, result)
+
     except (InputValidationError, TargetValidationError):
         result["error"] = {"code": "INVALID_INPUT", "message": "Invalid tool input"}
     except TargetDeniedError:
@@ -153,4 +136,46 @@ async def execute_tool(tool_name: str, arguments: Any, config: Config,
     else:
         log_event("tool_failed", tool=safe_tool, ok=False, error_code=error_code,
                   exit_code=result["exit_code"], truncated=result["truncated"])
+    return result
+
+
+async def _execute_command_tool(tool_name: str, args: dict[str, Any], config: Config,
+                                runner: Any, resolver: Any, timeout_s: float,
+                                max_stdout_bytes: int, max_stderr_bytes: int,
+                                result: dict[str, Any]) -> dict[str, Any]:
+    resolution_started = asyncio.get_running_loop().time()
+    if tool_name in ("ping", "nmap_scan", "tracepath"):
+        address = await _resolve_with_timeout(args["target"], config.allowed_cidrs,
+                                              resolver, timeout_s)
+        if tool_name == "ping":
+            argv = build_ping_argv(address)
+        elif tool_name == "nmap_scan":
+            argv = build_nmap_argv(address, args["ports"])
+        else:
+            argv = build_tracepath_argv(address)
+    elif tool_name == "dig_lookup":
+        argv = build_dig_argv(validate_hostname(args["name"], allow_underscores=True), args["type"])
+    else:
+        domain = validate_hostname(args["domain"], require_domain=True)
+        whois_server = None
+        if config.whois_server is not None:
+            whois_server = await _resolve_with_timeout(config.whois_server,
+                                                       config.allowed_cidrs, resolver,
+                                                       timeout_s)
+        argv = build_whois_argv(domain, whois_server)
+    timeout_s -= asyncio.get_running_loop().time() - resolution_started
+    if timeout_s <= 0.1:
+        raise CommandTimeoutError("Command timed out")
+    command = await runner(argv, timeout_s=timeout_s, max_stdout_bytes=max_stdout_bytes,
+                           max_stderr_bytes=max_stderr_bytes)
+    result.update(exit_code=command.exit_code, stdout=command.stdout,
+                  stderr=command.stderr, truncated=command.truncated)
+    if command.exit_code == 0:
+        result["ok"] = True
+    elif tool_name == "ping" and any(x in (command.stdout + command.stderr).lower()
+                                     for x in ("operation not permitted", "cap_net_raw")):
+        result["error"] = {"code": "CAPABILITY_UNAVAILABLE", "message": "ICMP ping failed due to missing socket permissions (--cap-drop=ALL); run under the Network=host profile with --cap-drop=ALL and host net.ipv4.ping_group_range to enable unprivileged ICMP ping."}
+    else:
+        result["error"] = {"code": "TOOL_FAILED", "message": "Command failed"}
+
     return result

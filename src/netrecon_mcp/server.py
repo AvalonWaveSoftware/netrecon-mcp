@@ -12,7 +12,7 @@ from mcp.types import CallToolResult, TextContent, Tool
 from .config import Config
 from .http_security import HttpSecurityMiddleware
 from .runner import ConcurrencyLimiter
-from .schemas import TOOL_INPUT_SCHEMAS, TOOL_NAMES, TOOL_OUTPUT_SCHEMA
+from .schemas import HTTP_CHECK_OUTPUT_SCHEMA, TOOL_INPUT_SCHEMAS, TOOL_NAMES, TOOL_OUTPUT_SCHEMA
 from .tools import execute_tool
 
 
@@ -23,7 +23,7 @@ def create_server(config: Config) -> Server:
     @server.list_tools()
     async def list_tools() -> list[Tool]:
         return [Tool(name=name, description=f"Run {name} network lookup",
-                     inputSchema=TOOL_INPUT_SCHEMAS[name], outputSchema=TOOL_OUTPUT_SCHEMA)
+                     inputSchema=TOOL_INPUT_SCHEMAS[name], outputSchema=HTTP_CHECK_OUTPUT_SCHEMA if name == "http_check" else TOOL_OUTPUT_SCHEMA)
                 for name in TOOL_NAMES]
 
     @server.call_tool(validate_input=False)

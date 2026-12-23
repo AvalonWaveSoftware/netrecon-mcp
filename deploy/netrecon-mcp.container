@@ -14,8 +14,9 @@ ReadOnlyTmpfs=false
 Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m
 NoNewPrivileges=true
 DropCapability=ALL
-# Uncomment only if ICMP ping is required (never grant CAP_NET_ADMIN or --privileged):
-# AddCapability=NET_RAW
+# All capabilities stay dropped (DropCapability=ALL). For unprivileged ICMP ping,
+# use deploy/netrecon-mcp-host.container (Network=host, DropCapability=ALL,
+# and host net.ipv4.ping_group_range).
 PidsLimit=128
 Memory=256m
 PodmanArgs=--memory-swap=256m --cpus=1 --init

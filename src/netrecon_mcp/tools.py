@@ -30,7 +30,7 @@ async def _resolve_with_timeout(target: str, allowed_cidrs: Any, resolver: Any,
     try:
         ip = validate_ip_literal(target)
     except TargetValidationError:
-        pass
+        validate_hostname(target)
     else:
         check_ip_allowed(ip, allowed_cidrs)
         return str(ip)
@@ -108,13 +108,13 @@ async def execute_tool(tool_name: str, arguments: Any, config: Config,
             elif tool_name == "dig_lookup":
                 argv = build_dig_argv(validate_hostname(args["name"], allow_underscores=True), args["type"])
             else:
+                domain = validate_hostname(args["domain"], require_domain=True)
                 whois_server = None
                 if config.whois_server is not None:
                     whois_server = await _resolve_with_timeout(config.whois_server,
                                                                config.allowed_cidrs, resolver,
                                                                timeout_s)
-                argv = build_whois_argv(validate_hostname(args["domain"], require_domain=True),
-                                        whois_server)
+                argv = build_whois_argv(domain, whois_server)
             timeout_s -= asyncio.get_running_loop().time() - resolution_started
             if timeout_s <= 0.1:
                 raise CommandTimeoutError("Command timed out")
@@ -126,7 +126,7 @@ async def execute_tool(tool_name: str, arguments: Any, config: Config,
                 result["ok"] = True
             elif tool_name == "ping" and any(x in (command.stdout + command.stderr).lower()
                                              for x in ("operation not permitted", "cap_net_raw")):
-                result["error"] = {"code": "CAPABILITY_UNAVAILABLE", "message": "ICMP ping is disabled in the hardened bridged default profile (--cap-drop=ALL); use the Network=host profile (with --cap-drop=ALL and host ping_group_range) or bridged opt-in --cap-add=NET_RAW to enable ping."}
+                result["error"] = {"code": "CAPABILITY_UNAVAILABLE", "message": "ICMP ping failed due to missing socket permissions (--cap-drop=ALL); run under the Network=host profile with --cap-drop=ALL and host net.ipv4.ping_group_range to enable unprivileged ICMP ping."}
             else:
                 result["error"] = {"code": "TOOL_FAILED", "message": "Command failed"}
     except (InputValidationError, TargetValidationError):
@@ -145,12 +145,12 @@ async def execute_tool(tool_name: str, arguments: Any, config: Config,
         result["error"] = {"code": "INTERNAL_ERROR", "message": "Internal error"}
     error_code = result["error"]["code"] if result["error"] else ""
     if result["ok"]:
-        log_event("tool_executed", tool=tool_name, ok=True,
+        log_event("tool_executed", tool=safe_tool, ok=True,
                   exit_code=result["exit_code"], truncated=result["truncated"])
     elif error_code == "TARGET_DENIED":
-        log_event("tool_denied", tool=tool_name, ok=False, error_code=error_code,
+        log_event("tool_denied", tool=safe_tool, ok=False, error_code=error_code,
                   exit_code=result["exit_code"], truncated=result["truncated"])
     else:
-        log_event("tool_failed", tool=tool_name, ok=False, error_code=error_code,
+        log_event("tool_failed", tool=safe_tool, ok=False, error_code=error_code,
                   exit_code=result["exit_code"], truncated=result["truncated"])
     return result

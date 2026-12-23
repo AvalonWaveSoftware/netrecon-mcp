@@ -99,14 +99,6 @@ class HttpSecurityMiddleware:
             if scope.get("query_string"):
                 await reject(400, "Query string not allowed")
                 return
-            key = _rate_limit_key(client_ip)
-            failures = self.failures.get(key, deque())
-            while failures and failures[0] <= now - 60:
-                failures.popleft()
-            if len(failures) >= self.auth_rate:
-                log_event("rate_limited", client=client_ip, status=429, reason="failed_auth_burst")
-                await reject(429, "Too many requests", retry)
-                return
             auth = values(b"authorization")
             val = auth[0].decode("latin-1") if len(auth) == 1 else ""
             token_str = val[7:] if len(val) > 7 and val[:7].lower() == "bearer " else ""
@@ -114,6 +106,14 @@ class HttpSecurityMiddleware:
                      and hmac.compare_digest(hashlib.sha256(token_str.encode("latin-1")).digest(),
                                              self.token_digest))
             if not valid:
+                key = _rate_limit_key(client_ip)
+                failures = self.failures.get(key, deque())
+                while failures and failures[0] <= now - 60:
+                    failures.popleft()
+                if len(failures) >= self.auth_rate:
+                    log_event("rate_limited", client=client_ip, status=429, reason="failed_auth_burst")
+                    await reject(429, "Too many requests", retry)
+                    return
                 if key not in self.failures and len(self.failures) >= self.max_auth_keys:
                     for existing_key, bucket in list(self.failures.items()):
                         while bucket and bucket[0] <= now - 60:

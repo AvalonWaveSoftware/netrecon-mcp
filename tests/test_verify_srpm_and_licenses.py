@@ -177,12 +177,44 @@ def test_container_license_label_matches_manifest_inventory():
     label = match[1]
     manifest = ROOT / "rpm-manifest.txt"
     assert label == verifier.format_oci_licenses_label(manifest)
-    label_tokens = set(label.split(" AND "))
-    manifest_tokens = set()
-    for line in manifest.read_text().splitlines():
-        expression = line.split("\t")[2]
-        manifest_tokens.update(
-            token for token in re.split(r"\s+|[()]", expression)
-            if token and token not in {"AND", "OR", "WITH"}
-        )
-    assert manifest_tokens | {"BSD-3-Clause"} <= label_tokens
+    terms = verifier.validate_oci_licenses_expression(label)
+    assert terms == label.split(" AND ")
+
+
+def test_license_exceptions_are_paired_with_license_ids():
+    label = verifier.format_oci_licenses_label(ROOT / "rpm-manifest.txt")
+    terms = verifier.validate_oci_licenses_expression(label)
+    assert "GPL-2.0-only WITH Classpath-exception-2.0" in terms
+    assert "GPL-3.0-or-later WITH GCC-exception-3.1" in terms
+    for term in terms:
+        parts = term.split()
+        for index, part in enumerate(parts):
+            if part in verifier.KNOWN_SPDX_EXCEPTIONS:
+                assert len(parts) == 3 and index == 2 and parts[1] == "WITH"
+                assert parts[0] not in verifier.KNOWN_SPDX_EXCEPTIONS
+
+
+def test_manifest_legacy_tokens_are_documented_and_normalized():
+    label = verifier.format_oci_licenses_label(ROOT / "rpm-manifest.txt")
+    tokens = set(re.findall(r"[A-Za-z0-9][A-Za-z0-9.+:-]*", label))
+    assert not tokens.intersection({"pubkey", "LGPLv2+", "ClassPath-exception-2.0"})
+    assert verifier.NON_SPDX_TOKEN_MAP == {
+        "LGPLv2+": "LGPL-2.0-or-later",
+        "ClassPath-exception-2.0": "Classpath-exception-2.0",
+    }
+    assert "pubkey" in verifier.IGNORED_NON_LICENSE_TOKENS
+    assert "NON_SPDX_TOKEN_MAP" in verifier.extract_spdx_licenses_from_manifest.__doc__
+    assert "IGNORED_NON_LICENSE_TOKENS" in verifier.extract_spdx_licenses_from_manifest.__doc__
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["TotallyFakeLicense-99", "GCC-exception-3.1", "MIT WITH MIT", "WITH GCC-exception-3.1"],
+)
+def test_invalid_license_expressions_fail_closed(tmp_path, expression):
+    manifest = tmp_path / "manifest.txt"
+    manifest.write_text(f"package-1-1.x86_64\tpackage-1-1.src.rpm\t{expression}\n")
+    with pytest.raises(ValueError):
+        verifier.extract_spdx_licenses_from_manifest(manifest)
+    with pytest.raises(ValueError):
+        verifier.validate_oci_licenses_expression(expression)

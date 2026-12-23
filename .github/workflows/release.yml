@@ -437,7 +437,7 @@ jobs:
           push-to-registry: true
 
       - name: Attest SPDX SBOM
-        uses: actions/attest-sbom@cbfd0027ae731a5892db25ecd226930d7ffd19eb # v2.1.0
+        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
         with:
           subject-name: ${{ env.IMAGE_REPO }}
           subject-digest: ${{ steps.push.outputs.digest }}
@@ -446,13 +446,14 @@ jobs:
 
       - name: Verify key-based and keyless Cosign signatures
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
           cosign verify --key deploy/cosign.pub "${IMAGE_REPO}@${IMAGE_DIGEST}"
           cosign verify --certificate-identity-regexp '^https://github\.com/AvalonWaveSoftware/netrecon-mcp/\.github/workflows/release\.yml@refs/tags/v' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "${IMAGE_REPO}@${IMAGE_DIGEST}"
-          cosign verify-attestation --type https://slsa.dev/provenance/v1 --certificate-identity-regexp '^https://github\.com/AvalonWaveSoftware/netrecon-mcp/\.github/workflows/release\.yml@refs/tags/v' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "${IMAGE_REPO}@${IMAGE_DIGEST}" >/dev/null
-          cosign verify-attestation --type spdxjson --certificate-identity-regexp '^https://github\.com/AvalonWaveSoftware/netrecon-mcp/\.github/workflows/release\.yml@refs/tags/v' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "${IMAGE_REPO}@${IMAGE_DIGEST}" >/dev/null
+          gh attestation verify "oci://${IMAGE_REPO}@${IMAGE_DIGEST}" --repo AvalonWaveSoftware/netrecon-mcp --signer-workflow AvalonWaveSoftware/netrecon-mcp/.github/workflows/release.yml --predicate-type https://slsa.dev/provenance/v1
+          gh attestation verify "oci://${IMAGE_REPO}@${IMAGE_DIGEST}" --repo AvalonWaveSoftware/netrecon-mcp --signer-workflow AvalonWaveSoftware/netrecon-mcp/.github/workflows/release.yml --predicate-type https://spdx.dev/Document/v2.3
 
       - name: Log out and remove GHCR credentials
         if: always()

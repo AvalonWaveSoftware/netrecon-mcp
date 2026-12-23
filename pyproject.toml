@@ -5,6 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "netrecon-mcp"
 version = "0.1.0"
+license = "BSD-3-Clause"
 requires-python = ">=3.12"
 dependencies = ["mcp>=1.26.0", "uvicorn>=0.30"]
 

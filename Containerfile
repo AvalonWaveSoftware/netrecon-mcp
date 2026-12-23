@@ -20,7 +20,7 @@ RUN dnf install -y \
     && rm -rf /var/cache/dnf /var/lib/dnf/history* \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -exec chmod a-s {} + \
     && printf 'import os\nfor p in ("/usr/bin/clockdiff", "/usr/bin/arping"):\n    try: os.removexattr(p, "security.capability")\n    except OSError: pass\n' | python3 - \
-    && rm -rf /usr/share/nmap/scripts /usr/bin/ncat /usr/bin/nc \
+    && rm -rf /usr/share/nmap/scripts \
     && groupadd --gid 10001 --system netrecon \
     && useradd --uid 10001 --gid 10001 --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin netrecon \
     && mkdir -p /app/src

@@ -106,7 +106,7 @@ def test_hardened_env_and_exec_form_entrypoint() -> None:
 
 
 def test_containerfile_strips_suid_file_caps_and_dangerous_binaries() -> None:
-    """NR-M8: Image build strips SUID/SGID, clears file capabilities, and removes nmap scripts/ncat/nc."""
+    """NR-M8: Image build strips SUID/SGID, clears file capabilities, removes nmap scripts, and keeps ncat/nc."""
     content = _read_containerfile()
     assert "-perm -4000" in content
     assert "-perm -2000" in content
@@ -115,9 +115,9 @@ def test_containerfile_strips_suid_file_caps_and_dangerous_binaries() -> None:
     assert "security.capability" in content
     assert "/usr/bin/clockdiff" in content
     assert "/usr/bin/arping" in content
-    assert "/usr/share/nmap/scripts" in content
-    assert "/usr/bin/ncat" in content
-    assert "/usr/bin/nc" in content
+    assert "rm -rf /usr/share/nmap/scripts" in content
+    assert "/usr/bin/ncat" not in content
+    assert "/usr/bin/nc" not in content
 
 
 def test_no_pypi_compilers_dangerous_tools_or_hardcoded_secrets() -> None:

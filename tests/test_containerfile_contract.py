@@ -9,6 +9,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTAINERFILE = REPO_ROOT / "Containerfile"
 CONTAINERIGNORE = REPO_ROOT / ".containerignore"
+QUADLET_BRIDGED_FILE = REPO_ROOT / "deploy" / "netrecon-mcp.container"
 QUADLET_FILE = REPO_ROOT / "deploy" / "netrecon-mcp-host.container"
 
 EXPECTED_BASE_IMAGE = (
@@ -145,11 +146,11 @@ def test_containerignore_excludes_non_runtime_files() -> None:
     assert any("__pycache__" in entry for entry in entries)
 
 
-def _parse_quadlet_sections() -> dict[str, list[str]]:
-    assert QUADLET_FILE.is_file(), "Quadlet example unit must exist at deploy/netrecon-mcp-host.container"
+def _parse_quadlet_sections(path: Path = QUADLET_FILE) -> dict[str, list[str]]:
+    assert path.is_file(), f"Quadlet unit must exist at {path}"
     sections: dict[str, list[str]] = {}
     current: str | None = None
-    for raw_line in QUADLET_FILE.read_text(encoding="utf-8").splitlines():
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith(";"):
             continue
@@ -160,6 +161,78 @@ def _parse_quadlet_sections() -> dict[str, list[str]]:
         assert current is not None, f"Directive outside section: {line}"
         sections[current].append(line)
     return sections
+
+
+def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
+    sections = _parse_quadlet_sections(QUADLET_BRIDGED_FILE)
+    assert {"Unit", "Container", "Service", "Install"}.issubset(sections.keys())
+
+    unit_lines = sections["Unit"]
+    assert any(line.startswith("Description=") for line in unit_lines)
+    assert "After=network-online.target" in unit_lines
+    assert "Wants=network-online.target" in unit_lines
+
+    container_lines = sections["Container"]
+    for required_directive in (
+        "Image=localhost/netrecon-mcp:0.1.0",
+        "PublishPort=127.0.0.1:8080:8080",
+        "User=10001",
+        "Group=10001",
+        "ReadOnly=true",
+        "Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
+        "NoNewPrivileges=true",
+        "DropCapability=ALL",
+        "PidsLimit=128",
+        "Memory=256m",
+        "PodmanArgs=--memory-swap=256m --cpus=1",
+        "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,uid=10001,gid=10001,mode=0400",
+        "Environment=MCP_TRANSPORT=streamable-http",
+        "Environment=MCP_BIND_HOST=0.0.0.0",
+        "Environment=MCP_BIND_PORT=8080",
+    ):
+        assert required_directive in container_lines, (
+            f"Missing required bridged Quadlet [Container] directive: {required_directive}"
+        )
+
+    add_cap_lines = [line for line in container_lines if line.startswith("AddCapability=")]
+    assert add_cap_lines == [], f"Bridged Quadlet must not activate AddCapability: {add_cap_lines}"
+
+    raw_text = QUADLET_BRIDGED_FILE.read_text(encoding="utf-8")
+    assert re.search(r"^\s*#\s*AddCapability=NET_RAW\b", raw_text, flags=re.MULTILINE), (
+        "Bridged Quadlet should document commented opt-in # AddCapability=NET_RAW"
+    )
+
+    service_lines = sections["Service"]
+    assert "Restart=on-failure" in service_lines
+
+    install_lines = sections["Install"]
+    assert any(
+        line.startswith("WantedBy=")
+        and "multi-user.target" in line
+        and "default.target" in line
+        for line in install_lines
+    )
+
+
+def test_bridged_quadlet_unit_forbids_host_network_privileged_and_extra_caps() -> None:
+    sections = _parse_quadlet_sections(QUADLET_BRIDGED_FILE)
+    active_lines = [line for lines in sections.values() for line in lines]
+    active_text = "\n".join(active_lines)
+
+    forbidden_patterns = [
+        r"\bNetwork\s*=\s*host\b",
+        r"\bprivileged\b",
+        r"AddCapability\s*=\s*NET_RAW\b",
+        r"\b(?:CAP_)?NET_ADMIN\b",
+        r"\b(?:CAP_)?SYS_ADMIN\b",
+        r"SecurityLabelDisable\s*=\s*true",
+        r"MCP_TOKEN\s*=",
+        r"BEARER_TOKEN\s*=",
+    ]
+    for pattern in forbidden_patterns:
+        assert not re.search(pattern, active_text, flags=re.IGNORECASE), (
+            f"Forbidden active directive matched in bridged Quadlet unit: {pattern}"
+        )
 
 
 def test_quadlet_unit_enforces_hardening_guardrails() -> None:

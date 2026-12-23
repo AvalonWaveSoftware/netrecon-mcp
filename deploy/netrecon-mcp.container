@@ -1,0 +1,32 @@
+[Unit]
+Description=netrecon-mcp (Hardened read-only network reconnaissance MCP server, bridged)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=localhost/netrecon-mcp:0.1.0
+# Default bridged profile: isolated container network namespace with loopback-only host publish.
+PublishPort=127.0.0.1:8080:8080
+User=10001
+Group=10001
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m
+NoNewPrivileges=true
+DropCapability=ALL
+# Uncomment only if ICMP ping is required (never grant CAP_NET_ADMIN or --privileged):
+# AddCapability=NET_RAW
+PidsLimit=128
+Memory=256m
+PodmanArgs=--memory-swap=256m --cpus=1
+Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,uid=10001,gid=10001,mode=0400
+Environment=MCP_TRANSPORT=streamable-http
+Environment=MCP_BIND_HOST=0.0.0.0
+Environment=MCP_BIND_PORT=8080
+Environment=MCP_ALLOWED_HOSTS=127.0.0.1:8080,localhost:8080
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target default.target

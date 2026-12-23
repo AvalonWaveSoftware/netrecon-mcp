@@ -66,20 +66,39 @@ podman run -d --name netrecon-mcp \
 
 To enable `ping` in an authorized environment, add `--cap-add=NET_RAW` alongside `--cap-drop=ALL`.
 
-### 3. Optional Fedora CoreOS Podman Quadlet (`Network=host`)
+### 3. Fedora CoreOS Podman Quadlets
 
-An example hardened Quadlet unit is provided at [`deploy/netrecon-mcp-host.container`](deploy/netrecon-mcp-host.container) for Fedora CoreOS deployments that require direct LAN/ARP discovery on the host network interface.
+Two hardened Quadlet unit files are provided under `deploy/`:
 
-- **Why it exists & isolation tradeoff**: Unlike the default bridged container profile (`-p 127.0.0.1:8080:8080`, which keeps the server inside an isolated network namespace), `Network=host` shares the host network namespace so probes can reach local Layer-2/ARP segments directly. Because network-namespace isolation is traded away, the Quadlet preserves all other container guardrails (`ReadOnly=true`, `Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`, `NoNewPrivileges=true`, `DropCapability=ALL`, minimal `AddCapability=NET_RAW` only—never `CAP_NET_ADMIN` or `--privileged`, `User=10001`/`Group=10001`, `PidsLimit=64`, `Memory=256m`, `--cpus=1`, and a read-only Podman secret mount).
-- **Why `MCP_BIND_HOST` defaults to `127.0.0.1` in `Network=host` mode**: Binding `0.0.0.0` inside `Network=host` would expose unencrypted HTTP on every host interface. The Quadlet therefore pins `MCP_BIND_HOST=127.0.0.1` so the service sits behind a local TLS reverse proxy. If direct LAN binding is required, override `MCP_BIND_HOST` with an explicit IPv4 or IPv6 LAN IP (for example `192.168.1.10` or `fd00::10`), restrict ingress with the host firewall (`nftables`/`firewalld`), and set `MCP_ALLOWED_HOSTS` (plus `MCP_ALLOWED_CIDRS` for authorized internal subnets) accordingly.
+#### Default Bridged Quadlet (`deploy/netrecon-mcp.container`)
 
-Install on Fedora CoreOS after creating the `netrecon_token` Podman secret:
+The recommended default unit is [`deploy/netrecon-mcp.container`](deploy/netrecon-mcp.container). It keeps `netrecon-mcp` inside an isolated container network namespace (`MCP_BIND_HOST=0.0.0.0`, `MCP_BIND_PORT=8080`) while publishing strictly to host loopback (`PublishPort=127.0.0.1:8080:8080`).
+
+- **Guardrails**: `User=10001`/`Group=10001`, `ReadOnly=true`, `Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`, `NoNewPrivileges=true`, `DropCapability=ALL` (with an opt-in commented `# AddCapability=NET_RAW` line if ICMP `ping` is required—never `CAP_NET_ADMIN` or `--privileged`), `PidsLimit=128`, `Memory=256m`, `PodmanArgs=--memory-swap=256m --cpus=1`, and a read-only Podman secret mount (`netrecon_token`).
+
+Install the default bridged Quadlet on Fedora CoreOS after creating the `netrecon_token` Podman secret:
 
 ```bash
-sudo install -D -m 0644 deploy/netrecon-mcp-host.container \
+sudo install -D -m 0644 deploy/netrecon-mcp.container \
   /etc/containers/systemd/netrecon-mcp.container
 sudo systemctl daemon-reload
 sudo systemctl start netrecon-mcp.service
+```
+
+#### Optional Host-Network Quadlet (`deploy/netrecon-mcp-host.container`)
+
+An optional host-network unit is provided at [`deploy/netrecon-mcp-host.container`](deploy/netrecon-mcp-host.container) for Fedora CoreOS deployments that require direct LAN/ARP discovery on the host network interface.
+
+- **Why it exists & isolation tradeoff**: Unlike the default bridged Quadlet (`deploy/netrecon-mcp.container`, which keeps the server inside an isolated network namespace with `PublishPort=127.0.0.1:8080:8080`), `Network=host` shares the host network namespace so probes can reach local Layer-2/ARP segments directly. Because network-namespace isolation is traded away, the Quadlet preserves all other container guardrails (`ReadOnly=true`, `Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`, `NoNewPrivileges=true`, `DropCapability=ALL`, minimal `AddCapability=NET_RAW` only—never `CAP_NET_ADMIN` or `--privileged`, `User=10001`/`Group=10001`, `PidsLimit=64`, `Memory=256m`, `--cpus=1`, and a read-only Podman secret mount).
+- **Why `MCP_BIND_HOST` defaults to `127.0.0.1` in `Network=host` mode**: Binding `0.0.0.0` inside `Network=host` would expose unencrypted HTTP on every host interface. The Quadlet therefore pins `MCP_BIND_HOST=127.0.0.1` so the service sits behind a local TLS reverse proxy. If direct LAN binding is required, override `MCP_BIND_HOST` with an explicit IPv4 or IPv6 LAN IP (for example `192.168.1.10` or `fd00::10`), restrict ingress with the host firewall (`nftables`/`firewalld`), and set `MCP_ALLOWED_HOSTS` (plus `MCP_ALLOWED_CIDRS` for authorized internal subnets) accordingly.
+
+Install the optional host-network Quadlet on Fedora CoreOS after creating the `netrecon_token` Podman secret:
+
+```bash
+sudo install -D -m 0644 deploy/netrecon-mcp-host.container \
+  /etc/containers/systemd/netrecon-mcp-host.container
+sudo systemctl daemon-reload
+sudo systemctl start netrecon-mcp-host.service
 ```
 
 ### 4. `stdio` Transport (Optional Local Mode)

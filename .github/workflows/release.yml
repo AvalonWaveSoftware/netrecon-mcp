@@ -10,16 +10,14 @@
 #   `scripts/verify_srpm_and_licenses.py`, generates an SPDX SBOM, computes SHA-256
 #   digests (including `<srpm>.sha256`), and uploads the OCI archive + SBOM + SRPM +
 #   `<srpm>.sha256` as workflow artifacts.
-# - Narrowly scoped `publish-and-attest` job runs inside the protected `release`
-#   environment (requiring human approval), verifies artifact SHA-256 digests before
-#   pushing to GHCR, attaches SLSA provenance + SPDX SBOM attestations, signs the
-#   pushed digest with keyless Sigstore OIDC (`cosign sign`), and attaches both the
-#   verified nmap SRPM and its `.sha256` file as GitHub Release assets.
-# - Separate offline human-held signing: NO private signing key is stored in GitHub
-#   Actions secrets. After keyless signing, the approved key custodian independently
-#   verifies the published digest offline, signs `ghcr.io/avalonwavesoftware/netrecon-mcp@<digest>`
-#   with the offline-held production Cosign private key matching `deploy/cosign.pub`,
-#   and publishes that signature attachment for FCOS `policy.json` enforcement.
+# - Narrowly scoped `publish-and-attest` job runs strictly on `refs/tags/v*` inside
+#   the protected `release` environment (requiring human approval), guards that the
+#   release tag matches semver and is an ancestor of `origin/main`, verifies artifact
+#   SHA-256 digests before pushing to GHCR, attaches SLSA provenance + SPDX SBOM
+#   attestations, performs dual-layer Cosign signing (release-environment key signing
+#   isolated to a single step + separate keyless Sigstore OIDC signing), verifies both
+#   signatures against `deploy/cosign.pub` and the Sigstore OIDC identity/issuer, and
+#   attaches both the verified nmap SRPM and its `.sha256` file as GitHub Release assets.
 #
 # Supply-chain hygiene note (pre-push verification required):
 # Before pushing to GitHub, verify every pinned 40-character GitHub Action commit SHA
@@ -299,19 +297,46 @@ jobs:
           if-no-files-found: error
 
   publish-and-attest:
-    name: Publish to GHCR, Attest, and Keyless Sign
+    name: Publish to GHCR, Attest, and Dual-Sign
     needs:
       - build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment:
-      name: release
+    environment: release
     permissions:
       contents: write
       packages: write
       id-token: write
       attestations: write
     steps:
+      - name: Checkout approved release tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard release tag and main ancestry
+        env:
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TAG_REGEX='^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$'
+          if [[ ! "${GITHUB_REF_VAL}" =~ ${TAG_REGEX} ]]; then
+            echo "ERROR: Ref '${GITHUB_REF_VAL}' does not match allowed release tag format." >&2
+            exit 1
+          fi
+          SHA_REGEX='^[0-9a-f]{40}$'
+          if [[ ! "${GITHUB_SHA_VAL}" =~ ${SHA_REGEX} ]]; then
+            echo "ERROR: Commit SHA '${GITHUB_SHA_VAL}' is not a valid 40-character hex SHA." >&2
+            exit 1
+          fi
+          if ! { git fetch --no-tags origin main && git merge-base --is-ancestor "${GITHUB_SHA_VAL}" origin/main; }; then
+            echo "ERROR: Commit '${GITHUB_SHA_VAL}' is not verified as an ancestor of origin/main." >&2
+            exit 1
+          fi
+
       - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -382,19 +407,62 @@ jobs:
           push-to-registry: true
 
       # Pre-push caveat: verify SHA against sigstore/cosign-installer release tag.
-      - name: Install Cosign for keyless OIDC signing
+      - name: Install Cosign
         uses: sigstore/cosign-installer@3454372f43399081ed03b604cb2d021dabca52bb # v3.8.2
 
-      - name: Sign published image digest with keyless Sigstore OIDC
+      - name: Sign container image with Cosign release key
         env:
+          IMAGE_REPO: ${{ env.IMAGE_REPO }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${COSIGN_PRIVATE_KEY:-}" ]; then
+            echo "ERROR: COSIGN_PRIVATE_KEY secret is not configured." >&2
+            exit 1
+          fi
+          if [ -z "${COSIGN_PASSWORD:-}" ]; then
+            echo "ERROR: COSIGN_PASSWORD secret is not configured." >&2
+            exit 1
+          fi
+          if ! printf '%s' "${IMAGE_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "ERROR: Unexpected pushed digest '${IMAGE_DIGEST}'." >&2
+            exit 1
+          fi
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY "${IMAGE_REPO}@${IMAGE_DIGEST}"
+
+      - name: Sign container image keyless (Sigstore OIDC)
+        env:
+          IMAGE_REPO: ${{ env.IMAGE_REPO }}
           IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          # Keyless Sigstore OIDC signing only; NO private-key CI secret is used.
-          # Separate offline human-held custodian public-key signing (for FCOS policy.json
-          # verification against deploy/cosign.pub) must be performed offline after release
-          # review:
-          #   cosign sign --key <offline-custodian-cosign.key> "${IMAGE_REPO}@${IMAGE_DIGEST}"
+          set -euo pipefail
+          if ! printf '%s' "${IMAGE_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "ERROR: Unexpected pushed digest '${IMAGE_DIGEST}'." >&2
+            exit 1
+          fi
           cosign sign --yes "${IMAGE_REPO}@${IMAGE_DIGEST}"
+
+      - name: Verify key-based and keyless Cosign signatures
+        env:
+          IMAGE_REPO: ${{ env.IMAGE_REPO }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ ! -s deploy/cosign.pub ]; then
+            echo "ERROR: Missing or empty deploy/cosign.pub." >&2
+            exit 1
+          fi
+          if ! printf '%s' "${IMAGE_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "ERROR: Unexpected pushed digest '${IMAGE_DIGEST}'." >&2
+            exit 1
+          fi
+          cosign verify --key deploy/cosign.pub "${IMAGE_REPO}@${IMAGE_DIGEST}"
+          cosign verify \
+            --certificate-identity-regexp "^https://github\.com/AvalonWaveSoftware/netrecon-mcp/\.github/workflows/release\.yml@refs/tags/v" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${IMAGE_REPO}@${IMAGE_DIGEST}"
 
       - name: Attach verified nmap SRPM and SHA-256 as GitHub Release assets
         env:

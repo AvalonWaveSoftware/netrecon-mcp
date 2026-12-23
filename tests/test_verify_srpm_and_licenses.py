@@ -178,7 +178,7 @@ def test_container_license_label_matches_manifest_inventory():
     manifest = ROOT / "rpm-manifest.txt"
     assert label == verifier.format_oci_licenses_label(manifest)
     terms = verifier.validate_oci_licenses_expression(label)
-    assert terms == label.split(" AND ")
+    assert " AND ".join(terms) == label
 
 
 def test_license_exceptions_are_paired_with_license_ids():
@@ -218,3 +218,32 @@ def test_invalid_license_expressions_fail_closed(tmp_path, expression):
         verifier.extract_spdx_licenses_from_manifest(manifest)
     with pytest.raises(ValueError):
         verifier.validate_oci_licenses_expression(expression)
+
+
+def test_or_expressions_are_preserved_not_flattened(tmp_path):
+    manifest = tmp_path / "manifest.txt"
+    manifest.write_text("package-1-1.x86_64\tpackage-1-1.src.rpm\tBSD-3-Clause OR GPL-2.0-only\n")
+    label = verifier.format_oci_licenses_label(manifest)
+    terms = verifier.validate_oci_licenses_expression(label)
+    assert "(BSD-3-Clause OR GPL-2.0-only)" in terms
+    assert "GPL-2.0-only" not in terms
+    containerfile = (ROOT / "Containerfile").read_text()
+    match = re.search(r'org\.opencontainers\.image\.licenses="([^"]+)"', containerfile)
+    assert match
+    container_terms = verifier.validate_oci_licenses_expression(match[1])
+    assert any(term.startswith("(") and " OR " in term for term in container_terms)
+    assert " AND ".join(container_terms) == match[1]
+
+
+def test_pubkey_exemption_scoped_strictly_to_gpg_pubkey_pseudo_package(tmp_path):
+    manifest = tmp_path / "manifest.txt"
+    manifest.write_text("gpg-pubkey-1-1\t(none)\tpubkey\npackage-1-1\tp.src.rpm\tMIT\n")
+    assert verifier.extract_spdx_licenses_from_manifest(manifest) == ["BSD-3-Clause", "MIT"]
+    for row in (
+        "gpg-pubkey-1-1\t(none)\tpubkey OR MIT",
+        "package-1-1\tp.src.rpm\tpubkey OR MIT",
+        "package-1-1\tp.src.rpm\tpubkey",
+    ):
+        manifest.write_text(row + "\n")
+        with pytest.raises(ValueError):
+            verifier.extract_spdx_licenses_from_manifest(manifest)

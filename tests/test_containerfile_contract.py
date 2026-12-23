@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import sys
 import posixpath
 import re
 import shlex
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+from verify_srpm_and_licenses import format_oci_licenses_label  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTAINERFILE = REPO_ROOT / "Containerfile"
@@ -44,34 +48,7 @@ EXPECTED_DISTRIBUTION_NOTICE_VERBATIM = (
 )
 
 
-EXPECTED_SPDX_LICENSES = (
-    '0BSD AND AMD-newlib AND Apache-2.0 AND Apache-2.0 WITH LLVM-Exception AND Apache-2.0 '
-    'WITH Swift-exception AND BSD-1-Clause AND BSD-2-Clause AND BSD-2-Clause-Darwin AND '
-    'BSD-2-Clause-FreeBSD AND BSD-2-Clause-Views AND BSD-2-Clause-first-lines AND '
-    'BSD-3-Clause AND BSD-4-Clause AND BSD-4-Clause-UC AND '
-    'BSD-Attribution-HPND-disclaimer AND BSD-Source-Code AND BSL-1.0 AND '
-    'Brian-Gladman-2-Clause AND CC-BY-4.0 AND CC-PDDC AND CC0-1.0 AND CMU-Mach AND '
-    'CMU-Mach-nodoc AND FSFAP AND FSFUL AND FSFULLR AND FSFULLRWD AND GFDL-1.1-only AND '
-    'GFDL-1.1-or-later AND GFDL-1.3-invariants-or-later AND '
-    'GFDL-1.3-no-invariants-or-later AND GFDL-1.3-only AND GFDL-1.3-or-later AND '
-    'GPL-1.0-only AND GPL-1.0-or-later AND GPL-2.0-only AND GPL-2.0-only WITH '
-    'Classpath-exception-2.0 AND GPL-2.0-or-later AND GPL-2.0-or-later WITH '
-    'GCC-exception-2.0 AND GPL-2.0-or-later WITH GNU-compiler-exception AND '
-    'GPL-2.0-or-later WITH Libtool-exception AND GPL-3.0-or-later AND GPL-3.0-or-later '
-    'WITH Autoconf-exception-generic-3.0 AND GPL-3.0-or-later WITH GCC-exception-3.1 AND '
-    'GPL-3.0-or-later WITH Texinfo-exception AND HP-1986 AND HPND AND HPND-Intel AND '
-    'HPND-Markus-Kuhn AND HPND-SMC AND HPND-export-US AND HPND-export-US-acknowledgement '
-    'AND HPND-export-US-modify AND HPND-export2-US AND HPND-merchantability-variant AND '
-    'ISC AND ISC-Veillard AND Inner-Net-2.0 AND LGPL-2.0-or-later AND LGPL-2.1-only AND '
-    'LGPL-2.1-or-later AND LGPL-2.1-or-later WITH GCC-exception-2.0 AND LGPL-2.1-or-later '
-    'WITH GNU-compiler-exception AND LGPL-3.0-or-later AND LicenseRef-Callaway-BSD AND '
-    'LicenseRef-Fedora-Public-Domain AND LicenseRef-Nmap AND LicenseRef-Not-Copyrightable '
-    'AND Linux-man-pages-copyleft-2-para AND MIT AND MIT-CMU AND MIT-Modern-Variant AND '
-    'MIT-open-group AND MPL-2.0 AND Martin-Birgmeier AND NTP AND OAR AND OLDAP-2.8 AND '
-    'OPUBL-1.0 AND OpenVision AND PSF-2.0 AND Python-2.0.1 AND SISSL AND SMLNJ AND SunPro '
-    'AND Unicode-3.0 AND Unicode-DFS-2016 AND Unlicense AND Vim AND W3C AND X11 AND '
-    'ZPL-2.1 AND Zlib AND blessing AND curl AND dtoa'
-)
+EXPECTED_SPDX_LICENSES = format_oci_licenses_label(REPO_ROOT / "rpm-manifest.txt")
 
 
 def _strip_comments(text: str) -> str:
@@ -118,7 +95,8 @@ def test_oci_labels_present() -> None:
         'org.opencontainers.image.url="https://github.com/AvalonWaveSoftware/netrecon-mcp"',
         'org.opencontainers.image.vendor="AvalonWave Software"',
         'org.opencontainers.image.source="https://github.com/AvalonWaveSoftware/netrecon-mcp"',
-        'org.opencontainers.image.documentation="https://github.com/AvalonWaveSoftware/netrecon-mcp#readme"',
+        'org.opencontainers.image.documentation="https://github.com/'
+        'AvalonWaveSoftware/netrecon-mcp#readme"',
         'org.opencontainers.image.revision="${VCS_REF}"',
         'org.opencontainers.image.created="${BUILD_DATE}"',
         f'org.opencontainers.image.licenses="{EXPECTED_SPDX_LICENSES}"',
@@ -135,7 +113,8 @@ def test_oci_labels_present() -> None:
         flags=re.MULTILINE,
     ), "Containerfile must generate /app/rpm-manifest.txt live rather than COPYing a static file"
     assert (
-        "rpm -qa --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\t%{SOURCERPM}\\t%{LICENSE}\\n'"
+        "rpm -qa --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}"
+        "\\t%{SOURCERPM}\\t%{LICENSE}\\n'"
         " | LC_ALL=C sort > /app/rpm-manifest.txt"
     ) in content
     assert "test -s /app/rpm-manifest.txt" in content
@@ -163,7 +142,8 @@ def test_oci_labels_present() -> None:
         flags=re.MULTILINE,
     ), "Containerfile must install /app/licenses/NOTICE with 0444"
     assert re.search(
-        r"^COPY\s+--chown=0:0\s+--chmod=0444\s+SOURCE-POINTERS\.txt\s+/app/licenses/SOURCE-POINTERS\.txt\s*$",
+        r"^COPY\s+--chown=0:0\s+--chmod=0444\s+SOURCE-POINTERS\.txt\s+"
+        r"/app/licenses/SOURCE-POINTERS\.txt\s*$",
         content,
         flags=re.MULTILINE,
     ), "Containerfile must install /app/licenses/SOURCE-POINTERS.txt with 0444"
@@ -234,7 +214,7 @@ def test_hardened_env_and_exec_form_entrypoint() -> None:
 
 
 def test_containerfile_strips_suid_file_caps_and_dangerous_binaries() -> None:
-    """NR-M8 / NR-P3-1: Image build strips SUID/SGID, walks root st_dev to clear file capabilities, removes nmap scripts, and keeps ncat/nc."""
+    """NR-M8 / NR-P3-1: Strip SUID/SGID and capabilities, remove scripts, and keep ncat/nc."""
     content = _read_containerfile()
     assert "-perm -4000" in content
     assert "-perm -2000" in content
@@ -658,7 +638,8 @@ def _assert_restart_policy_and_start_limits(
         unit_entries, "StartLimitBurst", section="Unit", source=source
     )
     assert start_limit_interval_raw == "60s", (
-        f"{source} [Unit]: F-08 requires StartLimitIntervalSec=60s, got {start_limit_interval_raw!r}"
+        f"{source} [Unit]: F-08 requires StartLimitIntervalSec=60s, "
+        f"got {start_limit_interval_raw!r}"
     )
     assert start_limit_burst_raw == "3", (
         f"{source} [Unit]: F-08 requires StartLimitBurst=3, got {start_limit_burst_raw!r}"
@@ -724,9 +705,16 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
     _assert_single_unit_operator_comment(raw_text, source=source)
     _assert_restart_policy_and_start_limits(sections, source=source)
 
+    assert sections["Quadlet"] == [("DefaultDependencies", "false")]
+    assert not any(key == "DefaultDependencies" for key, _ in unit_entries)
+    assert not re.search(r"label\s*=\s*disable|SecurityLabelDisable\s*=\s*true",
+                         raw_text, re.IGNORECASE)
     container_entries = sections["Container"]
+    image = _get_single_value(container_entries, "Image", section="Container", source=source)
+    assert re.fullmatch(r"ghcr\.io/avalonwavesoftware/netrecon-mcp@sha256:[0-9a-f]{64}", image)
     expected_single = {
-        "Image": "localhost/netrecon-mcp:0.1.0",
+        "Pull": "never",
+        "UserNS": "auto",
         "User": "10001",
         "Group": "10001",
         "ReadOnly": "true",
@@ -765,7 +753,7 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
         tok for key, val in install_entries if key == "WantedBy" for tok in val.split()
     ]
     assert "multi-user.target" in wanted_by_tokens
-    assert "default.target" in wanted_by_tokens
+    assert "default.target" not in wanted_by_tokens
 
 
 def test_bridged_quadlet_unit_forbids_host_network_privileged_and_extra_caps() -> None:
@@ -822,9 +810,16 @@ def test_quadlet_unit_enforces_hardening_guardrails() -> None:
     _assert_single_unit_operator_comment(raw_text, source=source)
     _assert_restart_policy_and_start_limits(sections, source=source)
 
+    assert sections["Quadlet"] == [("DefaultDependencies", "false")]
+    assert not any(key == "DefaultDependencies" for key, _ in unit_entries)
+    assert not re.search(r"label\s*=\s*disable|SecurityLabelDisable\s*=\s*true",
+                         raw_text, re.IGNORECASE)
     container_entries = sections["Container"]
+    image = _get_single_value(container_entries, "Image", section="Container", source=source)
+    assert re.fullmatch(r"ghcr\.io/avalonwavesoftware/netrecon-mcp@sha256:[0-9a-f]{64}", image)
     expected_single = {
-        "Image": "localhost/netrecon-mcp:0.1.0",
+        "Pull": "never",
+        "UserNS": "auto",
         "Network": "host",
         "User": "10001",
         "Group": "10001",
@@ -1051,16 +1046,20 @@ def test_single_unit_operator_comment_check() -> None:
         _assert_single_unit_operator_comment(valid_comment, source="<comment-valid>")
 
     with pytest.raises(AssertionError, match="DEP-A-01"):
-        _assert_single_unit_operator_comment("# Default bridged profile.\n[Unit]\n", source="<miss>")
+        _assert_single_unit_operator_comment(
+            "# Default bridged profile.\n[Unit]\n", source="<miss>"
+        )
 
 
 @pytest.mark.parametrize(
     "bad_secret_line",
     [
-        "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,uid=10001,gid=10001,mode=0400",
+        "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,"
+        "uid=10001,gid=10001,mode=0400",
         "Secret=netrecon_token,type=mount,target=/run/netrecon/token,uid=10001,gid=10001,mode=0400",
         "Secret=netrecon_token,type=mount,target=/run,uid=10001,gid=10001,mode=0400",
-        "Secret=netrecon_token,type=mount,target=/etc/../run/secrets/netrecon_token,uid=10001,gid=10001,mode=0400",
+        "Secret=netrecon_token,type=mount,target=/etc/../run/secrets/netrecon_token,"
+        "uid=10001,gid=10001,mode=0400",
         "Secret=netrecon_token,type=mount,uid=10001,gid=10001,mode=0400",
     ],
 )
@@ -1127,7 +1126,7 @@ def _validate_source_pointers_match_manifest(
     source_pointers_text: str,
     manifest_rows: list[tuple[str, str, str]],
 ) -> None:
-    """§14: Verify every bundled Nmap NEVRA and SRPM in SOURCE-POINTERS.txt matches rpm-manifest.txt."""
+    """§14: Verify bundled Nmap NEVRAs and SRPMs match the manifest."""
     manifest_by_nevra = {nevra: srpm for nevra, srpm, _lic in manifest_rows}
     nmap_rows = {
         nevra: srpm
@@ -1146,7 +1145,8 @@ def _validate_source_pointers_match_manifest(
     expected_srpms = set(nmap_rows.values())
     for ref_srpm in referenced_srpms:
         assert ref_srpm in expected_srpms, (
-            f"SOURCE-POINTERS.txt SRPM {ref_srpm!r} does not match rpm-manifest.txt {sorted(expected_srpms)!r}"
+            f"SOURCE-POINTERS.txt SRPM {ref_srpm!r} does not match rpm-manifest.txt "
+            f"{sorted(expected_srpms)!r}"
         )
 
     referenced_nevras = re.findall(
@@ -1161,7 +1161,7 @@ def _validate_source_pointers_match_manifest(
 
 
 def test_notice_contains_exact_distribution_notice() -> None:
-    """§14 / §6.1: NOTICE file must exist and carry the verbatim distribution notice with backticks."""
+    """§14 / §6.1: NOTICE carries the verbatim distribution notice with backticks."""
     assert NOTICE_FILE.is_file(), "NOTICE must exist at repository root"
     text = NOTICE_FILE.read_text(encoding="utf-8")
     assert EXPECTED_DISTRIBUTION_NOTICE_VERBATIM in text
@@ -1196,7 +1196,7 @@ def test_source_pointers_contract_and_manifest_consistency() -> None:
 
 
 def test_source_pointers_validator_catches_mismatched_srpm_nevra() -> None:
-    """§14 negative test: mismatched SRPM or binary NEVRA between SOURCE-POINTERS.txt and rpm-manifest.txt fails."""
+    """§14: Mismatched SRPM or NEVRA in SOURCE-POINTERS.txt fails."""
     text = SOURCE_POINTERS_FILE.read_text(encoding="utf-8")
     manifest_rows = _parse_rpm_manifest(RPM_MANIFEST_FILE.read_text(encoding="utf-8"))
 
@@ -1212,24 +1212,34 @@ def test_source_pointers_validator_catches_mismatched_srpm_nevra() -> None:
 
 
 def test_fcos_policy_json_enforces_fail_closed_sigstore_verification() -> None:
-    """§14: deploy/fcos/policy.json rejects by default and enforces exactRepository sigstoreSigned."""
+    """§14: Policy rejects by default and requires exact repository signatures."""
     assert FCOS_POLICY_FILE.is_file(), "deploy/fcos/policy.json must exist"
-    raw = FCOS_POLICY_FILE.read_text(encoding="utf-8")
-    assert "insecureAcceptAnything" not in raw
+    def no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = {}
+        for key, value in pairs:
+            assert key not in result, f"Duplicate JSON key: {key}"
+            result[key] = value
+        return result
 
-    policy = json.loads(raw)
-    assert policy["default"] == [{"type": "reject"}]
-    docker_rules = policy["transports"]["docker"]
+    policy = json.loads(
+        FCOS_POLICY_FILE.read_text(encoding="utf-8"), object_pairs_hook=no_duplicates
+    )
     repo = "ghcr.io/avalonwavesoftware/netrecon-mcp"
-    assert repo in docker_rules
-    rules = docker_rules[repo]
-    assert len(rules) == 1
-    rule = rules[0]
-    assert rule["type"] == "sigstoreSigned"
-    assert rule["keyPath"] == "/etc/containers/keys/netrecon-mcp-cosign.pub"
-    assert rule["signedIdentity"] == {
-        "type": "exactRepository",
-        "dockerRepository": repo,
+    assert policy == {
+        "default": [{"type": "reject"}],
+        "transports": {
+            "docker": {repo: [{
+                "type": "sigstoreSigned",
+                "keyPath": "/etc/containers/keys/netrecon-mcp-cosign.pub",
+                "signedIdentity": {"type": "exactRepository", "dockerRepository": repo},
+            }]},
+            "oci-archive": {
+                "": [{"type": "reject"}],
+                "/var/lib/netrecon-mcp/offline/netrecon-mcp.ociarchive": [
+                    {"type": "insecureAcceptAnything"}
+                ],
+            },
+        },
     }
 
 
@@ -1251,7 +1261,7 @@ def test_fcos_registries_d_enables_sigstore_attachments() -> None:
 
 
 def test_cosign_pub_is_placeholder_test_key_with_no_private_key() -> None:
-    """§14: deploy/cosign.pub must be a placeholder TEST public key and never contain a private key."""
+    """§14: Cosign public key must be a test placeholder, never a private key."""
     assert COSIGN_PUB_FILE.is_file(), "deploy/cosign.pub must exist"
     text = COSIGN_PUB_FILE.read_text(encoding="utf-8")
     assert "PLACEHOLDER" in text
@@ -1266,7 +1276,7 @@ def test_cosign_pub_is_placeholder_test_key_with_no_private_key() -> None:
 
 
 def test_third_party_licenses_matches_rpm_manifest_199_entries_and_notice() -> None:
-    """§14: THIRD-PARTY-LICENSES carries exact §6.1 notice and matches all 199 rpm-manifest.txt entries."""
+    """§14: License inventory carries the notice and matches all 199 manifest entries."""
     assert THIRD_PARTY_LICENSES_FILE.is_file(), "THIRD-PARTY-LICENSES must exist at repo root"
     assert RPM_MANIFEST_FILE.is_file(), "rpm-manifest.txt must exist at repo root"
 

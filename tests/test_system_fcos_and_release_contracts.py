@@ -80,9 +80,8 @@ def test_fcos_storage_ownership_modes_and_inline_files():
         assert re.search(r"(?m)^      group:\n        name: root$", entry)
         assert re.search(r"(?m)^      overwrite: true$", entry)
         inline = entry.split("        inline: |\n", 1)[1]
-        if source != "deploy/cosign.pub":
-            assert textwrap.dedent(inline) == (ROOT / source).read_text()
-        else:
+        assert textwrap.dedent(inline) == (ROOT / source).read_text()
+        if source == "deploy/cosign.pub":
             assert "-----BEGIN PUBLIC KEY-----" in inline
             assert "-----END PUBLIC KEY-----" in inline
     text = BUTANE.read_text()

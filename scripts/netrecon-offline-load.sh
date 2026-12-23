@@ -70,7 +70,7 @@ cleanup() {
     fi
     if [[ -n "$tmp" ]]; then rm -f -- "$tmp" || failed=1; fi
     if [[ -n "$manifest_file" ]]; then rm -f -- "$manifest_file" || failed=1; fi
-    rm -f -- "$archive" || failed=1
+    if [[ -n "$archive" ]]; then rm -f -- "$archive" || failed=1; fi
     if (( failed )); then
         printf '%s\n' 'Archive cleanup failed' >&2
         status=1
@@ -221,4 +221,25 @@ if [[ "$resolved_id" != "$expected_id" || "$verified_expected_id" != 1 ]]; then
     fail_after_load "Pinned GHCR manifest digest resolved to unexpected image ID"
 fi
 loaded_unverified=0
+rm -f -- "$manifest_file" "$archive" || fail "Archive cleanup failed"
+manifest_file=''
+archive=''
+write_pin_marker() (
+    local marker=/var/lib/netrecon-mcp/image-pinned dir temp
+    dir="${marker%/*}"
+    check_ancestors "$dir"
+    if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+        mkdir -m 0755 -- "$dir" || fail "Cannot create marker directory"
+        chown 0:0 -- "$dir" || fail "Cannot set marker directory ownership"
+    fi
+    check_ancestors "$marker"
+    [[ ! -L "$marker" ]] || fail "Untrusted image pin marker"
+    temp="$(mktemp -- "$dir/.image-pinned.XXXXXXXX")" || fail "Cannot create image pin marker"
+    trap 'rm -f -- "$temp"' EXIT
+    printf 'sha256:%s sha256:%s\n' "$1" "$2" > "$temp" || fail "Cannot write image pin marker"
+    chmod 0644 -- "$temp" || fail "Cannot set image pin marker permissions"
+    [[ ! -L "$marker" ]] || fail "Untrusted image pin marker"
+    mv -fT -- "$temp" "$marker" || fail "Cannot install image pin marker"
+)
+write_pin_marker "$expected_digest" "$expected_id"
 printf 'Verified manifest digest: sha256:%s\nVerified image ID: sha256:%s\n' "$expected_digest" "$expected_id"

@@ -34,6 +34,23 @@ check_file() {
     [[ "$uid" == 0 && "$gid" == 0 && "$mode" =~ ^[0-7]+$ ]] || fail "Untrusted file: $path"
     (( (8#$mode & 0022) == 0 )) || fail "Writable file: $path"
 }
+write_pin_marker() (
+    local marker=/var/lib/netrecon-mcp/image-pinned dir temp
+    dir="${marker%/*}"
+    check_ancestors "$dir"
+    if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+        mkdir -m 0755 -- "$dir" || fail "Cannot create marker directory"
+        chown 0:0 -- "$dir" || fail "Cannot set marker directory ownership"
+    fi
+    check_ancestors "$marker"
+    [[ ! -L "$marker" ]] || fail "Untrusted image pin marker"
+    temp="$(mktemp -- "$dir/.image-pinned.XXXXXXXX")" || fail "Cannot create image pin marker"
+    trap 'rm -f -- "$temp"' EXIT
+    printf 'sha256:%s sha256:%s\n' "$1" "$2" > "$temp" || fail "Cannot write image pin marker"
+    chmod 0644 -- "$temp" || fail "Cannot set image pin marker permissions"
+    [[ ! -L "$marker" ]] || fail "Untrusted image pin marker"
+    mv -fT -- "$temp" "$marker" || fail "Cannot install image pin marker"
+)
 [[ "$(id -u)" == 0 ]] || fail "Root is required"
 [[ "$#" == 1 ]] || fail "Usage: netrecon-pull-verify.sh <image_ref>"
 IMAGE_REF="$1"
@@ -59,4 +76,5 @@ expected_digest="${IMAGE_REF##*@sha256:}"
 norm_digest="$(normalize_sha256 "${digest:-}")" || fail "Image digest or ID verification failed"
 norm_image_id="$(normalize_sha256 "${image_id:-}")" || fail "Image digest or ID verification failed"
 [[ "$norm_digest" == "$expected_digest" && -z "${extra:-}" ]] || fail "Image digest or ID verification failed"
+write_pin_marker "$norm_digest" "$norm_image_id"
 printf 'Verified digest: sha256:%s\nImage ID: sha256:%s\n' "$norm_digest" "$norm_image_id"

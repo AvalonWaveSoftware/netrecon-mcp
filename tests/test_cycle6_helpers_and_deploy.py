@@ -137,6 +137,14 @@ def _make_testable_offline_script(
         assert old in script_text, f"Expected snippet missing from script: {old}"
         script_text = script_text.replace(old, new, 1)
 
+    script_text = script_text.replace(
+        "marker=/var/lib/netrecon-mcp/image-pinned",
+        f'marker="{tmp_path / "pin" / "image-pinned"}"',
+    )
+    script_text = script_text.replace('chown 0:0 -- "$dir"', ': # unprivileged test')
+    script_text = script_text.replace('check_ancestors "$dir"', ': # temporary test directory')
+    script_text = script_text.replace('check_ancestors "$marker"', ': # temporary test directory')
+
     script_text = script_text.replace("0:0:600", f"{os.getuid()}:{os.getgid()}:600")
 
     adapted = tmp_path / "netrecon-offline-load-test.sh"

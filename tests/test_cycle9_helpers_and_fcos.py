@@ -1,6 +1,8 @@
 """Regression checks for cycle 9 deployment helpers."""
 
 import os
+import hashlib
+import stat
 from pathlib import Path
 import re
 import subprocess
@@ -40,6 +42,77 @@ class Cycle9Tests(unittest.TestCase):
         self.assertNotRegex(BUTANE, r"(?m)^\s*name: netrecon-mcp\.service$")
         for path in ("/etc/subuid", "/etc/subgid"):
             self.assertIn(f'- path: {path}\n      append:\n        - inline: "containers:1000000:65536\\n"', BUTANE)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux helper utilities")
+    def test_verified_image_markers(self):
+        for helper in ("pull", "offline"):
+            for outcome in ("success", "failure", "symlink"):
+                with self.subTest(helper=helper, outcome=outcome), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    bindir = root / "bin"
+                    bindir.mkdir()
+                    marker = root / "pin" / "image-pinned"
+                    if outcome == "symlink":
+                        marker.parent.mkdir()
+                        marker.symlink_to(root / "target")
+                    digest_id = "b" * 64
+                    manifest = ('{"config":{"digest":"sha256:' + digest_id + '"}}').encode()
+                    manifest_path = root / "manifest"
+                    manifest_path.write_bytes(manifest)
+                    digest = hashlib.sha256(manifest).hexdigest()
+                    payload = b"image archive"
+                    archive = root / "source"
+                    archive.write_bytes(payload)
+                    reported = "c" * 64 if outcome == "failure" else digest_id
+                    podman = bindir / "podman"
+                    podman.write_text(f'''#!/bin/bash
+case "$1" in
+ pull|images|rmi) exit 0 ;;
+ load) printf 'Loaded image: example:latest\n' ;;
+ image) if [[ "$*" == *Digest* ]]; then printf '%s %s\n' '{digest}' '{reported}'; else printf '%s\n' '{reported}'; fi ;;
+esac
+''')
+                    podman.chmod(0o755)
+                    skopeo = bindir / "skopeo"
+                    skopeo.write_text(f'#!/bin/bash\ncat "{manifest_path}"\n')
+                    skopeo.chmod(0o755)
+                    script = (ROOT / f"scripts/netrecon-{'pull-verify' if helper == 'pull' else 'offline-load'}.sh").read_text()
+                    script = script.replace('/usr/bin/bash -p', '/bin/bash')
+                    script = script.replace('PATH="/usr/sbin:/usr/bin:/sbin:/bin"', f'PATH="{bindir}:/usr/sbin:/usr/bin:/sbin:/bin"')
+                    script = script.replace('[[ "$(id -u)" == 0 ]] || fail "Root is required"', ':')
+                    script = script.replace('marker=/var/lib/netrecon-mcp/image-pinned', f'marker="{marker}"')
+                    script = script.replace('chown 0:0 -- "$dir"', ':')
+                    script = script.replace('check_ancestors "$dir"', ':').replace('check_ancestors "$marker"', ':')
+                    script = script.replace('check_ancestors "$image_lockfile"', ':')
+                    script = script.replace('check_ancestors "$archive"', ':')
+                    script = script.replace('image_lockfile=/run/lock/netrecon-image.lock', f'image_lockfile="{root / "lock"}"')
+                    script = script.replace('0:0:600', f'{os.getuid()}:{os.getgid()}:600')
+                    for path in ('/etc/containers/policy.json', '/etc/containers/registries.d/netrecon-mcp.yaml', '/etc/containers/keys/netrecon-mcp-cosign.pub'):
+                        script = script.replace(f'check_file {path}', ':')
+                    offline_dir = root / "offline"
+                    offline_dir.mkdir(mode=0o700)
+                    script = script.replace('offline_dir=/var/lib/netrecon-mcp/offline', f'offline_dir="{offline_dir}"')
+                    script = script.replace('0:0:700', f'{os.getuid()}:{os.getgid()}:700')
+                    adapted = root / "helper"
+                    adapted.write_text(script)
+                    adapted.chmod(0o755)
+                    args = [f'ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:{digest}'] if helper == "pull" else [str(archive), hashlib.sha256(payload).hexdigest(), digest, digest_id]
+                    # Pull validates the digest, so simulate its verification failure there.
+                    if helper == "pull" and outcome == "failure":
+                        podman.write_text(podman.read_text().replace(f"'{digest}' '{reported}'", f"'{'d' * 64}' '{reported}'"))
+                    result = subprocess.run([str(adapted), *args], capture_output=True, text=True)
+                    if outcome == "success":
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(marker.read_text(), f"sha256:{digest} sha256:{digest_id}\n")
+                        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o644)
+                        self.assertEqual(stat.S_IMODE(marker.parent.stat().st_mode), 0o755)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        if outcome == "symlink":
+                            self.assertTrue(marker.is_symlink())
+                            self.assertFalse((root / "target").exists())
+                        else:
+                            self.assertFalse(marker.exists())
 
     def test_quadlet_guard(self):
         for name in ("netrecon-mcp.container", "netrecon-mcp-host.container"):

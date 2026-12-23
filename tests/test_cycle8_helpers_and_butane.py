@@ -149,6 +149,14 @@ def _make_testable_pull_script(
         assert old in script_text, f"Expected snippet missing from pull script: {old}"
         script_text = script_text.replace(old, new, 1)
 
+    script_text = script_text.replace(
+        "marker=/var/lib/netrecon-mcp/image-pinned",
+        f'marker="{tmp_path / "pin" / "image-pinned"}"',
+    )
+    script_text = script_text.replace('chown 0:0 -- "$dir"', ': # unprivileged test')
+    script_text = script_text.replace('check_ancestors "$dir"', ': # temporary test directory')
+    script_text = script_text.replace('check_ancestors "$marker"', ': # temporary test directory')
+
     script_text = script_text.replace("0:0:600", f"{os.getuid()}:{os.getgid()}:600")
 
     adapted = tmp_path / "netrecon-pull-verify-test.sh"
@@ -217,6 +225,14 @@ def _make_testable_offline_script(
     for old, new in replacements:
         assert old in script_text, f"Expected snippet missing from offline script: {old}"
         script_text = script_text.replace(old, new, 1)
+
+    script_text = script_text.replace(
+        "marker=/var/lib/netrecon-mcp/image-pinned",
+        f'marker="{tmp_path / "pin" / "image-pinned"}"',
+    )
+    script_text = script_text.replace('chown 0:0 -- "$dir"', ': # unprivileged test')
+    script_text = script_text.replace('check_ancestors "$dir"', ': # temporary test directory')
+    script_text = script_text.replace('check_ancestors "$marker"', ': # temporary test directory')
 
     script_text = script_text.replace("0:0:600", f"{os.getuid()}:{os.getgid()}:600")
 
@@ -679,7 +695,7 @@ def test_l3_offline_load_tracks_loaded_unverified_for_signal_cleanup() -> None:
         "    fi\n"
         '    if [[ -n "$tmp" ]]; then rm -f -- "$tmp" || failed=1; fi\n'
         '    if [[ -n "$manifest_file" ]]; then rm -f -- "$manifest_file" || failed=1; fi\n'
-        '    rm -f -- "$archive" || failed=1'
+        '    if [[ -n "$archive" ]]; then rm -f -- "$archive" || failed=1; fi'
     ) in text
     assert (
         "loaded_unverified=1\n"
@@ -687,7 +703,7 @@ def test_l3_offline_load_tracks_loaded_unverified_for_signal_cleanup() -> None:
         '/etc/containers/policy.json -i "$archive")"; then'
     ) in text
     assert (
-        "loaded_unverified=0\n"
+        'write_pin_marker "$expected_digest" "$expected_id"\n'
         "printf 'Verified manifest digest: sha256:%s\\nVerified image ID: sha256:%s\\n'"
     ) in text
     assert "    if ! cleanup_newly_loaded_images; then\n" in text

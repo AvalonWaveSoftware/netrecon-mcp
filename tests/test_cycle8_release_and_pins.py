@@ -19,7 +19,10 @@ def test_release_attestations_bind_ref_and_both_sources():
     assert step['env']['GITHUB_REF_VAL'] == '${{ github.ref }}'
     run = step['run']
     assert '${{' not in run
-    assert "^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[1-9][0-9]*)?$" in run
+    assert (
+        "^refs/tags/v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-rc\\.[1-9][0-9]*)?$"
+        in run
+    )
     assert run.index('[[ "${GITHUB_REF_VAL}" =~ ${TAG_REGEX} ]]') < run.index(
         '"${GH_BIN}" attestation verify'
     )

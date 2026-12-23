@@ -25,6 +25,7 @@ MAX_YAML_DEPTH = 32
 MAX_YAML_NODES = 10000
 MAX_NESTING_DEPTH = 5
 MAX_REMOTE_REQUESTS = 100
+MAX_REMOTE_BYTES = 2 * 1024 * 1024
 
 
 class RequestBudgetExceeded(ValueError):
@@ -288,7 +289,10 @@ def fetch(url, headers=None):
     request = urllib.request.Request(url, headers=headers or {'User-Agent': 'action-pin-verifier'})
     with urllib.request.urlopen(request, timeout=30) as response:
         status = response.status
-        return status, response.read()
+        data = response.read(MAX_REMOTE_BYTES + 1)
+    if len(data) > MAX_REMOTE_BYTES:
+        raise ValueError(f'remote response exceeds {MAX_REMOTE_BYTES} bytes: {url}')
+    return status, data
 
 
 def _make_bounded_fetch(request_budget, request_limit):
@@ -322,11 +326,11 @@ def _inspect_remote(
     if key in active_workflows:
         errors.append('reusable workflow cycle detected: ' + current_action)
         return
-    if key in visited:
-        return
     if depth > depth_limit:
         kind = 'reusable workflow' if is_reusable else 'composite action'
         errors.append(f'{kind} nesting exceeds {depth_limit}')
+        return
+    if key in visited:
         return
     commit_key = (current_repo.lower(), current_sha.lower())
     if depth and commit_key not in verified_commits:
@@ -617,10 +621,10 @@ def verify_local_reusable_workflow(
             errors.append(str(exc))
             return
         rel_dir = action_dir.relative_to(root_resolved).as_posix()
-        if rel_dir in local_action_visited:
-            return
         if depth > depth_limit:
             errors.append(f'composite action nesting exceeds {depth_limit}')
+            return
+        if rel_dir in local_action_visited:
             return
         local_action_visited.add(rel_dir)
         meta_path = None
@@ -690,10 +694,10 @@ def verify_local_reusable_workflow(
         if rel_key in local_active:
             errors.append('reusable workflow cycle detected: ' + wf_ref)
             return
-        if rel_key in local_visited:
-            return
         if depth > depth_limit:
             errors.append(f'reusable workflow nesting exceeds {depth_limit}')
+            return
+        if rel_key in local_visited:
             return
         local_active.add(rel_key)
         try:

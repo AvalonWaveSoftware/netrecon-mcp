@@ -71,7 +71,7 @@ jobs:
             echo "ERROR: Release workflow may only be dispatched on an approved tag (got ref_type=${REF_TYPE})." >&2
             exit 1
           fi
-          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$'
+          TAG_REGEX='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
           if [[ ! "${REF_NAME}" =~ ${TAG_REGEX} ]]; then
             echo "ERROR: Tag '${REF_NAME}' does not match required release tag format vX.Y.Z or vX.Y.Z-rc.N." >&2
             exit 1
@@ -82,7 +82,7 @@ jobs:
           import sys
 
           tag = sys.argv[1]
-          match = re.fullmatch(r"\Av([0-9]+\.[0-9]+\.[0-9]+)(?:-rc\.([1-9][0-9]*))?\Z", tag)
+          match = re.fullmatch(r"\Av((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-rc\.([1-9][0-9]*))?\Z", tag)
           if not match:
               raise SystemExit(f"ERROR: Invalid release tag: {tag!r}")
           base, rc = match.groups()
@@ -338,7 +338,7 @@ jobs:
           GITHUB_SHA_VAL: ${{ github.sha }}
         run: |
           set -euo pipefail
-          TAG_REGEX='^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$'
+          TAG_REGEX='^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
           SHA_REGEX='^[0-9a-f]{40}$'
           [[ "${GITHUB_REF_VAL}" =~ ${TAG_REGEX} ]]
           [[ "${GITHUB_SHA_VAL}" =~ ${SHA_REGEX} ]]
@@ -465,7 +465,7 @@ jobs:
           GITHUB_REF_VAL: ${{ github.ref }}
         run: |
           set -euo pipefail
-          TAG_REGEX='^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$'
+          TAG_REGEX='^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
           [[ "${GITHUB_REF_VAL}" =~ ${TAG_REGEX} ]]
           cosign verify --key deploy/cosign.pub "${IMAGE_REPO}@${IMAGE_DIGEST}"
           cosign verify --certificate-identity-regexp '^https://github\.com/AvalonWaveSoftware/netrecon-mcp/\.github/workflows/release\.yml@refs/tags/v' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "${IMAGE_REPO}@${IMAGE_DIGEST}"
@@ -530,7 +530,7 @@ jobs:
           GITHUB_SHA_VAL: ${{ github.sha }}
         run: |
           set -euo pipefail
-          TAG_REGEX='^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$'
+          TAG_REGEX='^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
           SHA_REGEX='^[0-9a-f]{40}$'
           [[ "${GITHUB_REF_VAL}" =~ ${TAG_REGEX} ]]
           [[ "${GITHUB_SHA_VAL}" =~ ${SHA_REGEX} ]]

@@ -296,6 +296,169 @@ def test_local_reusable_workflow_inspection_and_bounds(tmp_path, monkeypatch):
     assert any('nesting exceeds 5' in err for err in errors)
 
 
+def test_shared_workflow_and_action_reached_beyond_depth_limit_fails_closed(tmp_path, monkeypatch):
+    # 1. Remote reusable workflow first visited at depth 1, then reached again at depth 6 (> 5)
+    remote_wf_responses = {
+        f'https://raw.githubusercontent.com/owner/repo/{SHA}/.github/workflows/w0.yml': (
+            'jobs:\n'
+            '  shallow:\n    uses: ./.github/workflows/shared.yml\n'
+            '  deep:\n    uses: ./.github/workflows/w1.yml\n'
+        ),
+        f'https://raw.githubusercontent.com/owner/repo/{SHA}/.github/workflows/shared.yml': (
+            'jobs:\n  ok:\n    steps:\n      - run: echo shared\n'
+        ),
+    }
+    for i in range(1, 5):
+        url = f'https://raw.githubusercontent.com/owner/repo/{SHA}/.github/workflows/w{i}.yml'
+        remote_wf_responses[url] = f'jobs:\n  next:\n    uses: ./.github/workflows/w{i + 1}.yml\n'
+    remote_wf_responses[
+        f'https://raw.githubusercontent.com/owner/repo/{SHA}/.github/workflows/w5.yml'
+    ] = 'jobs:\n  deep_shared:\n    uses: ./.github/workflows/shared.yml\n'
+    setup_online(monkeypatch, remote_wf_responses)
+    errors, _, _, _ = pins.verify_online('owner/repo/.github/workflows/w0.yml', SHA, 'v1.0.0')
+    assert any('reusable workflow nesting exceeds 5' in err for err in errors)
+
+    # 2. Remote composite action first visited at depth 1, then reached again at depth 6 (> 5)
+    remote_act_responses = {
+        f'https://raw.githubusercontent.com/owner/repo/{SHA}/action.yml': (
+            'runs:\n  using: composite\n  steps:\n    - uses: ./shared\n    - uses: ./c1\n'
+        ),
+        f'https://raw.githubusercontent.com/owner/repo/{SHA}/shared/action.yml': (
+            'runs:\n  using: node20\n  main: dist/index.js\n'
+        ),
+    }
+    for i in range(1, 5):
+        url = f'https://raw.githubusercontent.com/owner/repo/{SHA}/c{i}/action.yml'
+        remote_act_responses[url] = (
+            f'runs:\n  using: composite\n  steps:\n    - uses: ./c{i + 1}\n'
+        )
+    remote_act_responses[f'https://raw.githubusercontent.com/owner/repo/{SHA}/c5/action.yml'] = (
+        'runs:\n  using: composite\n  steps:\n    - uses: ./shared\n'
+    )
+    setup_online(monkeypatch, remote_act_responses)
+    errors, _, _, _ = pins.verify_online('owner/repo', SHA, 'v1.0.0')
+    assert any('composite action nesting exceeds 5' in err for err in errors)
+
+    # 3. Local reusable workflow first visited at depth 2, then reached again at depth 6 (> 5)
+    wf_dir = tmp_path / '.github' / 'workflows'
+    wf_dir.mkdir(parents=True)
+    (wf_dir / 'shared.yml').write_text(
+        'jobs:\n  ok:\n    steps:\n      - run: echo shared\n',
+        encoding='utf-8',
+    )
+    (wf_dir / 'w1.yml').write_text(
+        'jobs:\n'
+        '  shallow:\n    uses: ./.github/workflows/shared.yml\n'
+        '  deep:\n    uses: ./.github/workflows/w2.yml\n',
+        encoding='utf-8',
+    )
+    for i in range(2, 5):
+        (wf_dir / f'w{i}.yml').write_text(
+            f'jobs:\n  next:\n    uses: ./.github/workflows/w{i + 1}.yml\n',
+            encoding='utf-8',
+        )
+    (wf_dir / 'w5.yml').write_text(
+        'jobs:\n  deep_shared:\n    uses: ./.github/workflows/shared.yml\n',
+        encoding='utf-8',
+    )
+    errors, _ = pins.verify_local_reusable_workflow('./.github/workflows/w1.yml', tmp_path)
+    assert any('reusable workflow nesting exceeds 5' in err for err in errors)
+
+    # 4. Local composite action first visited at depth 2, then reached again at depth 6 (> 5)
+    actions_dir = tmp_path / 'actions'
+    (actions_dir / 'shared').mkdir(parents=True)
+    (actions_dir / 'shared' / 'action.yml').write_text(
+        'runs:\n  using: node20\n  main: dist/index.js\n',
+        encoding='utf-8',
+    )
+    for i in range(1, 4):
+        (actions_dir / f'c{i}').mkdir(parents=True)
+        (actions_dir / f'c{i}' / 'action.yml').write_text(
+            f'runs:\n  using: composite\n  steps:\n    - uses: ./actions/c{i + 1}\n',
+            encoding='utf-8',
+        )
+    (actions_dir / 'c4').mkdir(parents=True)
+    (actions_dir / 'c4' / 'action.yml').write_text(
+        'runs:\n  using: composite\n  steps:\n    - uses: ./actions/shared\n',
+        encoding='utf-8',
+    )
+    (wf_dir / 'w_act.yml').write_text(
+        'jobs:\n  run:\n    steps:\n      - uses: ./actions/shared\n      - uses: ./actions/c1\n',
+        encoding='utf-8',
+    )
+    errors, _ = pins.verify_local_reusable_workflow('./.github/workflows/w_act.yml', tmp_path)
+    assert any('composite action nesting exceeds 5' in err for err in errors)
+
+
+def test_fetch_and_verify_online_bound_remote_response_bytes(monkeypatch):
+    assert pins.MAX_REMOTE_BYTES == 2 * 1024 * 1024
+
+    class FakeResponse:
+        def __init__(self, payload, status=200):
+            self.status = status
+            self._stream = io.BytesIO(payload)
+            self.read_args = []
+
+        def read(self, amt=-1):
+            self.read_args.append(amt)
+            return self._stream.read(amt)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    # 1. Exact MAX_REMOTE_BYTES payload succeeds and reads a bounded amount
+    exact_payload = b'a' * pins.MAX_REMOTE_BYTES
+    exact_resp = FakeResponse(exact_payload)
+    monkeypatch.setattr(pins.urllib.request, 'urlopen', lambda req, timeout=30: exact_resp)
+    status, data = pins.fetch('https://example.test/exact.yml')
+    assert status == 200
+    assert data == exact_payload
+    assert exact_resp.read_args == [pins.MAX_REMOTE_BYTES + 1]
+
+    # 2. Oversized payload raises ValueError after reading at most MAX_REMOTE_BYTES + 1 bytes
+    oversized_resp = FakeResponse(b'x' * (pins.MAX_REMOTE_BYTES + 100))
+    monkeypatch.setattr(pins.urllib.request, 'urlopen', lambda req, timeout=30: oversized_resp)
+    with pytest.raises(ValueError, match='exceeds'):
+        pins.fetch('https://example.test/oversized.yml')
+    assert oversized_resp.read_args == [pins.MAX_REMOTE_BYTES + 1]
+
+    # 3. End-to-end verify_online fails closed before decoding/parsing YAML
+    monkeypatch.setattr(
+        pins.subprocess,
+        'run',
+        lambda *a, **kw: subprocess.CompletedProcess(a, 0, f'{SHA}\trefs/tags/v1.0.0\n', ''),
+    )
+    monkeypatch.setattr(
+        pins.yaml,
+        'compose',
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError('YAML compose called on oversized body')),
+    )
+    monkeypatch.setattr(
+        pins.yaml,
+        'safe_load',
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError('YAML safe_load called on oversized body')),
+    )
+
+    def fake_urlopen(request, timeout=30):
+        url = request.full_url
+        if 'api.github.com/repos/' in url and '/commits/' in url:
+            return FakeResponse(('{"sha":"' + SHA + '"}').encode('utf-8'))
+        return FakeResponse(b'x' * (pins.MAX_REMOTE_BYTES + 100))
+
+    monkeypatch.setattr(pins.urllib.request, 'urlopen', fake_urlopen)
+
+    wf_errors, _, _, _ = pins.verify_online(
+        'owner/repo/.github/workflows/big.yml', SHA, 'v1.0.0'
+    )
+    assert any('exceeds' in err for err in wf_errors)
+
+    act_errors, _, _, _ = pins.verify_online('owner/repo', SHA, 'v1.0.0')
+    assert any('exceeds' in err for err in act_errors)
+
+
 # ---------------------------------------------------------------------------
 # SEC I8-L3: YAML node traversal budget against acyclic alias DAG blowup
 # ---------------------------------------------------------------------------
@@ -602,6 +765,9 @@ def test_release_tag_gate_accepts_valid_tags_and_maps_pep440(
         '0.1.0',
         'v0.1.0-rc.1.extra',
         'v0.1.0-rc1',
+        'v01.1.0',
+        'v0.01.0-rc.1',
+        'v0.1.00',
     ],
 )
 def test_release_tag_gate_rejects_invalid_tags(tmp_path, bad_tag):
@@ -611,7 +777,9 @@ def test_release_tag_gate_rejects_invalid_tags(tmp_path, bad_tag):
 
 def test_release_tag_regex_guards_across_all_jobs_and_rules_intact():
     workflow = _release_workflow()
-    expected_refs_regex = r'^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$'
+    expected_refs_regex = (
+        r'^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$'
+    )
     guard_steps = [
         ('push-sign-attest-verify', 'Guard release tag and main ancestry'),
         ('push-sign-attest-verify', 'Verify key-based and keyless Cosign signatures'),
@@ -632,6 +800,9 @@ def test_release_tag_regex_guards_across_all_jobs_and_rules_intact():
         'refs/tags/0.1.0',
         'refs/tags/v0.1.0-rc.1.extra',
         'refs/tags/v0.1.0-rc1',
+        'refs/tags/v01.1.0',
+        'refs/tags/v0.01.0-rc.1',
+        'refs/tags/v0.1.00',
     ]
     check_cmd = f"TAG_REGEX='{expected_refs_regex}'; [[ \"$1\" =~ ${{TAG_REGEX}} ]]"
     for ref in valid_refs:

@@ -12,14 +12,16 @@ Network=host
 User=10001
 Group=10001
 ReadOnly=true
+ReadOnlyTmpfs=false
 Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m
 NoNewPrivileges=true
 DropCapability=ALL
-# Minimal capability ONLY for ICMP ping / raw probe support; never grant CAP_NET_ADMIN or --privileged.
-AddCapability=NET_RAW
+# Fedora/CoreOS host net.ipv4.ping_group_range = 0 2147483647 already allows unprivileged
+# ICMP ping under Network=host without CAP_NET_RAW; combining Network=host with NET_RAW
+# would expose host loopback/LAN packet sniffing.
 PidsLimit=64
 Memory=256m
-PodmanArgs=--cpus=1
+PodmanArgs=--memory-swap=256m --cpus=1
 Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,mode=0400,uid=10001,gid=10001
 Environment=MCP_TRANSPORT=streamable-http
 # Defaults to 127.0.0.1 in Network=host mode to sit behind a local TLS reverse proxy.

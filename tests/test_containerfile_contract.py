@@ -40,6 +40,7 @@ def test_oci_labels_present() -> None:
         'org.opencontainers.image.title="netrecon-mcp"',
         'org.opencontainers.image.version="0.1.0"',
         "org.opencontainers.image.description=",
+        'org.opencontainers.image.licenses="MIT AND GPL-2.0-or-later AND BSD-3-Clause AND BSD-4-Clause-UC AND LicenseRef-Nmap (see rpm-manifest.txt)"',
         "org.opencontainers.image.base.digest=",
     ):
         assert label_key in content
@@ -87,10 +88,11 @@ def test_hardened_env_and_exec_form_entrypoint() -> None:
         "PYTHONDONTWRITEBYTECODE=1",
         "PYTHONUNBUFFERED=1",
         "MCP_TRANSPORT=streamable-http",
-        "MCP_BIND_HOST=0.0.0.0",
+        "MCP_BIND_HOST=127.0.0.1",
         "MCP_BIND_PORT=8080",
     ):
         assert env_pair in content
+    assert "MCP_BIND_HOST=0.0.0.0" not in content
 
     entrypoint_lines = [
         line.strip()
@@ -101,6 +103,21 @@ def test_hardened_env_and_exec_form_entrypoint() -> None:
     raw_json = entrypoint_lines[0][len("ENTRYPOINT ") :].strip()
     parsed = json.loads(raw_json)
     assert parsed == ["/usr/bin/python3", "-m", "netrecon_mcp"]
+
+
+def test_containerfile_strips_suid_file_caps_and_dangerous_binaries() -> None:
+    """NR-M8: Image build strips SUID/SGID, clears file capabilities, and removes nmap scripts/ncat/nc."""
+    content = _read_containerfile()
+    assert "-perm -4000" in content
+    assert "-perm -2000" in content
+    assert "chmod a-s" in content
+    assert "removexattr" in content
+    assert "security.capability" in content
+    assert "/usr/bin/clockdiff" in content
+    assert "/usr/bin/arping" in content
+    assert "/usr/share/nmap/scripts" in content
+    assert "/usr/bin/ncat" in content
+    assert "/usr/bin/nc" in content
 
 
 def test_no_pypi_compilers_dangerous_tools_or_hardcoded_secrets() -> None:
@@ -179,6 +196,7 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
         "User=10001",
         "Group=10001",
         "ReadOnly=true",
+        "ReadOnlyTmpfs=false",
         "Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
         "NoNewPrivileges=true",
         "DropCapability=ALL",
@@ -251,13 +269,13 @@ def test_quadlet_unit_enforces_hardening_guardrails() -> None:
         "User=10001",
         "Group=10001",
         "ReadOnly=true",
+        "ReadOnlyTmpfs=false",
         "Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
         "NoNewPrivileges=true",
         "DropCapability=ALL",
-        "AddCapability=NET_RAW",
         "PidsLimit=64",
         "Memory=256m",
-        "PodmanArgs=--cpus=1",
+        "PodmanArgs=--memory-swap=256m --cpus=1",
         "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,mode=0400,uid=10001,gid=10001",
         "Environment=MCP_TRANSPORT=streamable-http",
         "Environment=MCP_BIND_HOST=127.0.0.1",
@@ -269,7 +287,7 @@ def test_quadlet_unit_enforces_hardening_guardrails() -> None:
         )
 
     add_cap_lines = [line for line in container_lines if line.startswith("AddCapability=")]
-    assert add_cap_lines == ["AddCapability=NET_RAW"]
+    assert add_cap_lines == [], f"Host-network Quadlet must not activate AddCapability: {add_cap_lines}"
 
     service_lines = sections["Service"]
     assert "Restart=on-failure" in service_lines
@@ -287,6 +305,7 @@ def test_quadlet_unit_forbids_dangerous_capabilities_and_wildcard_binds() -> Non
     active_text = "\n".join(active_lines)
 
     forbidden_patterns = [
+        r"AddCapability\s*=\s*NET_RAW\b",
         r"\b(?:CAP_)?NET_ADMIN\b",
         r"\b(?:CAP_)?SYS_ADMIN\b",
         r"--privileged",

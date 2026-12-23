@@ -21,6 +21,7 @@ async def send_asgi_request(
     *,
     method: str = "POST",
     path: str = "/mcp",
+    raw_path: bytes | None = None,
     query_string: bytes = b"",
     headers: list[tuple[bytes, bytes]] | None = None,
     body: bytes = b"",
@@ -42,7 +43,7 @@ async def send_asgi_request(
         "method": method,
         "scheme": "http",
         "path": path,
-        "raw_path": path.encode("ascii", errors="ignore"),
+        "raw_path": raw_path if raw_path is not None else path.encode("ascii", errors="ignore"),
         "query_string": query_string,
         "root_path": "",
         "headers": raw_headers,
@@ -256,15 +257,22 @@ def test_bearer_auth_rejects_missing_wrong_malformed_duplicate_and_querystring(
             ],
             b"",
         ),
-        # Query-string token without Authorization header
+        # NR-L2: Non-single-space Bearer separators (tab and double space)
         (
-            [(b"host", b"127.0.0.1:8080"), (b"content-type", b"application/json")],
-            f"access_token={ephemeral_token}".encode("ascii"),
+            [
+                (b"host", b"127.0.0.1:8080"),
+                (b"authorization", f"Bearer\t{ephemeral_token}".encode("ascii")),
+                (b"content-type", b"application/json"),
+            ],
+            b"",
         ),
-        # Query-string token even alongside valid Authorization header
         (
-            _valid_headers(ephemeral_token),
-            f"token={ephemeral_token}".encode("ascii"),
+            [
+                (b"host", b"127.0.0.1:8080"),
+                (b"authorization", f"Bearer  {ephemeral_token}".encode("ascii")),
+                (b"content-type", b"application/json"),
+            ],
+            b"",
         ),
     ]
 
@@ -275,6 +283,26 @@ def test_bearer_auth_rejects_missing_wrong_malformed_duplicate_and_querystring(
         assert status == 401, f"Expected 401 for headers={hdrs}, qs={qs!r}, got {status}"
         www_auth = _header_values(resp_hdrs, b"www-authenticate")
         assert any("bearer" in val.lower() for val in www_auth)
+
+
+def test_non_empty_query_string_rejected_400(ephemeral_token: str) -> None:
+    """NR-M4: Any non-empty query string on /mcp (including token params) is rejected with 400."""
+    mw = _make_middleware(ephemeral_token, global_rate_per_min=100, failed_auth_per_min=100)
+    body = _valid_rpc_body()
+
+    cases: list[tuple[list[tuple[bytes, bytes]], bytes]] = [
+        (_valid_headers(ephemeral_token), b"foo=1"),
+        (_valid_headers(ephemeral_token), f"token={ephemeral_token}".encode("ascii")),
+        (
+            [(b"host", b"127.0.0.1:8080"), (b"content-type", b"application/json")],
+            f"access_token={ephemeral_token}".encode("ascii"),
+        ),
+    ]
+    for hdrs, qs in cases:
+        status, _, _ = asyncio.run(
+            send_asgi_request(mw, headers=hdrs, query_string=qs, body=body)
+        )
+        assert status == 400, f"Expected 400 for qs={qs!r}, got {status}"
 
 
 def test_host_header_dns_rebinding_protection(ephemeral_token: str) -> None:
@@ -759,3 +787,144 @@ def test_auth_failure_emits_log_event_without_leaking_token(
         and ev.get("status") == "401"
         for ev in events
     )
+
+
+def test_oversized_raw_path_query_string_and_header_count_rejected_431(
+    ephemeral_token: str,
+) -> None:
+    """NR-M4: Oversized raw_path, oversized query_string, and >64 headers return 431."""
+    mw = _make_middleware(ephemeral_token, max_header_bytes=16384)
+    hdrs = _valid_headers(ephemeral_token)
+    body = _valid_rpc_body()
+
+    status_raw, _, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            path="/mcp",
+            raw_path=b"/mcp" + (b"a" * 17000),
+            headers=hdrs,
+            body=body,
+        )
+    )
+    assert status_raw == 431
+
+    status_qs, _, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            path="/mcp",
+            query_string=b"q=" + (b"x" * 17000),
+            headers=hdrs,
+            body=body,
+        )
+    )
+    assert status_qs == 431
+
+    many_headers = hdrs + [(f"x-hdr-{i}".encode("ascii"), b"1") for i in range(65)]
+    assert len(many_headers) > 64
+    status_cnt, _, _ = asyncio.run(
+        send_asgi_request(mw, headers=many_headers, body=body)
+    )
+    assert status_cnt == 431
+
+
+@pytest.mark.parametrize(
+    "bad_digest",
+    [
+        b"",
+        b"short",
+        b"x" * 31,
+        b"x" * 33,
+        "a" * 32,
+        None,
+        123,
+    ],
+)
+def test_middleware_rejects_invalid_token_digest(bad_digest: Any) -> None:
+    """NR-M5: HttpSecurityMiddleware rejects non-32-byte or non-bytes token_digest."""
+    cfg = load_config({})
+    with pytest.raises((ValueError, TypeError)):
+        HttpSecurityMiddleware(_make_echo_app(), cfg, bad_digest)
+
+
+def test_failed_auth_ipv6_slash64_bucketing_and_table_saturation_fail_closed(
+    ephemeral_token: str,
+) -> None:
+    """NR-L1: IPv6 addresses in the same /64 share a bucket; saturated table fails closed 429."""
+    wrong = secrets.token_urlsafe(32)
+    bad_hdrs = _valid_headers(wrong)
+    body = _valid_rpc_body()
+
+    # Two IPv6 addresses in the same /64 share the failed-auth bucket.
+    mw_v6 = _make_middleware(
+        ephemeral_token, global_rate_per_min=100, failed_auth_per_min=2
+    )
+    for _ in range(2):
+        st, _, _ = asyncio.run(
+            send_asgi_request(
+                mw_v6,
+                headers=bad_hdrs,
+                body=body,
+                client=("2001:db8:abcd:0012::1", 50001),
+            )
+        )
+        assert st == 401
+
+    st_same_64, hdrs_same_64, _ = asyncio.run(
+        send_asgi_request(
+            mw_v6,
+            headers=bad_hdrs,
+            body=body,
+            client=("2001:db8:abcd:0012::2", 50002),
+        )
+    )
+    assert st_same_64 == 429
+    assert _header_values(hdrs_same_64, b"retry-after") != []
+
+    # Different /64 still gets its own bucket.
+    st_other_64, _, _ = asyncio.run(
+        send_asgi_request(
+            mw_v6,
+            headers=bad_hdrs,
+            body=body,
+            client=("2001:db8:abcd:0013::1", 50003),
+        )
+    )
+    assert st_other_64 == 401
+
+    # Saturated failed-auth table fails closed with 429 instead of evicting active keys.
+    mw_sat = _make_middleware(
+        ephemeral_token,
+        global_rate_per_min=100,
+        failed_auth_per_min=2,
+        max_failed_auth_keys=2,
+    )
+    for _ in range(2):
+        st, _, _ = asyncio.run(
+            send_asgi_request(
+                mw_sat, headers=bad_hdrs, body=body, client=("198.51.100.1", 51001)
+            )
+        )
+        assert st == 401
+
+    st_second, _, _ = asyncio.run(
+        send_asgi_request(
+            mw_sat, headers=bad_hdrs, body=body, client=("198.51.100.2", 51002)
+        )
+    )
+    assert st_second == 401
+
+    st_overflow, hdrs_overflow, _ = asyncio.run(
+        send_asgi_request(
+            mw_sat, headers=bad_hdrs, body=body, client=("198.51.100.3", 51003)
+        )
+    )
+    assert st_overflow == 429
+    assert _header_values(hdrs_overflow, b"retry-after") != []
+
+    # First key was not evicted and remains rate-limited.
+    st_first_again, _, _ = asyncio.run(
+        send_asgi_request(
+            mw_sat, headers=bad_hdrs, body=body, client=("198.51.100.1", 51004)
+        )
+    )
+    assert st_first_again == 429

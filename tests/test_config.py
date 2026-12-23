@@ -215,14 +215,17 @@ def test_load_bearer_token_digest_valid_and_single_newline(
 
     plain_path = tmp_path / "tok_plain"
     plain_path.write_text(ephemeral_token, encoding="ascii")
+    os.chmod(plain_path, 0o600)
     assert load_bearer_token_digest(str(plain_path)) == expected
 
     lf_path = tmp_path / "tok_lf"
     lf_path.write_bytes(ephemeral_token.encode("ascii") + b"\n")
+    os.chmod(lf_path, 0o600)
     assert load_bearer_token_digest(str(lf_path)) == expected
 
     crlf_path = tmp_path / "tok_crlf"
     crlf_path.write_bytes(ephemeral_token.encode("ascii") + b"\r\n")
+    os.chmod(crlf_path, 0o400)
     assert load_bearer_token_digest(str(crlf_path)) == expected
 
 
@@ -235,6 +238,7 @@ def test_load_bearer_token_digest_rejects_missing_file(tmp_path: Path) -> None:
 def test_load_bearer_token_digest_rejects_empty_file(tmp_path: Path) -> None:
     empty = tmp_path / "empty_tok"
     empty.write_bytes(b"")
+    os.chmod(empty, 0o600)
     with pytest.raises(ConfigError):
         load_bearer_token_digest(str(empty))
 
@@ -246,6 +250,7 @@ def test_load_bearer_token_digest_rejects_short_token_without_leak(
     assert len(short_tok) < 43
     tok_path = tmp_path / "short_tok"
     tok_path.write_text(short_tok, encoding="ascii")
+    os.chmod(tok_path, 0o600)
 
     with pytest.raises(ConfigError) as exc_info:
         load_bearer_token_digest(str(tok_path))
@@ -259,10 +264,39 @@ def test_load_bearer_token_digest_rejects_overlong_token_without_leak(
     assert len(long_tok) > 512
     tok_path = tmp_path / "long_tok"
     tok_path.write_text(long_tok, encoding="ascii")
+    os.chmod(tok_path, 0o600)
 
     with pytest.raises(ConfigError) as exc_info:
         load_bearer_token_digest(str(tok_path))
     assert long_tok[:32] not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("bad_mode", [0o640, 0o644, 0o604, 0o660])
+def test_load_bearer_token_digest_rejects_group_or_world_permissions(
+    tmp_path: Path, ephemeral_token: str, bad_mode: int
+) -> None:
+    """NR-M5: Token files with group/world permission bits (st_mode & 0o077 != 0) are rejected."""
+    tok_path = tmp_path / f"perm_{bad_mode:o}"
+    tok_path.write_text(ephemeral_token, encoding="ascii")
+    os.chmod(tok_path, bad_mode)
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_bearer_token_digest(str(tok_path))
+    assert ephemeral_token[:16] not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("weak_token", ["A" * 43, "ab" * 22])
+def test_load_bearer_token_digest_rejects_low_diversity_tokens(
+    tmp_path: Path, weak_token: str
+) -> None:
+    """NR-L3: Low-diversity tokens like 'A'*43 and 'ab'*22 are rejected without leaking value."""
+    tok_path = tmp_path / "weak_tok"
+    tok_path.write_text(weak_token, encoding="ascii")
+    os.chmod(tok_path, 0o600)
+
+    with pytest.raises(ConfigError) as exc_info:
+        load_bearer_token_digest(str(tok_path))
+    assert weak_token[:16] not in str(exc_info.value)
 
 
 @pytest.mark.parametrize(
@@ -282,6 +316,7 @@ def test_load_bearer_token_digest_rejects_whitespace_and_control_chars(
     bad_val = mutator(ephemeral_token)  # type: ignore[operator]
     tok_path = tmp_path / "bad_tok"
     tok_path.write_bytes(bad_val.encode("ascii"))
+    os.chmod(tok_path, 0o600)
 
     with pytest.raises(ConfigError) as exc_info:
         load_bearer_token_digest(str(tok_path))
@@ -294,6 +329,7 @@ def test_load_bearer_token_digest_rejects_non_ascii(
     bad_bytes = (ephemeral_token[:20] + "é" + ephemeral_token[20:]).encode("utf-8")
     tok_path = tmp_path / "non_ascii_tok"
     tok_path.write_bytes(bad_bytes)
+    os.chmod(tok_path, 0o600)
 
     with pytest.raises(ConfigError):
         load_bearer_token_digest(str(tok_path))
@@ -304,6 +340,7 @@ def test_load_bearer_token_digest_rejects_symlink(
 ) -> None:
     real_path = tmp_path / "real_tok"
     real_path.write_text(ephemeral_token, encoding="ascii")
+    os.chmod(real_path, 0o600)
     link_path = tmp_path / "link_tok"
     link_path.symlink_to(real_path)
 

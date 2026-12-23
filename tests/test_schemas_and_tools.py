@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -471,3 +473,112 @@ def test_execute_tool_logs_security_events_without_raw_output(
     assert events[0]["tool"] == "dig_lookup" and events[0]["ok"] == "True"
     assert events[1]["error_code"] == "TARGET_DENIED"
     assert events[2]["error_code"] == "INVALID_INPUT"
+
+
+def test_whois_lookup_resolves_and_pins_configured_server() -> None:
+    """NR-M1: whois_lookup resolves MCP_WHOIS_SERVER and passes the pinned numeric IP to -h."""
+    cfg = load_config({"MCP_WHOIS_SERVER": "whois.iana.org"})
+    limiter = ConcurrencyLimiter()
+    resolved_hosts: list[str] = []
+    captured_argv: list[str] = []
+
+    def pin_resolver(host: str) -> list[str]:
+        resolved_hosts.append(host)
+        return ["192.0.32.59"]
+
+    async def capture_runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        captured_argv.extend(argv)
+        return CommandResult(exit_code=0, stdout="domain: EXAMPLE.COM\n", stderr="", truncated=False)
+
+    res = asyncio.run(
+        execute_tool(
+            "whois_lookup",
+            _valid_args("whois_lookup", "example.com"),
+            cfg,
+            limiter,
+            runner=capture_runner,
+            resolver=pin_resolver,
+        )
+    )
+    assert res["ok"] is True
+    assert resolved_hosts == ["whois.iana.org"]
+    assert "-h" in captured_argv
+    h_idx = captured_argv.index("-h")
+    assert captured_argv[h_idx + 1] == "192.0.32.59"
+    assert "whois.iana.org" not in captured_argv
+
+
+@pytest.mark.parametrize(
+    "blocked_answers",
+    [
+        ["127.0.0.1"],
+        ["192.0.32.59", "169.254.169.254"],
+    ],
+)
+def test_whois_lookup_denies_configured_server_resolving_to_blocked_ip(
+    blocked_answers: list[str],
+) -> None:
+    """NR-M1: whois_lookup denies MCP_WHOIS_SERVER when any resolved IP violates SSRF policy."""
+    cfg = load_config({"MCP_WHOIS_SERVER": "whois.blocked.example"})
+    limiter = ConcurrencyLimiter()
+    runner_called = False
+
+    async def spy_runner(*args: Any, **kwargs: Any) -> CommandResult:
+        nonlocal runner_called
+        runner_called = True
+        return CommandResult(exit_code=0, stdout="", stderr="", truncated=False)
+
+    res = asyncio.run(
+        execute_tool(
+            "whois_lookup",
+            _valid_args("whois_lookup", "example.com"),
+            cfg,
+            limiter,
+            runner=spy_runner,
+            resolver=lambda _: blocked_answers,
+        )
+    )
+    assert runner_called is False
+    assert res["ok"] is False
+    assert res["error"] is not None
+    assert res["error"]["code"] == "TARGET_DENIED"
+
+
+def test_execute_tool_slow_dns_resolver_times_out_cleanly() -> None:
+    """NR-M2: Slow DNS resolver times out cleanly with TIMEOUT without hanging."""
+    cfg = load_config({})
+    limiter = ConcurrencyLimiter()
+    release_resolver = threading.Event()
+    runner_called = False
+
+    def slow_resolver(_host: str) -> list[str]:
+        release_resolver.wait(timeout=14.0)
+        return ["93.184.216.34"]
+
+    async def spy_runner(*args: Any, **kwargs: Any) -> CommandResult:
+        nonlocal runner_called
+        runner_called = True
+        return CommandResult(exit_code=0, stdout="", stderr="", truncated=False)
+
+    started = time.monotonic()
+    try:
+        res = asyncio.run(
+            execute_tool(
+                "ping",
+                _valid_args("ping", "slow-dns.example.com"),
+                cfg,
+                limiter,
+                runner=spy_runner,
+                resolver=slow_resolver,
+            )
+        )
+    finally:
+        release_resolver.set()
+
+    elapsed = time.monotonic() - started
+    assert elapsed < 13.0
+    assert runner_called is False
+    assert res["ok"] is False
+    assert res["untrusted_output"] is True
+    assert res["error"] is not None
+    assert res["error"]["code"] == "TIMEOUT"

@@ -72,6 +72,49 @@ def test_run_command_timeout_kills_process_group_and_grandchild(tmp_path: Path) 
                 pass
 
 
+def test_run_command_timeout_kills_sigterm_ignoring_grandchild_after_leader_exits(
+    tmp_path: Path,
+) -> None:
+    """NR-M3: SIGKILL to process group reaps SIGTERM-ignoring grandchild even if leader already exited."""
+    pid_file = tmp_path / "stubborn_grandchild.pid"
+    grandchild_code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    child_script = (
+        "import pathlib, subprocess, sys\n"
+        f"gc = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid), encoding='ascii')\n"
+        "sys.exit(0)\n"
+    )
+
+    started = time.monotonic()
+    with pytest.raises(CommandTimeoutError):
+        asyncio.run(
+            run_command(
+                [sys.executable, "-c", child_script],
+                timeout_s=0.6,
+                max_stdout_bytes=4096,
+                max_stderr_bytes=4096,
+            )
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 4.0
+
+    assert pid_file.exists(), "Leader did not spawn grandchild before exiting"
+    grandchild_pid = int(pid_file.read_text(encoding="ascii").strip())
+    try:
+        deadline = time.monotonic() + 1.5
+        while _is_pid_alive(grandchild_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _is_pid_alive(grandchild_pid), (
+            f"SIGTERM-ignoring grandchild PID {grandchild_pid} survived after leader exited"
+        )
+    finally:
+        if _is_pid_alive(grandchild_pid):
+            try:
+                os.kill(grandchild_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 def test_run_command_caps_large_stdout_and_stderr_without_deadlock() -> None:
     """V-09: Large child stdout/stderr streams are capped and flagged truncated=True."""
     stdout_res = asyncio.run(

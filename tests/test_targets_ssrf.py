@@ -184,6 +184,24 @@ def test_ipv6_imds_denied_even_with_fd00_allowed_cidr() -> None:
 
 
 @pytest.mark.parametrize(
+    "nat64_local_ip",
+    [
+        "64:ff9b:1:a9fe:a9:fe00:808:808",
+        "64:ff9b:1::8.8.8.8",
+        "64:ff9b:1::169.254.169.254",
+    ],
+)
+def test_nat64_local_use_prefix_unconditionally_hard_denied(nat64_local_ip: str) -> None:
+    """NR-H1: 64:ff9b:1::/48 is unconditionally hard-denied even when in MCP_ALLOWED_CIDRS."""
+    cfg = load_config({"MCP_ALLOWED_CIDRS": "64:ff9b:1::/48,::/0,0.0.0.0/0"})
+    ip = validate_ip_literal(nat64_local_ip)
+    with pytest.raises(TargetDeniedError):
+        check_ip_allowed(ip, allowed_cidrs=cfg.allowed_cidrs)
+    with pytest.raises(TargetDeniedError):
+        resolve_and_pin_target(nat64_local_ip, allowed_cidrs=cfg.allowed_cidrs)
+
+
+@pytest.mark.parametrize(
     "obfuscated",
     [
         "127.0.0.0x1",

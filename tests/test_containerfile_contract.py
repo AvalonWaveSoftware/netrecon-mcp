@@ -252,14 +252,9 @@ def test_no_pypi_compilers_dangerous_tools_or_hardcoded_secrets() -> None:
     content = _read_containerfile()
     # Exclude only the OCI licenses value, where curl is an SPDX identifier.
     content = re.sub(
-        r"^LABEL\b[^\n]*(?:\\\n[^\n]*)*",
-        lambda match: re.sub(
-            r'(?<![\w.])(?P<key>org\.opencontainers\.image\.licenses=")[^"\n]*(?=")',
-            r"\g<key>",
-            match.group(),
-        ),
+        r'(?m)^(\s*org\.opencontainers\.image\.licenses=")[^"\n]*(")',
+        r"\1\2",
         content,
-        flags=re.IGNORECASE | re.MULTILINE,
     )
     forbidden_patterns = [
         r"\bpip\s+install\b",
@@ -278,6 +273,26 @@ def test_no_pypi_compilers_dangerous_tools_or_hardcoded_secrets() -> None:
         assert not re.search(pattern, content, flags=re.IGNORECASE), (
             f"Forbidden pattern matched in Containerfile: {pattern}"
         )
+
+
+@pytest.mark.parametrize(
+    "forbidden",
+    [
+        "pip install", "pip3 install", "uv pip", "curl", "wget", "chmod 777",
+        "setcap", "MCP_TOKEN=", "BEARER_TOKEN=", "API_KEY=", "SECRET_KEY=",
+    ],
+)
+def test_forbidden_patterns_on_label_continuation_lines_are_scanned(
+    monkeypatch: pytest.MonkeyPatch, forbidden: str
+) -> None:
+    content = (
+        'LABEL org.opencontainers.image.title="test" \\\n'
+        '    org.opencontainers.image.licenses="MIT AND curl" \\\n'
+        f'    org.example.extra="{forbidden}"\n'
+    )
+    monkeypatch.setitem(globals(), "_read_containerfile", lambda: content)
+    with pytest.raises(AssertionError, match="Forbidden pattern matched"):
+        test_no_pypi_compilers_dangerous_tools_or_hardcoded_secrets()
 
 
 def test_containerignore_excludes_non_runtime_files() -> None:

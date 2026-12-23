@@ -1,0 +1,218 @@
+# Continuous Integration for netrecon-mcp (local build & verification only; NO registry push).
+#
+# Supply-chain hygiene note (pre-push verification required):
+# Before pushing to GitHub, verify every pinned 40-character GitHub Action commit SHA
+# below against its upstream signed/annotated release tag (e.g. via `git ls-remote`).
+
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-lint:
+    name: Test, Lint, and Secret Scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install project and test/lint dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -e . pytest ruff
+
+      - name: Run ruff lint check
+        run: ruff check src tests
+
+      - name: Run pytest suite
+        run: pytest -q
+
+      # Pre-push caveat: verify SHA against gitleaks/gitleaks-action release tag and
+      # confirm Gitleaks org licensing requirements (or switch to pinned gitleaks CLI).
+      - name: Scan repository for secrets with Gitleaks
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-and-verify-image:
+    name: Build and Verify OCI Image (linux/amd64, No Push)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Ensure Podman is installed
+        run: |
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends podman
+          fi
+          podman --version
+
+      - name: Prepare build metadata
+        env:
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          printf 'VCS_REF=%s\n' "${GITHUB_SHA_VAL}" >> "${GITHUB_ENV}"
+          printf 'BUILD_DATE=%s\n' "${BUILD_DATE}" >> "${GITHUB_ENV}"
+
+      - name: Build container image locally (linux/amd64, no push)
+        run: |
+          podman build \
+            --platform linux/amd64 \
+            --pull=newer \
+            --no-cache \
+            --build-arg "VCS_REF=${VCS_REF}" \
+            --build-arg "BUILD_DATE=${BUILD_DATE}" \
+            -t localhost/netrecon-mcp:ci \
+            -f Containerfile .
+
+      - name: Verify OCI image labels
+        run: |
+          podman image inspect localhost/netrecon-mcp:ci | python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          data = json.load(sys.stdin)
+          assert len(data) == 1, f"Expected 1 inspected image, got {len(data)}"
+          labels = data[0]["Config"]["Labels"] or {}
+
+          expected_notice = (
+              "netrecon-mcp and its container image cannot be shipped as a product or "
+              "commercial product as is; internal use only unless you purchase an Nmap "
+              "OEM license (https://nmap.org/oem/); BSD-3-Clause covers only "
+              "netrecon-mcp's own code."
+          )
+          expected = {
+              "org.opencontainers.image.title": "netrecon-mcp",
+              "org.opencontainers.image.version": "0.1.0",
+              "org.opencontainers.image.description": (
+                  "Hardened read-only network reconnaissance MCP server. " + expected_notice
+              ),
+              "com.avalonwavesoftware.notice.distribution": expected_notice,
+              "org.opencontainers.image.url": "https://github.com/AvalonWaveSoftware/netrecon-mcp",
+              "org.opencontainers.image.vendor": "AvalonWave Software",
+              "org.opencontainers.image.source": "https://github.com/AvalonWaveSoftware/netrecon-mcp",
+              "org.opencontainers.image.documentation": "https://github.com/AvalonWaveSoftware/netrecon-mcp#readme",
+              "org.opencontainers.image.revision": os.environ["VCS_REF"],
+              "org.opencontainers.image.created": os.environ["BUILD_DATE"],
+              "org.opencontainers.image.base.name": "registry.fedoraproject.org/fedora:44",
+              "org.opencontainers.image.base.digest": (
+                  "sha256:b41ade077b5e1c683a42508e6a5735a85a07f22fd9840fa5738df83a2e77acba"
+              ),
+          }
+          for key, want in expected.items():
+              got = labels.get(key)
+              assert got == want, f"Label mismatch for {key}: got {got!r}, want {want!r}"
+
+          licenses = labels.get("org.opencontainers.image.licenses", "")
+          assert "BSD-3-Clause" in licenses, "Missing BSD-3-Clause in licenses label"
+          assert "LicenseRef-Nmap" in licenses, "Missing LicenseRef-Nmap in licenses label"
+          print("All OCI labels verified.")
+          PY
+
+      - name: Verify in-image compliance files, hardening, and binaries
+        run: |
+          podman run --rm --entrypoint /bin/sh localhost/netrecon-mcp:ci -eu -c '
+            test "$(id -u)" = "10001"
+            test "$(id -g)" = "10001"
+
+            for f in \
+              /app/LICENSE \
+              /app/licenses/NOTICE \
+              /app/licenses/NMAP-LICENSE.txt \
+              /app/licenses/SOURCE-POINTERS.txt \
+              /app/rpm-manifest.txt \
+              /app/licenses/rpm-license-files.txt \
+              /usr/share/licenses/nmap/LICENSE \
+              /usr/share/licenses/nmap-ncat/LICENSE; do
+              test -s "$f"
+            done
+
+            for f in \
+              /app/LICENSE \
+              /app/licenses/NOTICE \
+              /app/licenses/NMAP-LICENSE.txt \
+              /app/licenses/SOURCE-POINTERS.txt \
+              /app/rpm-manifest.txt \
+              /app/licenses/rpm-license-files.txt; do
+              test "$(stat -c "%u:%g:%a" "$f")" = "0:0:444"
+            done
+
+            test "$(stat -c "%u:%g:%a" /app/licenses)" = "0:0:555"
+            test "$(stat -c "%u:%g:%a" /etc/netrecon)" = "0:0:555"
+
+            test ! -e /usr/share/nmap/scripts
+            test -x /usr/bin/nmap
+            test -x /usr/bin/ncat
+            test -x /usr/bin/nc
+
+            suid_count="$(find / -xdev \( -perm -4000 -o -perm -2000 \) 2>/dev/null | wc -l)"
+            test "$suid_count" -eq 0
+
+            /usr/bin/python3 - <<"PY"
+          import errno, os, stat
+
+          root_dev = os.lstat("/").st_dev
+          ignored = {errno.ENODATA, errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP}
+          caps_found = []
+          for dirpath, dirnames, filenames in os.walk("/", topdown=True, followlinks=False):
+              kept = []
+              for d in dirnames:
+                  p = os.path.join(dirpath, d)
+                  try:
+                      st = os.lstat(p)
+                  except OSError:
+                      continue
+                  if stat.S_ISDIR(st.st_mode) and st.st_dev == root_dev:
+                      kept.append(d)
+              dirnames[:] = kept
+              for f in filenames:
+                  full = os.path.join(dirpath, f)
+                  try:
+                      st = os.lstat(full)
+                  except OSError:
+                      continue
+                  if not stat.S_ISREG(st.st_mode) or st.st_dev != root_dev:
+                      continue
+                  try:
+                      val = os.getxattr(full, "security.capability")
+                      if val:
+                          caps_found.append(full)
+                  except OSError as exc:
+                      if exc.errno not in ignored:
+                          raise
+          assert not caps_found, f"Unexpected file capabilities found: {caps_found}"
+          print("Zero file capabilities confirmed.")
+          PY
+          '

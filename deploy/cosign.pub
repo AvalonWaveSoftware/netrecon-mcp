@@ -1,0 +1,15 @@
+# PLACEHOLDER TEST PUBLIC KEY — DO NOT USE IN PRODUCTION
+#
+# Status: Placeholder TEST public key only.
+# The production signing key custodian and offline key-generation ceremony are
+# pending Master Chief approval.
+#
+# Security notice (fail-closed):
+# - NO private key exists in this repository or in CI/CD secrets.
+# - Replace this file with the custodian-generated production Cosign ECDSA
+#   public key before deploying /etc/containers/keys/netrecon-mcp-cosign.pub
+#   for Fedora CoreOS sigstoreSigned policy enforcement.
+-----BEGIN PUBLIC KEY-----
+PLACEHOLDER-TEST-PUBLIC-KEY-DO-NOT-USE-IN-PRODUCTION
+REPLACE-WITH-APPROVED-CUSTODIAN-COSIGN-PUBLIC-KEY
+-----END PUBLIC KEY-----

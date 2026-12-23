@@ -1,0 +1,314 @@
+# Release workflow for netrecon-mcp — MANUAL workflow_dispatch ONLY on an approved
+# protected release tag (e.g. v0.1.0).
+#
+# Security architecture:
+# - Global permissions are empty (`permissions: {}`); each job requests only the
+#   strictly minimal scopes it requires.
+# - Read-only `build` job builds the linux/amd64 OCI image ONCE, verifies compliance
+#   and hardening invariants, generates an SPDX SBOM, computes SHA-256 digests, and
+#   uploads the OCI archive + SBOM as workflow artifacts.
+# - Narrowly scoped `publish-and-attest` job runs inside the protected `release`
+#   environment (requiring human approval), verifies artifact SHA-256 digests before
+#   pushing to GHCR, attaches SLSA provenance + SPDX SBOM attestations, and signs the
+#   pushed digest with keyless Sigstore OIDC (`cosign sign`).
+# - Separate offline human-held signing: NO private signing key is stored in GitHub
+#   Actions secrets. After keyless signing, the approved key custodian independently
+#   verifies the published digest offline, signs `ghcr.io/avalonwavesoftware/netrecon-mcp@<digest>`
+#   with the offline-held production Cosign private key matching `deploy/cosign.pub`,
+#   and publishes that signature attachment for FCOS `policy.json` enforcement.
+#
+# Supply-chain hygiene note (pre-push verification required):
+# Before pushing to GitHub, verify every pinned 40-character GitHub Action commit SHA
+# below against its upstream signed/annotated release tag (e.g. via `git ls-remote`).
+
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPO: ghcr.io/avalonwavesoftware/netrecon-mcp
+
+jobs:
+  build:
+    name: Build, Verify, and Archive OCI Image (Read-Only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      vcs-ref: ${{ steps.meta.outputs.vcs_ref }}
+      build-date: ${{ steps.meta.outputs.build_date }}
+      archive-sha256: ${{ steps.digests.outputs.archive_sha256 }}
+      sbom-sha256: ${{ steps.digests.outputs.sbom_sha256 }}
+    steps:
+      - name: Checkout approved tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Validate protected release tag and version match
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          if [ "${REF_TYPE}" != "tag" ]; then
+            echo "ERROR: Release workflow may only be dispatched on an approved tag (got ref_type=${REF_TYPE})." >&2
+            exit 1
+          fi
+          if ! printf '%s' "${REF_NAME}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "ERROR: Tag '${REF_NAME}' does not match required semver format vX.Y.Z." >&2
+            exit 1
+          fi
+          VERSION="${REF_NAME#v}"
+          PYPROJECT_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "${VERSION}" != "${PYPROJECT_VERSION}" ]; then
+            echo "ERROR: Tag version '${VERSION}' does not match pyproject.toml version '${PYPROJECT_VERSION}'." >&2
+            exit 1
+          fi
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            printf 'version=%s\n' "${VERSION}"
+            printf 'vcs_ref=%s\n' "${GITHUB_SHA_VAL}"
+            printf 'build_date=%s\n' "${BUILD_DATE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Ensure Podman is installed
+        run: |
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends podman
+          fi
+          podman --version
+
+      - name: Build OCI image once (linux/amd64)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          VCS_REF: ${{ steps.meta.outputs.vcs_ref }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          podman build \
+            --platform linux/amd64 \
+            --pull=newer \
+            --no-cache \
+            --build-arg "VCS_REF=${VCS_REF}" \
+            --build-arg "BUILD_DATE=${BUILD_DATE}" \
+            -t "localhost/netrecon-mcp:${VERSION}" \
+            -f Containerfile .
+
+      - name: Verify built image labels, compliance files, and hardening
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          VCS_REF: ${{ steps.meta.outputs.vcs_ref }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          podman image inspect "localhost/netrecon-mcp:${VERSION}" | python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          data = json.load(sys.stdin)
+          assert len(data) == 1
+          labels = data[0]["Config"]["Labels"] or {}
+          assert labels.get("org.opencontainers.image.title") == "netrecon-mcp"
+          assert labels.get("org.opencontainers.image.version") == os.environ["VERSION"]
+          assert labels.get("org.opencontainers.image.revision") == os.environ["VCS_REF"]
+          assert labels.get("org.opencontainers.image.created") == os.environ["BUILD_DATE"]
+          assert "BSD-3-Clause" in labels.get("org.opencontainers.image.licenses", "")
+          assert "LicenseRef-Nmap" in labels.get("org.opencontainers.image.licenses", "")
+          PY
+
+          podman run --rm --entrypoint /bin/sh "localhost/netrecon-mcp:${VERSION}" -eu -c '
+            test "$(id -u)" = "10001"
+            test "$(id -g)" = "10001"
+            for f in \
+              /app/LICENSE \
+              /app/licenses/NOTICE \
+              /app/licenses/NMAP-LICENSE.txt \
+              /app/licenses/SOURCE-POINTERS.txt \
+              /app/rpm-manifest.txt \
+              /app/licenses/rpm-license-files.txt \
+              /usr/share/licenses/nmap/LICENSE \
+              /usr/share/licenses/nmap-ncat/LICENSE; do
+              test -s "$f"
+            done
+            test ! -e /usr/share/nmap/scripts
+            test -x /usr/bin/nmap
+            test -x /usr/bin/ncat
+            test -x /usr/bin/nc
+            suid_count="$(find / -xdev \( -perm -4000 -o -perm -2000 \) 2>/dev/null | wc -l)"
+            test "$suid_count" -eq 0
+            /usr/bin/python3 - <<"PY"
+          import errno, os, stat
+
+          root_dev = os.lstat("/").st_dev
+          ignored = {errno.ENODATA, errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP}
+          caps_found = []
+          for dirpath, dirnames, filenames in os.walk("/", topdown=True, followlinks=False):
+              kept = []
+              for d in dirnames:
+                  p = os.path.join(dirpath, d)
+                  try:
+                      st = os.lstat(p)
+                  except OSError:
+                      continue
+                  if stat.S_ISDIR(st.st_mode) and st.st_dev == root_dev:
+                      kept.append(d)
+              dirnames[:] = kept
+              for f in filenames:
+                  full = os.path.join(dirpath, f)
+                  try:
+                      st = os.lstat(full)
+                  except OSError:
+                      continue
+                  if not stat.S_ISREG(st.st_mode) or st.st_dev != root_dev:
+                      continue
+                  try:
+                      val = os.getxattr(full, "security.capability")
+                      if val:
+                          caps_found.append(full)
+                  except OSError as exc:
+                      if exc.errno not in ignored:
+                          raise
+          assert not caps_found, f"Unexpected file capabilities found: {caps_found}"
+          PY
+          '
+
+      - name: Save OCI archive
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist
+          podman save --format oci-archive -o dist/netrecon-mcp-oci.tar "localhost/netrecon-mcp:${VERSION}"
+
+      # Pre-push caveat: verify SHA against anchore/sbom-action release tag.
+      - name: Generate SPDX SBOM from OCI archive
+        uses: anchore/sbom-action@e11c554f704a0b820cbf8c51673f6945e0731532 # v0.20.0
+        with:
+          image: oci-archive:dist/netrecon-mcp-oci.tar
+          format: spdx-json
+          output-file: dist/netrecon-mcp.spdx.json
+          upload-artifact: false
+
+      - name: Compute SHA-256 digests of release artifacts
+        id: digests
+        run: |
+          ARCHIVE_SHA256="$(sha256sum dist/netrecon-mcp-oci.tar | awk '{print $1}')"
+          SBOM_SHA256="$(sha256sum dist/netrecon-mcp.spdx.json | awk '{print $1}')"
+          {
+            printf 'archive_sha256=%s\n' "${ARCHIVE_SHA256}"
+            printf 'sbom_sha256=%s\n' "${SBOM_SHA256}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Upload immutable release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: netrecon-mcp-release-bundle
+          path: |
+            dist/netrecon-mcp-oci.tar
+            dist/netrecon-mcp.spdx.json
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-and-attest:
+    name: Publish to GHCR, Attest, and Keyless Sign
+    needs:
+      - build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: netrecon-mcp-release-bundle
+          path: dist
+
+      - name: Verify OCI archive and SBOM SHA-256 digests before push
+        env:
+          EXPECTED_ARCHIVE_SHA256: ${{ needs.build.outputs.archive-sha256 }}
+          EXPECTED_SBOM_SHA256: ${{ needs.build.outputs.sbom-sha256 }}
+        run: |
+          printf '%s  dist/netrecon-mcp-oci.tar\n' "${EXPECTED_ARCHIVE_SHA256}" | sha256sum -c -
+          printf '%s  dist/netrecon-mcp.spdx.json\n' "${EXPECTED_SBOM_SHA256}" | sha256sum -c -
+
+      - name: Ensure Podman is installed
+        run: |
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends podman
+          fi
+
+      - name: Push verified OCI archive to GHCR
+        id: push
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "${HOME}/.docker"
+          chmod 0700 "${HOME}/.docker"
+          printf '%s' "${GHCR_TOKEN}" | podman login --authfile "${HOME}/.docker/config.json" ghcr.io -u "${GHCR_USERNAME}" --password-stdin
+          podman load -i dist/netrecon-mcp-oci.tar
+          podman tag "localhost/netrecon-mcp:${VERSION}" "${IMAGE_REPO}:${VERSION}"
+          podman push --authfile "${HOME}/.docker/config.json" --digestfile=dist/image.digest "${IMAGE_REPO}:${VERSION}"
+          IMAGE_DIGEST="$(tr -d '[:space:]' < dist/image.digest)"
+          if ! printf '%s' "${IMAGE_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "ERROR: Unexpected pushed digest '${IMAGE_DIGEST}'." >&2
+            exit 1
+          fi
+          printf 'digest=%s\n' "${IMAGE_DIGEST}" >> "${GITHUB_OUTPUT}"
+
+      # Pre-push caveat: verify SHA against actions/attest-build-provenance release tag.
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-name: ${{ env.IMAGE_REPO }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      # Pre-push caveat: verify SHA against actions/attest-sbom release tag
+      # (or migrate to unified actions/attest once verified).
+      - name: Attest SPDX SBOM
+        uses: actions/attest-sbom@03beab58f2ec4fb4eb4fb2e53dc01fc7bd5c6c0a # v2.1.0
+        with:
+          subject-name: ${{ env.IMAGE_REPO }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: dist/netrecon-mcp.spdx.json
+          push-to-registry: true
+
+      # Pre-push caveat: verify SHA against sigstore/cosign-installer release tag.
+      - name: Install Cosign for keyless OIDC signing
+        uses: sigstore/cosign-installer@3454372f43399081ed03b604cb2d021dabca52bb # v3.8.2
+
+      - name: Sign published image digest with keyless Sigstore OIDC
+        env:
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          # Keyless Sigstore OIDC signing only; NO private-key CI secret is used.
+          # Separate offline human-held custodian public-key signing (for FCOS policy.json
+          # verification against deploy/cosign.pub) must be performed offline after release
+          # review:
+          #   cosign sign --key <offline-custodian-cosign.key> "${IMAGE_REPO}@${IMAGE_DIGEST}"
+          cosign sign --yes "${IMAGE_REPO}@${IMAGE_DIGEST}"
+
+      - name: Log out and remove GHCR credentials
+        if: always()
+        run: |
+          podman logout --authfile "${HOME}/.docker/config.json" ghcr.io || true
+          rm -f "${HOME}/.docker/config.json"

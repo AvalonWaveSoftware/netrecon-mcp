@@ -9,6 +9,10 @@ license = "BSD-3-Clause"
 requires-python = ">=3.12"
 dependencies = ["mcp>=1.26.0", "uvicorn>=0.30"]
 
+[project.urls]
+Homepage = "https://github.com/AvalonWaveSoftware/netrecon-mcp"
+Repository = "https://github.com/AvalonWaveSoftware/netrecon-mcp"
+
 [project.scripts]
 netrecon-mcp = "netrecon_mcp.__main__:main"
 

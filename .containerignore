@@ -1,4 +1,6 @@
 .git
+.github
+.github/
 .gitignore
 tests
 tests/
@@ -23,7 +25,10 @@ BRIEF.md
 *secret*
 *token*
 *.key
+cosign.key
 *.pem
+*.sig
+*.bundle
 Containerfile
 .containerignore
 .vscode

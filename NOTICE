@@ -1,0 +1,3 @@
+`netrecon-mcp`, including its container image, cannot be shipped as a product or commercial product as is. It is for internal use only unless you purchase a commercial Nmap license (Nmap OEM, https://nmap.org/oem/) from the Nmap project. The container image bundles Fedora's `nmap` package, which carries the Nmap license (`LicenseRef-Nmap`) and does not permit this as is. The `BSD-3-Clause` license covers only `netrecon-mcp`'s own code.
+
+See /app/licenses/NMAP-LICENSE.txt for the bundled Nmap license text (LicenseRef-Nmap / Nmap Public Source License Version 0.93) and /app/licenses/SOURCE-POINTERS.txt for upstream source pointers.

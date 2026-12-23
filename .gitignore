@@ -6,3 +6,9 @@ __pycache__/
 .venv/
 venv/
 .env
+*.key
+cosign.key
+*.sig
+*.pem
+*.bundle
+!deploy/cosign.pub

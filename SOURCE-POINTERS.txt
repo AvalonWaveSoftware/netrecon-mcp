@@ -1,0 +1,45 @@
+netrecon-mcp — Upstream & Bundled Package Source Pointers
+=========================================================
+
+Project Source
+--------------
+- Project URL: https://github.com/AvalonWaveSoftware/netrecon-mcp
+- Exact source commit for a built container image is recorded in the OCI image
+  metadata label: org.opencontainers.image.revision
+
+Bundled Nmap Packages (Fedora 44)
+---------------------------------
+- Installed Fedora RPM packages:
+  - nmap-4:7.92-11.fc44.x86_64
+  - nmap-ncat-4:7.92-11.fc44.x86_64
+- License: LicenseRef-Nmap / Nmap Public Source License Version 0.93 (NPSL v0.93)
+- Bundled license text in image: /app/licenses/NMAP-LICENSE.txt
+- Matching Fedora SRPM:
+  https://kojipkgs.fedoraproject.org/packages/nmap/7.92/11.fc44/src/nmap-7.92-11.fc44.src.rpm
+- Upstream Nmap source archive:
+  https://nmap.org/dist/nmap-7.92.tar.bz2
+- Upstream Nmap project:
+  https://nmap.org/
+
+Image Modifications to Bundled Nmap Packages
+--------------------------------------------
+- Removed NSE scripts directory: /usr/share/nmap/scripts
+- Retained binaries: /usr/bin/nmap, /usr/bin/ncat, /usr/bin/nc
+- File capabilities and SUID/SGID bits are stripped across the container root
+  filesystem during image build.
+
+In-Image License, Notice, and Package Inventory Files
+-----------------------------------------------------
+- /app/LICENSE                      — BSD-3-Clause license for netrecon-mcp's own code
+- /app/licenses/NOTICE              — Distribution notice and Nmap OEM licensing notice
+- /app/licenses/NMAP-LICENSE.txt    — Bundled LicenseRef-Nmap (NPSL v0.93) text
+- /app/rpm-manifest.txt             — Sorted 3-column live RPM inventory (NEVRA, SOURCERPM, LICENSE)
+- /app/licenses/rpm-license-files.txt — Sorted list of installed RPM %license files under /usr/share/licenses/
+
+Important Source-Fulfillment Caveat
+-----------------------------------
+The external URLs listed above are upstream source pointers only and do not by
+themselves satisfy copyleft or NPSL corresponding-source distribution
+obligations. Human-approved corresponding-source mirroring and/or written
+source-offer fulfillment is required before any public release or external
+redistribution of the container image.

@@ -89,7 +89,7 @@ def test_oci_labels_present() -> None:
     )
     for label_key in (
         'org.opencontainers.image.title="netrecon-mcp"',
-        'org.opencontainers.image.version="0.1.0"',
+        'org.opencontainers.image.version="0.1.0-rc.1"',
         f'org.opencontainers.image.description="{expected_description}"',
         f'com.avalonwavesoftware.notice.distribution="{EXPECTED_DISTRIBUTION_NOTICE_SHORT}"',
         'org.opencontainers.image.url="https://github.com/AvalonWaveSoftware/netrecon-mcp"',
@@ -711,7 +711,7 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
                          raw_text, re.IGNORECASE)
     container_entries = sections["Container"]
     image = _get_single_value(container_entries, "Image", section="Container", source=source)
-    assert re.fullmatch(r"ghcr\.io/avalonwavesoftware/netrecon-mcp@sha256:[0-9a-f]{64}", image)
+    assert image == "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<IMAGE_DIGEST>"
     expected_single = {
         "Pull": "never",
         "UserNS": "auto",
@@ -816,7 +816,7 @@ def test_quadlet_unit_enforces_hardening_guardrails() -> None:
                          raw_text, re.IGNORECASE)
     container_entries = sections["Container"]
     image = _get_single_value(container_entries, "Image", section="Container", source=source)
-    assert re.fullmatch(r"ghcr\.io/avalonwavesoftware/netrecon-mcp@sha256:[0-9a-f]{64}", image)
+    assert image == "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<IMAGE_DIGEST>"
     expected_single = {
         "Pull": "never",
         "UserNS": "auto",

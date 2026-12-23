@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathExists=/var/lib/netrecon-mcp/image-pinned
 Description=netrecon-mcp (Hardened read-only network reconnaissance MCP server, bridged)
 # These units are mutually exclusive: both bind 127.0.0.1:8080; install only one.
 Conflicts=netrecon-mcp-host.service
@@ -11,7 +12,7 @@ DefaultDependencies=false
 
 [Container]
 # Replace with reviewed release digest before starting; Pull=never enforces pre-verified local image
-Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:0000000000000000000000000000000000000000000000000000000000000000
+Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<IMAGE_DIGEST>
 Pull=never
 UserNS=auto
 # Default bridged profile: isolated container network namespace with loopback-only host publish.
@@ -37,6 +38,7 @@ Environment=MCP_BIND_PORT=8080
 Environment=MCP_ALLOWED_HOSTS=127.0.0.1:8080,localhost:8080
 
 [Service]
+ExecStartPre=/bin/sh -c 'if /usr/bin/grep -Eq "^Image=.*@sha256:(<IMAGE_DIGEST>|0{64})($$|[[:space:]])" "/etc/containers/systemd/netrecon-mcp.container"; then echo "Refusing to start: image digest is unpinned" >&2; exit 1; else test $$? -eq 1; fi'
 Restart=on-failure
 RestartSec=5s
 SuccessExitStatus=143

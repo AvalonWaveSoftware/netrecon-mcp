@@ -68,7 +68,9 @@ def test_fcos_storage_ownership_modes_and_inline_files():
     }
     directories, file_entries = _storage_entries("directories"), _storage_entries("files")
     assert set(directories) == set(dirs)
-    assert set(file_entries) == set(files)
+    assert set(file_entries) == set(files) | {"/etc/subuid", "/etc/subgid"}
+    for path in ("/etc/subuid", "/etc/subgid"):
+        assert 'append:\n        - inline: "containers:1000000:65536\\n"' in file_entries[path]
     for path, entry in directories.items():
         assert re.search(rf"(?m)^      mode: {dirs[path]}$", entry)
         assert re.search(r"(?m)^      user:\n        name: root$", entry)

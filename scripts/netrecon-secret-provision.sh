@@ -58,12 +58,30 @@ trap 'on_signal 2' INT
 trap 'on_signal 15' TERM
 trap 'on_signal 1' HUP
 tmp="$(mktemp -- /tmp/netrecon-secret.XXXXXXXX)" || fail "Cannot create temporary file"
-head -c 4097 <&3 > "$tmp"
+head -c 515 <&3 > "$tmp"
 exec 3<&-
-size="$(wc -c < "$tmp")"
-[[ "$size" -gt 0 && "$size" -le 4096 ]] || fail "Invalid token length"
-clean_size="$(LC_ALL=C tr -d '[:cntrl:]' < "$tmp" | wc -c)"
-[[ "$clean_size" -eq "$size" ]] || fail "Token contains control characters"
+python3 - "$tmp" <<'PYCODE' || fail "Invalid token"
+from collections import Counter
+import math
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as source:
+    token = source.read()
+if token.endswith(b"\r\n"):
+    token = token[:-2]
+elif token.endswith(b"\n"):
+    token = token[:-1]
+if (not 43 <= len(token) <= 512 or any(c < 33 or c > 126 for c in token)
+        or len(set(token)) < 12):
+    sys.exit(1)
+entropy = -sum((c / len(token)) * math.log2(c / len(token))
+               for c in Counter(token).values())
+if entropy < 3.0:
+    sys.exit(1)
+with open(path, "wb") as target:
+    target.write(token)
+PYCODE
 help_output="$(podman secret create --help)" || fail "Cannot inspect secret command capabilities"
 if grep -q -- '--replace' <<< "$help_output"; then
     podman secret create --replace netrecon_token - < "$tmp" > /dev/null || fail "Secret provisioning failed"

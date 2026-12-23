@@ -149,6 +149,8 @@ def _make_testable_pull_script(
         assert old in script_text, f"Expected snippet missing from pull script: {old}"
         script_text = script_text.replace(old, new, 1)
 
+    script_text = script_text.replace("0:0:600", f"{os.getuid()}:{os.getgid()}:600")
+
     adapted = tmp_path / "netrecon-pull-verify-test.sh"
     adapted.write_text(script_text)
     adapted.chmod(0o755)
@@ -215,6 +217,8 @@ def _make_testable_offline_script(
     for old, new in replacements:
         assert old in script_text, f"Expected snippet missing from offline script: {old}"
         script_text = script_text.replace(old, new, 1)
+
+    script_text = script_text.replace("0:0:600", f"{os.getuid()}:{os.getgid()}:600")
 
     adapted = tmp_path / "netrecon-offline-load-test.sh"
     adapted.write_text(script_text)
@@ -571,8 +575,9 @@ def test_l3_secret_provision_deletes_temp_file_on_sigterm(tmp_path: Path) -> Non
         text=True,
     )
     assert proc.stdin is not None
-    proc.stdin.write("super-secret-test-token-value")
+    proc.stdin.write("Abcdef0123456789!@#$%^&*ABCDEFGHIJKLMNOPQRSTUVWXYZ")
     proc.stdin.close()
+    proc.stdin = None
 
     try:
         _wait_for_path(ready_file, timeout_s=5.0)
@@ -673,6 +678,7 @@ def test_l3_offline_load_tracks_loaded_unverified_for_signal_cleanup() -> None:
         "        cleanup_newly_loaded_images || true\n"
         "    fi\n"
         '    if [[ -n "$tmp" ]]; then rm -f -- "$tmp" || failed=1; fi\n'
+        '    if [[ -n "$manifest_file" ]]; then rm -f -- "$manifest_file" || failed=1; fi\n'
         '    rm -f -- "$archive" || failed=1'
     ) in text
     assert (
@@ -712,7 +718,7 @@ def test_l3_offline_load_cleans_unverified_images_on_sigterm(
     staged.write_bytes(payload)
     archive_sha = hashlib.sha256(payload).hexdigest()
 
-    manifest_bytes = b'{"schemaVersion":2,"test":"sigterm-unverified-image"}'
+    manifest_bytes = ('{"schemaVersion":2,"config":{"digest":"sha256:' + "2" * 64 + '"}}').encode()
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_bytes(manifest_bytes)
     expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -831,7 +837,7 @@ def test_l3_offline_load_sigterm_removes_archive_even_if_image_cleanup_fails(
     staged.write_bytes(payload)
     archive_sha = hashlib.sha256(payload).hexdigest()
 
-    manifest_bytes = b'{"schemaVersion":2,"test":"sigterm-cleanup-fail"}'
+    manifest_bytes = ('{"schemaVersion":2,"config":{"digest":"sha256:' + "2" * 64 + '"}}').encode()
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_bytes(manifest_bytes)
     expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -923,7 +929,7 @@ def test_l3_offline_load_preserves_verified_image_after_verification_succeeds(
     staged.write_bytes(payload)
     archive_sha = hashlib.sha256(payload).hexdigest()
 
-    manifest_bytes = b'{"schemaVersion":2,"test":"verified-image"}'
+    manifest_bytes = ('{"schemaVersion":2,"config":{"digest":"sha256:' + "3" * 64 + '"}}').encode()
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_bytes(manifest_bytes)
     expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -993,7 +999,7 @@ def test_l4_shared_image_lock_contract_in_pull_and_offline() -> None:
         "image_lockfile=/run/lock/netrecon-image.lock",
         'check_ancestors "$image_lockfile"',
         '[[ ! -L "$image_lockfile" ]] || fail "Untrusted image store lockfile"',
-        'exec 8>"$image_lockfile"',
+        'exec 8<>"$image_lockfile"',
         'flock -w 30 8 || fail "Timed out waiting for image store lock"',
     )
     for text in (pull_text, offline_text):
@@ -1002,14 +1008,14 @@ def test_l4_shared_image_lock_contract_in_pull_and_offline() -> None:
 
     assert (
         pull_text.index('check_ancestors "$image_lockfile"')
-        < pull_text.index('exec 8>"$image_lockfile"')
+        < pull_text.index('exec 8<>"$image_lockfile"')
         < pull_text.index('flock -w 30 8 || fail "Timed out waiting for image store lock"')
         < pull_text.index("podman pull ")
     )
     assert (
         offline_text.index('flock -n 9 || fail "Offline load lock is already held"')
         < offline_text.index('check_ancestors "$image_lockfile"')
-        < offline_text.index('exec 8>"$image_lockfile"')
+        < offline_text.index('exec 8<>"$image_lockfile"')
         < offline_text.index('flock -w 30 8 || fail "Timed out waiting for image store lock"')
         < offline_text.index("declare -A preexisting_ids=()")
         < offline_text.index("podman load ")
@@ -1027,6 +1033,7 @@ def test_l4_pull_verify_image_lock_contention_and_symlink_rejection(tmp_path: Pa
     adapted = _make_testable_pull_script(tmp_path, mock_bin, image_lock, lock_wait=1)
     image_ref = f"{REPO}@sha256:{'a' * 64}"
 
+    image_lock.touch(mode=0o600)
     with image_lock.open("w") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
@@ -1069,7 +1076,7 @@ def test_l4_offline_load_image_lock_contention_and_symlink_rejection(tmp_path: P
     staged.write_bytes(payload)
     archive_sha = hashlib.sha256(payload).hexdigest()
 
-    manifest_bytes = b'{"schemaVersion":2,"test":"lock-contention"}'
+    manifest_bytes = ('{"schemaVersion":2,"config":{"digest":"sha256:' + "f" * 64 + '"}}').encode()
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_bytes(manifest_bytes)
     expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -1085,6 +1092,7 @@ def test_l4_offline_load_image_lock_contention_and_symlink_rejection(tmp_path: P
     adapted = _make_testable_offline_script(
         tmp_path, mock_bin, offline_dir, image_lock, lock_wait=1
     )
+    image_lock.touch(mode=0o600)
     with image_lock.open("w") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:

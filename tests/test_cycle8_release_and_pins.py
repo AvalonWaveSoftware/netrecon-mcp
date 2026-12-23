@@ -19,9 +19,11 @@ def test_release_attestations_bind_ref_and_both_sources():
     assert step['env']['GITHUB_REF_VAL'] == '${{ github.ref }}'
     run = step['run']
     assert '${{' not in run
-    assert "^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+([.-][A-Za-z0-9.]+)?$" in run
-    assert run.index('[[ "${GITHUB_REF_VAL}" =~ ${TAG_REGEX} ]]') < run.index('gh attestation verify')
-    lines = [line for line in run.splitlines() if 'gh attestation verify' in line]
+    assert "^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[1-9][0-9]*)?$" in run
+    assert run.index('[[ "${GITHUB_REF_VAL}" =~ ${TAG_REGEX} ]]') < run.index(
+        '"${GH_BIN}" attestation verify'
+    )
+    lines = [line for line in run.splitlines() if '"${GH_BIN}" attestation verify' in line]
     assert len(lines) == 4
     assert all('--source-ref "${GITHUB_REF_VAL}"' in line for line in lines)
     for predicate in ('https://slsa.dev/provenance/v1', 'https://spdx.dev/Document/v2.3'):
@@ -74,10 +76,15 @@ def test_composite_yaml_bounds(monkeypatch, source):
 def test_reusable_workflow_skips_action_metadata(tmp_path, monkeypatch):
     (tmp_path / 'workflow.yml').write_text(
         f'jobs:\n  job:\n    uses: owner/repo/.github/workflows/ci.yml@{SHA} # v1.0.0\n')
-    calls = setup_online(monkeypatch, {})
+    wf_url = f'https://raw.githubusercontent.com/owner/repo/{SHA}/.github/workflows/ci.yml'
+    calls = setup_online(
+        monkeypatch,
+        {wf_url: 'jobs:\n  build:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n'},
+    )
     assert pins.check(tmp_path, online=True)
     assert any('api.github.com' in url for url in calls)
-    assert not any('raw.githubusercontent.com' in url for url in calls)
+    assert wf_url in calls
+    assert not any(url.endswith(('action.yml', 'action.yaml')) for url in calls)
 
 
 def test_nested_local_composite_action_recursively_verified(monkeypatch):

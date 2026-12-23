@@ -60,7 +60,7 @@ def test_release_order_permissions_and_secrets():
     assert verify['env']['GH_TOKEN'] == '${{ secrets.GITHUB_TOKEN }}'
     assert 'cosign verify-attestation' not in verify['run']
     for predicate in ('https://slsa.dev/provenance/v1', 'https://spdx.dev/Document/v2.3'):
-        assert any('gh attestation verify' in line and '--predicate-type ' + predicate in line
+        assert any('"${GH_BIN}" attestation verify' in line and '--predicate-type ' + predicate in line
                    and '--repo AvalonWaveSoftware/netrecon-mcp' in line
                    and '--signer-workflow AvalonWaveSoftware/netrecon-mcp/.github/workflows/release.yml' in line
                    for line in verify['run'].splitlines())

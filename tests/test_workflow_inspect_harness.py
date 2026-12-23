@@ -15,7 +15,7 @@ WORKFLOWS = (
     (
         "release.yml",
         "Verify built image labels, compliance files, and hardening",
-        "localhost/netrecon-mcp:0.1.0",
+        "localhost/netrecon-mcp:0.1.0-rc.1",
     ),
 )
 
@@ -64,7 +64,7 @@ def inspect_labels():
     url = "https://github.com/AvalonWaveSoftware/netrecon-mcp"
     return {
         "org.opencontainers.image.title": "netrecon-mcp",
-        "org.opencontainers.image.version": "0.1.0",
+        "org.opencontainers.image.version": "0.1.0-rc.1",
         "org.opencontainers.image.description": (
             "Hardened read-only network reconnaissance MCP server. " + notice
         ),
@@ -108,7 +108,7 @@ def test_workflow_label_check_executes_and_cleans_up(tmp_path, filename, step, i
         "TMPDIR": str(tmp_dir),
         "INSPECT_PAYLOAD": str(payload),
         "EXPECTED_IMAGE": image,
-        "VERSION": "0.1.0",
+        "VERSION": "0.1.0-rc.1",
         "VCS_REF": "0123456789abcdef",
         "BUILD_DATE": "2026-01-02T03:04:05Z",
     }

@@ -60,6 +60,9 @@ def _parse_butane() -> dict[str, Any]:
             mode_match = re.search(r"(?m)^      mode: ([0-7]+)$", rest)
             user_match = re.search(r"(?m)^      user:\n        name: (\S+)$", rest)
             group_match = re.search(r"(?m)^      group:\n        name: (\S+)$", rest)
+            if path.strip() in {"/etc/subuid", "/etc/subgid"}:
+                entries.append({"path": path.strip()})
+                continue
             assert mode_match and user_match and group_match
             item: dict[str, Any] = {
                 "path": path.strip(),
@@ -133,6 +136,8 @@ def _make_testable_offline_script(
     for old, new in replacements:
         assert old in script_text, f"Expected snippet missing from script: {old}"
         script_text = script_text.replace(old, new, 1)
+
+    script_text = script_text.replace("0:0:600", f"{os.getuid()}:{os.getgid()}:600")
 
     adapted = tmp_path / "netrecon-offline-load-test.sh"
     adapted.write_text(script_text)
@@ -265,7 +270,7 @@ def test_m2_offline_load_cleans_up_on_image_id_mismatch(tmp_path: Path) -> None:
     offline_dir.mkdir(mode=0o700)
     log_file = tmp_path / "podman.log"
 
-    manifest_bytes = b'{"schemaVersion":2,"test":"id-mismatch"}'
+    manifest_bytes = ('{"schemaVersion":2,"config":{"digest":"sha256:' + "2" * 64 + '"}}').encode()
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_bytes(manifest_bytes)
     expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -313,7 +318,8 @@ def test_m2_offline_load_cleans_up_on_image_id_mismatch(tmp_path: Path) -> None:
         line.startswith("load --signature-policy /etc/containers/policy.json -i ")
         for line in log_lines
     )
-    assert f"rmi --force -- {wrong_id}" in log_lines
+    assert f"rmi --force -- {expected_id}" in log_lines
+    assert f"rmi --force -- {wrong_id}" not in log_lines
     assert not (offline_dir / "netrecon-mcp.ociarchive").exists()
     assert not list(offline_dir.glob(".netrecon-mcp.*"))
 
@@ -340,7 +346,7 @@ def test_m2_offline_load_cleans_up_on_manifest_digest_mismatch(
     offline_dir.mkdir(mode=0o700)
     log_file = tmp_path / "podman.log"
 
-    manifest_bytes = b'{"schemaVersion":2,"test":"manifest-mismatch"}'
+    manifest_bytes = ('{"schemaVersion":2,"config":{"digest":"sha256:' + "4" * 64 + '"}}').encode()
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_bytes(manifest_bytes)
     expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -406,7 +412,7 @@ def test_h4_offline_load_succeeds_when_digest_and_image_id_match(tmp_path: Path)
     offline_dir.mkdir(mode=0o700)
     log_file = tmp_path / "podman.log"
 
-    manifest_bytes = b'{"schemaVersion":2,"test":"happy-path"}'
+    manifest_bytes = ('{"schemaVersion":2,"config":{"digest":"sha256:' + "6" * 64 + '"}}').encode()
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_bytes(manifest_bytes)
     expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -544,8 +550,8 @@ def test_h3_quadlet_dryrun_and_systemd_analyze_verify(tmp_path: Path) -> None:
 
     input_dir = tmp_path / "quadlets"
     input_dir.mkdir()
-    shutil.copy2(QUADLET_BRIDGED, input_dir / QUADLET_BRIDGED.name)
-    shutil.copy2(QUADLET_HOST, input_dir / QUADLET_HOST.name)
+    for unit in (QUADLET_BRIDGED, QUADLET_HOST):
+        (input_dir / unit.name).write_text(unit.read_text().replace("<IMAGE_DIGEST>", "a" * 64))
 
     env = os.environ.copy()
     env["QUADLET_UNIT_DIRS"] = str(input_dir)

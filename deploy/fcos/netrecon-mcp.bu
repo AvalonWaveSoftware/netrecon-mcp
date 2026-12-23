@@ -11,6 +11,10 @@ passwd:
         - sudo
       ssh_authorized_keys:
         - "<SSH_PUBLIC_KEY>"
+    - name: containers
+      system: true
+      shell: /sbin/nologin
+      no_create_home: true
     - name: netrecon
       primary_group: netrecon
       shell: /sbin/nologin
@@ -54,6 +58,12 @@ storage:
       group:
         name: root
   files:
+    - path: /etc/subuid
+      append:
+        - inline: "containers:1000000:65536\n"
+    - path: /etc/subgid
+      append:
+        - inline: "containers:1000000:65536\n"
     - path: /etc/containers/policy.json
       mode: 0644
       overwrite: true
@@ -131,6 +141,7 @@ storage:
       contents:
         inline: |
           [Unit]
+          ConditionPathExists=/var/lib/netrecon-mcp/image-pinned
           Description=netrecon-mcp (Hardened read-only network reconnaissance MCP server, bridged)
           # These units are mutually exclusive: both bind 127.0.0.1:8080; install only one.
           Conflicts=netrecon-mcp-host.service
@@ -143,7 +154,7 @@ storage:
 
           [Container]
           # Replace with reviewed release digest before starting; Pull=never enforces pre-verified local image
-          Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<IMAGE_DIGEST>
           Pull=never
           UserNS=auto
           # Default bridged profile: isolated container network namespace with loopback-only host publish.
@@ -169,6 +180,7 @@ storage:
           Environment=MCP_ALLOWED_HOSTS=127.0.0.1:8080,localhost:8080
 
           [Service]
+          ExecStartPre=/bin/sh -c 'if /usr/bin/grep -Eq "^Image=.*@sha256:(<IMAGE_DIGEST>|0{64})($$|[[:space:]])" "/etc/containers/systemd/netrecon-mcp.container"; then echo "Refusing to start: image digest is unpinned" >&2; exit 1; else test $$? -eq 1; fi'
           Restart=on-failure
           RestartSec=5s
           SuccessExitStatus=143
@@ -230,10 +242,12 @@ storage:
           image_lockfile=/run/lock/netrecon-image.lock
           check_ancestors "$image_lockfile"
           [[ ! -L "$image_lockfile" ]] || fail "Untrusted image store lockfile"
-          if [[ -e "$image_lockfile" ]]; then
-              [[ -f "$image_lockfile" ]] || fail "Untrusted image store lockfile"
+          if [[ ! -e "$image_lockfile" ]]; then
+              ( set -o noclobber; : > "$image_lockfile" ) 2>/dev/null || fail "Untrusted image store lockfile"
           fi
-          exec 8>"$image_lockfile"
+          [[ ! -L "$image_lockfile" && -f "$image_lockfile" && "$(stat -c '%u:%g:%a' -- "$image_lockfile")" == 0:0:600 ]] || fail "Untrusted image store lockfile"
+          exec 8<>"$image_lockfile"
+          [[ ! -L "$image_lockfile" && -f "/proc/$$/fd/8" && "$image_lockfile" -ef "/proc/$$/fd/8" && "$(stat -Lc '%u:%g:%a' -- "/proc/$$/fd/8")" == 0:0:600 ]] || fail "Untrusted image store lockfile"
           flock -w 30 8 || fail "Timed out waiting for image store lock"
           podman pull --signature-policy /etc/containers/policy.json -- "$IMAGE_REF"
           inspection="$(podman image inspect --format '{{.Digest}} {{.Id}}' -- "$IMAGE_REF")" || fail "Image inspection failed"
@@ -301,7 +315,7 @@ storage:
           archive="$offline_dir/netrecon-mcp.ociarchive"
           lockfile="$offline_dir/.netrecon-offline-load.lock"
           image_lockfile=/run/lock/netrecon-image.lock
-          [[ "$source_path" == /* && ! -L "$source_path" && -f "$source_path" && -r "$source_path" ]] || fail "Invalid staging archive"
+          [[ "$source_path" == /* ]] || fail "Invalid staging archive"
           [[ "$source_path" != "$archive" && ! "$source_path" -ef "$archive" ]] || fail "Staging archive is the destination"
           [[ "$source_path" != "$lockfile" && ! "$source_path" -ef "$lockfile" ]] || fail "Staging archive is the lockfile"
           [[ "$source_path" != "$image_lockfile" && ! "$source_path" -ef "$image_lockfile" ]] || fail "Staging archive is the image store lockfile"
@@ -315,6 +329,7 @@ storage:
           exec 9>"$lockfile"
           flock -n 9 || fail "Offline load lock is already held"
           tmp=''
+          manifest_file=''
           loaded_unverified=0
           cleanup() {
               local status=$? failed=0
@@ -323,6 +338,7 @@ storage:
                   cleanup_newly_loaded_images || true
               fi
               if [[ -n "$tmp" ]]; then rm -f -- "$tmp" || failed=1; fi
+              if [[ -n "$manifest_file" ]]; then rm -f -- "$manifest_file" || failed=1; fi
               rm -f -- "$archive" || failed=1
               if (( failed )); then
                   printf '%s\n' 'Archive cleanup failed' >&2
@@ -340,20 +356,50 @@ storage:
           trap 'on_signal 15' TERM
           trap 'on_signal 1' HUP
           tmp="$(mktemp -- "$offline_dir/.netrecon-mcp.XXXXXXXX")" || fail "Cannot create staging file"
-          cat -- "$source_path" > "$tmp"
+          python3 - "$source_path" "$tmp" <<'PYCODE' || fail "Invalid staging archive"
+          import os
+          import stat
+          import sys
+
+          try:
+              fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+              with os.fdopen(fd, "rb") as source, open(sys.argv[2], "wb") as target:
+                  info = os.fstat(source.fileno())
+                  limit = 2147483648
+                  if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                      raise ValueError("Invalid archive")
+                  total = 0
+                  while chunk := source.read(1024 * 1024):
+                      total += len(chunk)
+                      if total > limit:
+                          raise ValueError("Archive too large")
+                      target.write(chunk)
+          except (OSError, ValueError):
+              try:
+                  os.unlink(sys.argv[2])
+              except OSError:
+                  pass
+              sys.exit(1)
+          PYCODE
           actual_hash="$(sha256sum -- "$tmp")"; actual_hash="${actual_hash%% *}"
           [[ "$actual_hash" == "$expected_hash" ]] || fail "Archive SHA-256 mismatch"
           mv -f -- "$tmp" "$archive"
           tmp=''
-          archive_manifest_digest="$(skopeo inspect --raw --policy /etc/containers/policy.json "oci-archive:$archive" | sha256sum)" || fail "Archive manifest inspection failed"
+          manifest_file="$(mktemp -- "$offline_dir/.netrecon-manifest.XXXXXXXX")" || fail "Cannot create manifest file"
+          skopeo inspect --raw --policy /etc/containers/policy.json "oci-archive:$archive" > "$manifest_file" || fail "Archive manifest inspection failed"
+          archive_manifest_digest="$(sha256sum -- "$manifest_file")"
           archive_manifest_digest="${archive_manifest_digest%% *}"
           [[ "$archive_manifest_digest" == "$expected_digest" ]] || fail "Archive manifest digest mismatch"
+          archive_id="$(python3 -c 'import json, re, sys; d = json.load(sys.stdin)["config"]["digest"]; assert re.fullmatch(r"sha256:[0-9a-f]{64}", d); print(d[7:])' < "$manifest_file")" || fail "Invalid archive config digest"
+          [[ "$archive_id" == "$expected_id" ]] || fail "Archive image ID mismatch"
           check_ancestors "$image_lockfile"
           [[ ! -L "$image_lockfile" ]] || fail "Untrusted image store lockfile"
-          if [[ -e "$image_lockfile" ]]; then
-              [[ -f "$image_lockfile" ]] || fail "Untrusted image store lockfile"
+          if [[ ! -e "$image_lockfile" ]]; then
+              ( set -o noclobber; : > "$image_lockfile" ) 2>/dev/null || fail "Untrusted image store lockfile"
           fi
-          exec 8>"$image_lockfile"
+          [[ ! -L "$image_lockfile" && -f "$image_lockfile" && "$(stat -c '%u:%g:%a' -- "$image_lockfile")" == 0:0:600 ]] || fail "Untrusted image store lockfile"
+          exec 8<>"$image_lockfile"
+          [[ ! -L "$image_lockfile" && -f "/proc/$$/fd/8" && "$image_lockfile" -ef "/proc/$$/fd/8" && "$(stat -Lc '%u:%g:%a' -- "/proc/$$/fd/8")" == 0:0:600 ]] || fail "Untrusted image store lockfile"
           flock -w 30 8 || fail "Timed out waiting for image store lock"
           declare -A preexisting_ids=()
           preexisting_output="$(podman images --no-trunc -q)" || fail "Cannot list existing images"
@@ -364,39 +410,16 @@ storage:
           done <<< "$preexisting_output"
           loaded_ids=()
           cleanup_newly_loaded_images() {
-              local id current_output current_id norm_id failed=0
-              local -A cleanup_targets=()
-              if (( ${#loaded_ids[@]} )); then
-                  for id in "${loaded_ids[@]}"; do
-                      if [[ -z "${preexisting_ids[$id]+x}" ]]; then
-                          cleanup_targets["$id"]=1
-                      fi
-                  done
-              fi
-              if current_output="$(podman images --no-trunc -q)"; then
-                  while IFS= read -r current_id; do
-                      [[ -n "$current_id" ]] || continue
-                      if norm_id="$(normalize_sha256 "$current_id")"; then
-                          if [[ -z "${preexisting_ids[$norm_id]+x}" ]]; then
-                              cleanup_targets["$norm_id"]=1
-                          fi
-                      else
-                          printf 'Image cleanup failed: invalid image ID %s\n' "$current_id" >&2
-                          failed=1
-                      fi
-                  done <<< "$current_output"
-              else
-                  printf '%s\n' 'Image cleanup failed: cannot list images' >&2
-                  failed=1
-              fi
-              if (( ${#cleanup_targets[@]} )); then
-                  for id in "${!cleanup_targets[@]}"; do
+              local id failed=0
+              local -a rollback_ids=("$archive_id")
+              for id in "${rollback_ids[@]}"; do
+                  if [[ -n "$id" && -z "${preexisting_ids[$id]+x}" ]]; then
                       if ! podman rmi --force -- "$id" >/dev/null; then
                           printf 'Image cleanup failed for %s\n' "$id" >&2
                           failed=1
                       fi
-                  done
-              fi
+                  fi
+              done
               return "$failed"
           }
           fail_after_load() {
@@ -537,12 +560,30 @@ storage:
           trap 'on_signal 15' TERM
           trap 'on_signal 1' HUP
           tmp="$(mktemp -- /tmp/netrecon-secret.XXXXXXXX)" || fail "Cannot create temporary file"
-          head -c 4097 <&3 > "$tmp"
+          head -c 515 <&3 > "$tmp"
           exec 3<&-
-          size="$(wc -c < "$tmp")"
-          [[ "$size" -gt 0 && "$size" -le 4096 ]] || fail "Invalid token length"
-          clean_size="$(LC_ALL=C tr -d '[:cntrl:]' < "$tmp" | wc -c)"
-          [[ "$clean_size" -eq "$size" ]] || fail "Token contains control characters"
+          python3 - "$tmp" <<'PYCODE' || fail "Invalid token"
+          from collections import Counter
+          import math
+          import sys
+
+          path = sys.argv[1]
+          with open(path, "rb") as source:
+              token = source.read()
+          if token.endswith(b"\r\n"):
+              token = token[:-2]
+          elif token.endswith(b"\n"):
+              token = token[:-1]
+          if (not 43 <= len(token) <= 512 or any(c < 33 or c > 126 for c in token)
+                  or len(set(token)) < 12):
+              sys.exit(1)
+          entropy = -sum((c / len(token)) * math.log2(c / len(token))
+                         for c in Counter(token).values())
+          if entropy < 3.0:
+              sys.exit(1)
+          with open(path, "wb") as target:
+              target.write(token)
+          PYCODE
           help_output="$(podman secret create --help)" || fail "Cannot inspect secret command capabilities"
           if grep -q -- '--replace' <<< "$help_output"; then
               podman secret create --replace netrecon_token - < "$tmp" > /dev/null || fail "Secret provisioning failed"

@@ -107,6 +107,8 @@ def _make_testable_offline_script(
         assert old in script_text, f"Expected snippet missing from script: {old}"
         script_text = script_text.replace(old, new, 1)
 
+    script_text = script_text.replace("0:0:600", f"{os.getuid()}:{os.getgid()}:600")
+
     adapted = tmp_path / "netrecon-offline-load-test.sh"
     adapted.write_text(script_text)
     adapted.chmod(0o755)
@@ -243,7 +245,7 @@ def test_g6_h2_offline_load_accepts_bare_and_prefixed_image_ids(
     offline_dir.mkdir(mode=0o700)
     calls_log = tmp_path / "calls.log"
 
-    manifest_bytes = f'{{"schemaVersion":2,"format":"{id_format}"}}'.encode()
+    manifest_bytes = ('{"schemaVersion":2,"config":{"digest":"sha256:' + "a" * 64 + '"}}').encode()
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_bytes(manifest_bytes)
     expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -416,7 +418,7 @@ def test_g6_m3_preexisting_image_preserved_and_new_mismatched_image_removed(
     calls_log = tmp_path / "calls.log"
     state_file = tmp_path / "podman-images.txt"
 
-    manifest_bytes = b'{"schemaVersion":2,"test":"preserve-preexisting"}'
+    manifest_bytes = ('{"schemaVersion":2,"config":{"digest":"sha256:' + "1" * 64 + '"}}').encode()
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_bytes(manifest_bytes)
     expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -469,8 +471,8 @@ def test_g6_m3_preexisting_image_preserved_and_new_mismatched_image_removed(
 
     calls = calls_log.read_text().splitlines()
     rmi_calls = [line for line in calls if line.startswith("podman rmi ")]
-    assert f"podman rmi --force -- {wrong_new_id}" in rmi_calls
-    assert f"podman rmi --force -- {extra_new_id}" in rmi_calls
+    assert rmi_calls == [f"podman rmi --force -- {expected_id}"]
+    assert all(extra_new_id not in line and wrong_new_id not in line for line in rmi_calls)
     assert all(preexisting_id not in line for line in rmi_calls)
     assert not (offline_dir / "netrecon-mcp.ociarchive").exists()
 
@@ -486,7 +488,7 @@ def test_g6_m3_podman_load_failure_cleans_up_new_image_without_touching_preexist
     calls_log = tmp_path / "calls.log"
     state_file = tmp_path / "podman-images.txt"
 
-    manifest_bytes = b'{"schemaVersion":2,"test":"load-failure"}'
+    manifest_bytes = ('{"schemaVersion":2,"config":{"digest":"sha256:' + "3" * 64 + '"}}').encode()
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_bytes(manifest_bytes)
     expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -533,7 +535,8 @@ def test_g6_m3_podman_load_failure_cleans_up_new_image_without_touching_preexist
 
     calls = calls_log.read_text().splitlines()
     rmi_calls = [line for line in calls if line.startswith("podman rmi ")]
-    assert rmi_calls == [f"podman rmi --force -- {partial_new_id}"]
+    assert rmi_calls == [f"podman rmi --force -- {expected_id}"]
+    assert all(partial_new_id not in line for line in rmi_calls)
     assert not (offline_dir / "netrecon-mcp.ociarchive").exists()
 
 
@@ -545,7 +548,7 @@ def test_g6_m3_podman_rmi_failure_fails_loudly_on_stderr(tmp_path: Path) -> None
     offline_dir.mkdir(mode=0o700)
     calls_log = tmp_path / "calls.log"
 
-    manifest_bytes = b'{"schemaVersion":2,"test":"rmi-failure"}'
+    manifest_bytes = ('{"schemaVersion":2,"config":{"digest":"sha256:' + "5" * 64 + '"}}').encode()
     manifest_file = tmp_path / "manifest.json"
     manifest_file.write_bytes(manifest_bytes)
     expected_digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -589,7 +592,7 @@ def test_g6_m3_podman_rmi_failure_fails_loudly_on_stderr(tmp_path: Path) -> None
         timeout=10,
     )
     assert result.returncode != 0
-    assert f"Image cleanup failed for {wrong_id}" in result.stderr
+    assert f"Image cleanup failed for {expected_id}" in result.stderr
     assert "simulated rmi error" in result.stderr
     assert not (offline_dir / "netrecon-mcp.ociarchive").exists()
 

@@ -44,10 +44,12 @@ check_file /etc/containers/keys/netrecon-mcp-cosign.pub
 image_lockfile=/run/lock/netrecon-image.lock
 check_ancestors "$image_lockfile"
 [[ ! -L "$image_lockfile" ]] || fail "Untrusted image store lockfile"
-if [[ -e "$image_lockfile" ]]; then
-    [[ -f "$image_lockfile" ]] || fail "Untrusted image store lockfile"
+if [[ ! -e "$image_lockfile" ]]; then
+    ( set -o noclobber; : > "$image_lockfile" ) 2>/dev/null || fail "Untrusted image store lockfile"
 fi
-exec 8>"$image_lockfile"
+[[ ! -L "$image_lockfile" && -f "$image_lockfile" && "$(stat -c '%u:%g:%a' -- "$image_lockfile")" == 0:0:600 ]] || fail "Untrusted image store lockfile"
+exec 8<>"$image_lockfile"
+[[ ! -L "$image_lockfile" && -f "/proc/$$/fd/8" && "$image_lockfile" -ef "/proc/$$/fd/8" && "$(stat -Lc '%u:%g:%a' -- "/proc/$$/fd/8")" == 0:0:600 ]] || fail "Untrusted image store lockfile"
 flock -w 30 8 || fail "Timed out waiting for image store lock"
 podman pull --signature-policy /etc/containers/policy.json -- "$IMAGE_REF"
 inspection="$(podman image inspect --format '{{.Digest}} {{.Id}}' -- "$IMAGE_REF")" || fail "Image inspection failed"

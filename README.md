@@ -62,8 +62,9 @@ podman run -d --init --name netrecon-mcp \
   --memory-swap=256m \
   --cpus=1 \
   --user 10001:10001 \
-  --secret netrecon_token,type=mount,target=/run/secrets/netrecon_token,mode=0400,uid=10001,gid=10001 \
+  --secret netrecon_token,type=mount,target=/etc/netrecon/token,mode=0400,uid=10001,gid=10001 \
   -p 127.0.0.1:8080:8080 \
+  -e MCP_TOKEN_FILE=/etc/netrecon/token \
   -e MCP_TRANSPORT=streamable-http \
   -e MCP_BIND_HOST=0.0.0.0 \
   -e MCP_BIND_PORT=8080 \

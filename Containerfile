@@ -4,7 +4,7 @@ ARG VCS_REF=unknown
 ARG BUILD_DATE=1970-01-01T00:00:00Z
 
 LABEL org.opencontainers.image.title="netrecon-mcp" \
-      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.version="0.1.0-rc.1" \
       org.opencontainers.image.description="Hardened read-only network reconnaissance MCP server. netrecon-mcp and its container image cannot be shipped as a product or commercial product as is; internal use only unless you purchase an Nmap OEM license (https://nmap.org/oem/); BSD-3-Clause covers only netrecon-mcp's own code." \
       com.avalonwavesoftware.notice.distribution="netrecon-mcp and its container image cannot be shipped as a product or commercial product as is; internal use only unless you purchase an Nmap OEM license (https://nmap.org/oem/); BSD-3-Clause covers only netrecon-mcp's own code." \
       org.opencontainers.image.url="https://github.com/AvalonWaveSoftware/netrecon-mcp" \
@@ -26,6 +26,7 @@ RUN dnf install -y \
         whois \
         python3 \
         python3-mcp \
+        python3-cryptography \
     && dnf clean all \
     && rm -rf /var/cache/dnf /var/lib/dnf/history* \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -exec chmod a-s {} + \

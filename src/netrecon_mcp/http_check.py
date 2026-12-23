@@ -51,7 +51,9 @@ def _http_policy(ip):
     if ip.teredo:
         embedded.extend(ip.teredo)
     from .targets import _HARD_DENY_V4
-    if any(v in _LINK_V4 or any(v in net for net in _HARD_DENY_V4) for v in embedded):
+    if any(not v.is_global or v in _LINK_V4 or v.is_private or v.is_loopback
+           or v.is_link_local or v.is_multicast or v.is_reserved or v.is_unspecified
+           or any(v in net for net in _HARD_DENY_V4) for v in embedded):
         raise TargetDeniedError("Target denied")
 
 
@@ -342,9 +344,13 @@ def run_http_check(url, method, timeout_s=10, max_redirects=0, allowed_cidrs=(),
             location = locations[0]
             if not location or any(ord(c) <= 32 or ord(c) >= 127 for c in location) or "\\" in location or "#" in location:
                 raise ValueError("Invalid redirect")
-            if (re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", location)
-                    and not re.match(r"(?i)^https?://[^/?#]+", location)):
-                raise ValueError("Invalid redirect")
+            scheme_match = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", location)
+            if scheme_match:
+                parsed_location = urlsplit(location)
+                if (parsed_location.scheme.lower() not in ("http", "https")
+                        or not location[scheme_match.end():].startswith("//")
+                        or not parsed_location.hostname):
+                    raise ValueError("Invalid redirect")
             next_url = urljoin(full, location)
             try:
                 next_scheme = _parse_url(next_url)[0]

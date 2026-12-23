@@ -17,6 +17,26 @@ class TargetResolutionError(ValueError):
     pass
 
 
+_NUMERIC_LABEL = re.compile(r"(?:0x[0-9a-f]+|[0-9]+)")
+_NAT64_WKP = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+_SIIT_TRANSLATED = ipaddress.IPv6Network("::ffff:0:0:0/96")
+_HARD_DENY_V4 = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.169.253/32"),
+    ipaddress.IPv4Network("169.254.169.254/32"),
+    ipaddress.IPv4Network("169.254.170.2/32"),
+    ipaddress.IPv4Network("255.255.255.255/32"),
+)
+_HARD_DENY_V6 = (
+    ipaddress.IPv6Network("fd00:ec2::254/128"),
+)
+
+
+def _is_numeric_ip_like(name: str) -> bool:
+    return all(_NUMERIC_LABEL.fullmatch(lbl.lower()) for lbl in name.split("."))
+
+
 def validate_ip_literal(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     if not isinstance(value, str) or not value.isascii() or any(c in value for c in "%[]"):
         raise TargetValidationError("Invalid IP literal")
@@ -37,6 +57,8 @@ def validate_hostname(value: str, *, require_domain: bool = False) -> str:
     if any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", x)
            for x in labels):
         raise TargetValidationError("Invalid hostname")
+    if _is_numeric_ip_like(name):
+        raise TargetValidationError("Invalid hostname")
     if require_domain:
         try:
             ipaddress.ip_address(name)
@@ -53,21 +75,25 @@ def check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
                      allowed_cidrs: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] = ()) -> None:
     if not isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
         raise TargetDeniedError("Target address denied")
-    embedded = []
+    embedded: list[ipaddress.IPv4Address] = []
     if isinstance(ip, ipaddress.IPv6Address):
+        if int(ip) >> 32 == 0 and int(ip) > 1:
+            raise TargetDeniedError("Target address denied")
         if ip.ipv4_mapped:
             embedded.append(ip.ipv4_mapped)
-        elif int(ip) >> 32 == 0 and int(ip) > 1:
+        if ip in _NAT64_WKP or ip in _NAT64_LOCAL or ip in _SIIT_TRANSLATED:
             embedded.append(ipaddress.IPv4Address(int(ip) & 0xffffffff))
         if ip.sixtofour:
             embedded.append(ip.sixtofour)
         if ip.teredo:
             embedded.extend(ip.teredo)
-    addresses = embedded if isinstance(ip, ipaddress.IPv6Address) and (ip.ipv4_mapped or (int(ip) >> 32 == 0 and int(ip) > 1)) else [ip, *embedded]
+    addresses = [ip, *embedded]
     for address in addresses:
         if (address.is_unspecified or address.is_multicast
-                or address == ipaddress.ip_address("169.254.169.254")
-                or address == ipaddress.ip_address("255.255.255.255")):
+                or (isinstance(address, ipaddress.IPv4Address)
+                    and any(address in net for net in _HARD_DENY_V4))
+                or (isinstance(address, ipaddress.IPv6Address)
+                    and any(address in net for net in _HARD_DENY_V6))):
             raise TargetDeniedError("Target address denied")
         explicitly_allowed = any(address.version == net.version and address in net
                                  for net in allowed_cidrs)
@@ -84,7 +110,7 @@ def resolve_and_pin_target(target: str,
     except TargetValidationError:
         name = validate_hostname(target)
         # Numeric-looking invalid addresses must not be reinterpreted by DNS.
-        if re.fullmatch(r"[0-9.]+", name) or name.lower().startswith("0x"):
+        if _is_numeric_ip_like(name) or name.lower().startswith("0x"):
             raise TargetValidationError("Invalid target")
         try:
             answers = (resolver(name) if resolver is not None else

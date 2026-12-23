@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 from .config import Config
+from .sanitize import log_event
 
 
 class HttpSecurityMiddleware:
@@ -41,19 +42,15 @@ class HttpSecurityMiddleware:
             await send({"type": "http.response.body", "body": body})
 
         retry = [(b"retry-after", b"60")]
+        client_ip = str((scope.get("client") or ("unknown",))[0])
         if self.active >= self.max_concurrent:
+            log_event("rate_limited", client=client_ip, status=429, reason="max_concurrent_requests")
             await reject(429, "Too many requests", retry)
             return
         self.active += 1
         started = False
         try:
             now = time.monotonic()
-            while self.requests and self.requests[0] <= now - 60:
-                self.requests.popleft()
-            if len(self.requests) >= self.global_rate:
-                await reject(429, "Too many requests", retry)
-                return
-            self.requests.append(now)
             headers = scope.get("headers", [])
             if sum(len(k) + len(v) for k, v in headers) > self.max_header_bytes:
                 await reject(431, "Headers too large")
@@ -65,20 +62,24 @@ class HttpSecurityMiddleware:
                 return [v for k, v in headers if k.lower() == name]
             hosts = values(b"host")
             if len(hosts) != 1:
+                log_event("host_denied", client=client_ip, status=400, reason="invalid_host")
                 await reject(400, "Invalid host")
                 return
             if hosts[0].decode("latin-1").lower() not in self.config.allowed_hosts:
+                log_event("host_denied", client=client_ip, status=403, reason="host_not_allowed")
                 await reject(403, "Host denied")
                 return
             origins = values(b"origin")
             if len(origins) > 1 or (origins and origins[0].decode("latin-1") not in self.config.allowed_origins):
+                log_event("origin_denied", client=client_ip, status=403, reason="origin_not_allowed")
                 await reject(403, "Origin denied")
                 return
-            key = str((scope.get("client") or ("unknown",))[0])
+            key = client_ip
             failures = self.failures.get(key, deque())
             while failures and failures[0] <= now - 60:
                 failures.popleft()
             if len(failures) >= self.auth_rate:
+                log_event("rate_limited", client=client_ip, status=429, reason="failed_auth_burst")
                 await reject(429, "Too many requests", retry)
                 return
             auth = values(b"authorization")
@@ -94,8 +95,16 @@ class HttpSecurityMiddleware:
                 self.failures.move_to_end(key)
                 while len(self.failures) > self.max_auth_keys:
                     self.failures.popitem(last=False)
+                log_event("auth_failed", client=client_ip, status=401, reason="invalid_credentials")
                 await reject(401, "Unauthorized", [(b"www-authenticate", b"Bearer")])
                 return
+            while self.requests and self.requests[0] <= now - 60:
+                self.requests.popleft()
+            if len(self.requests) >= self.global_rate:
+                log_event("rate_limited", client=client_ip, status=429, reason="global_rate_limit")
+                await reject(429, "Too many requests", retry)
+                return
+            self.requests.append(now)
             if scope.get("method") != "POST":
                 await reject(405, "Method not allowed", [(b"allow", b"POST")])
                 return
@@ -142,6 +151,7 @@ class HttpSecurityMiddleware:
             try:
                 body = await asyncio.wait_for(read_body(), self.body_timeout)
             except TimeoutError:
+                log_event("request_timeout", client=client_ip, status=408, reason="body_read_timeout")
                 await reject(408, "Request timeout")
                 return
             except OverflowError:
@@ -176,12 +186,16 @@ class HttpSecurityMiddleware:
                     started = True
                     message = dict(message, headers=[(k, v) for k, v in message.get("headers", []) if k.lower() != b"server"])
                 await send(message)
+            normalized_headers = [(k, v.lower() if k.lower() == b"host" else v) for k, v in headers]
+            downstream_scope = dict(scope, headers=normalized_headers)
             try:
-                await asyncio.wait_for(self.app(scope, replay, filtered_send), self.request_timeout)
+                await asyncio.wait_for(self.app(downstream_scope, replay, filtered_send), self.request_timeout)
             except TimeoutError:
+                log_event("request_timeout", client=client_ip, status=504, reason="downstream_timeout")
                 if not started:
                     await reject(504, "Request timeout")
             except Exception:
+                log_event("internal_error", client=client_ip, status=500, reason="downstream_exception")
                 if not started:
                     await reject(500, "Internal error")
         finally:

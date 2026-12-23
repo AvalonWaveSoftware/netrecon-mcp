@@ -3,6 +3,7 @@ import asyncio
 import sys
 
 from .config import ConfigError, load_bearer_token_digest, load_config
+from .sanitize import log_event
 
 
 def main() -> None:
@@ -14,6 +15,8 @@ def main() -> None:
         raise SystemExit(1) from None
     from .server import run_http, run_stdio
 
+    log_event("server_start", transport=config.transport,
+              bind_host=config.bind_host, bind_port=config.bind_port)
     if config.transport == "stdio":
         asyncio.run(run_stdio(config))
     else:

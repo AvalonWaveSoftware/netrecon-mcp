@@ -5,6 +5,7 @@ from typing import Any
 
 from .config import Config
 from .runner import BusyError, CommandTimeoutError, ConcurrencyLimiter, run_command
+from .sanitize import log_event
 from .schemas import InputValidationError, validate_tool_input
 from .targets import (TargetDeniedError, TargetResolutionError, TargetValidationError,
                       resolve_and_pin_target, validate_hostname)
@@ -43,7 +44,7 @@ def build_nmap_argv(address: str, ports: Sequence[int]) -> list[str]:
 
 
 def build_dig_argv(name: str, record_type: str) -> list[str]:
-    return ["/usr/bin/dig", "+time=2", "+tries=1", "+noall", "+answer", name, record_type]
+    return ["/usr/bin/dig", "+time=2", "+tries=1", "+noall", "+answer", "-c", "IN", "-t", record_type, "-q", name]
 
 
 def build_whois_argv(domain: str, whois_server: str | None = None) -> list[str]:
@@ -108,4 +109,14 @@ async def execute_tool(tool_name: str, arguments: Any, config: Config,
         result["error"] = {"code": "TOOL_FAILED", "message": "Command unavailable"}
     except Exception:
         result["error"] = {"code": "INTERNAL_ERROR", "message": "Internal error"}
+    error_code = result["error"]["code"] if result["error"] else ""
+    if result["ok"]:
+        log_event("tool_executed", tool=tool_name, ok=True,
+                  exit_code=result["exit_code"], truncated=result["truncated"])
+    elif error_code == "TARGET_DENIED":
+        log_event("tool_denied", tool=tool_name, ok=False, error_code=error_code,
+                  exit_code=result["exit_code"], truncated=result["truncated"])
+    else:
+        log_event("tool_failed", tool=tool_name, ok=False, error_code=error_code,
+                  exit_code=result["exit_code"], truncated=result["truncated"])
     return result

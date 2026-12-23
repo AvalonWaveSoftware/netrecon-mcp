@@ -75,20 +75,29 @@ async def run_command(argv: Sequence[str], *, timeout_s: float, max_stdout_bytes
     try:
         out, err = await asyncio.wait_for(asyncio.shield(task), timeout_s)
     except (TimeoutError, asyncio.CancelledError) as exc:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
         try:
             await asyncio.wait_for(asyncio.shield(task), 0.5)
         except TimeoutError:
             pass
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         await proc.wait()
-        await task
+        try:
+            await asyncio.wait_for(task, 1.0)
+        except TimeoutError:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         if isinstance(exc, asyncio.CancelledError):
             raise
         raise CommandTimeoutError("Command timed out") from exc

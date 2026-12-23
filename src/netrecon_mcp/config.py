@@ -30,16 +30,35 @@ class Config:
 def _authority(value: str) -> bool:
     if not value or value != value.lower() or "*" in value:
         return False
+    if any(ord(c) <= 32 or ord(c) >= 127 for c in value):
+        return False
     try:
-        parsed = urlsplit("//" + value)
-        host = parsed.hostname
-        port = parsed.port
-        if not host or parsed.username is not None or parsed.path or parsed.query or parsed.fragment:
+        if value.startswith("["):
+            end = value.find("]")
+            if end == -1:
+                return False
+            host = value[1:end]
+            rest = value[end + 1:]
+            if rest:
+                if not rest.startswith(":"):
+                    return False
+                port_str = rest[1:]
+                if not re.fullmatch(r"[1-9][0-9]{0,4}", port_str) or not 1 <= int(port_str) <= 65535:
+                    return False
+            ip = validate_ip_literal(host)
+            return isinstance(ip, ipaddress.IPv6Address)
+        if "[" in value or "]" in value or value.count(":") > 1:
             return False
-        if port is not None and not 1 <= port <= 65535:
-            return False
+        if ":" in value:
+            host, port_str = value.split(":", 1)
+            if not re.fullmatch(r"[1-9][0-9]{0,4}", port_str) or not 1 <= int(port_str) <= 65535:
+                return False
+        else:
+            host = value
         try:
-            validate_ip_literal(host)
+            ip = validate_ip_literal(host)
+            if not isinstance(ip, ipaddress.IPv4Address):
+                return False
         except TargetValidationError:
             validate_hostname(host)
         return True
@@ -54,12 +73,7 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         if transport not in ("stdio", "streamable-http"):
             raise ValueError
         host = env.get("MCP_BIND_HOST", "127.0.0.1")
-        try:
-            validate_ip_literal(host)
-        except TargetValidationError:
-            name = validate_hostname(host)
-            if re.fullmatch(r"[0-9.]+", name) or name.lower().startswith("0x"):
-                raise ValueError
+        validate_ip_literal(host)
         port_str = env.get("MCP_BIND_PORT", "8080")
         if not re.fullmatch(r"[0-9]+", port_str):
             raise ValueError
@@ -70,17 +84,21 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         if not token_file or "\x00" in token_file:
             raise ValueError
         hosts_raw = env.get("MCP_ALLOWED_HOSTS", "127.0.0.1:8080,localhost:8080")
-        hosts = tuple(x.strip().lower() for x in hosts_raw.split(","))
+        hosts = tuple(x.strip(" ").lower() for x in hosts_raw.split(","))
         if any(not x for x in hosts) or not all(_authority(x) for x in hosts):
             raise ValueError
         origins_raw = env.get("MCP_ALLOWED_ORIGINS", "")
-        origins = tuple(x.strip() for x in origins_raw.split(",")) if origins_raw else ()
+        origins = tuple(x.strip(" ") for x in origins_raw.split(",")) if origins_raw else ()
         if any(not origin for origin in origins):
             raise ValueError
         for origin in origins:
+            if (not origin.startswith(("http://", "https://"))
+                    or any(ord(c) <= 32 or ord(c) >= 127 for c in origin)):
+                raise ValueError
             parsed = urlsplit(origin)
             if (parsed.scheme not in ("http", "https") or not _authority(parsed.netloc)
-                    or parsed.path or parsed.query or parsed.fragment):
+                    or parsed.path or parsed.query or parsed.fragment
+                    or origin != f"{parsed.scheme}://{parsed.netloc}"):
                 raise ValueError
         cidrs_raw = env.get("MCP_ALLOWED_CIDRS", "")
         cidr_entries = tuple(x.strip() for x in cidrs_raw.split(",")) if cidrs_raw else ()

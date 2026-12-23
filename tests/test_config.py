@@ -13,6 +13,7 @@ import pytest
 from netrecon_mcp.config import (
     Config,
     ConfigError,
+    _authority,
     load_bearer_token_digest,
     load_config,
 )
@@ -110,6 +111,10 @@ def test_load_config_accepts_valid_bind_hosts(bind_host: str) -> None:
         "0x7f000001",
         "127.1",
         "127.0.0.1.",
+        "localhost",
+        "example.com",
+        "127.0.0.0x1",
+        "93.184.0xd822",
     ],
 )
 def test_load_config_rejects_invalid_bind_host(bad_host: str) -> None:
@@ -320,3 +325,58 @@ def test_load_bearer_token_digest_rejects_directory(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError):
         load_bearer_token_digest(str(subdir))
+
+
+@pytest.mark.parametrize(
+    "bad_authority",
+    [
+        "localhost\t:8080",
+        "localhost\r:8080",
+        "localhost\n:8080",
+        "localhost:8080\r\n",
+        "localhost :8080",
+        "localhost:",
+        "127.0.0.1:",
+        "[::1]:",
+        "localhost:08080",
+        "127.0.0.1:080",
+        "[::1]:08080",
+        "localhost:0",
+        "0177.0.0.1:8080",
+        "0x7f000001:8080",
+        "0x7f.0.0.1:8080",
+        "127.0.0.0x1:8080",
+        "93.184.0xd822:8080",
+        "2130706433:8080",
+        "127.1:8080",
+    ],
+)
+def test_authority_rejects_controls_bad_ports_and_obfuscated_hosts(
+    bad_authority: str,
+) -> None:
+    """M-04: _authority rejects control/whitespace chars, empty/leading-zero ports, and octal/hex/numeric hosts."""
+    assert _authority(bad_authority) is False
+    with pytest.raises(ConfigError):
+        load_config({"MCP_ALLOWED_HOSTS": bad_authority})
+
+
+@pytest.mark.parametrize(
+    "bad_origin",
+    [
+        "HTTPS://app.example.com",
+        "HTTP://app.example.com",
+        "Http://app.example.com",
+        "https://app.example.com\t",
+        "https://app.example.com\r\n",
+        "https://app.example.com:",
+        "https://app.example.com:0443",
+        "https://0177.0.0.1",
+        "https://127.0.0.0x1",
+    ],
+)
+def test_load_config_rejects_uppercase_scheme_and_malformed_origins(
+    bad_origin: str,
+) -> None:
+    """M-04: MCP_ALLOWED_ORIGINS requires lowercase http:// or https:// and strict authority."""
+    with pytest.raises(ConfigError):
+        load_config({"MCP_ALLOWED_ORIGINS": bad_origin})

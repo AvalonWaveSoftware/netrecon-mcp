@@ -67,6 +67,21 @@ BLOCKED_DEFAULT_IPS = [
     "2002:a9fe:a9fe::1",
     # Teredo embedding client 127.0.0.1 (0x7f000001 XOR 0xffffffff == 0x80fffffe)
     "2001:0000:0000:0000:0000:ffff:80ff:fffe",
+    # NAT64 Well-Known Prefix (64:ff9b::/96) and Local-Use Prefix (64:ff9b:1::/48)
+    "64:ff9b::169.254.169.254",
+    "64:ff9b::127.0.0.1",
+    "64:ff9b::10.0.0.1",
+    "64:ff9b:1::169.254.169.254",
+    # SIIT IPv4-Translated Prefix (::ffff:0:0:0/96)
+    "::ffff:0:169.254.169.254",
+    "::ffff:0:127.0.0.1",
+    # IPv6 cloud metadata & additional IPv4 metadata / 0.0.0.0/8
+    "fd00:ec2::254",
+    "169.254.170.2",
+    "169.254.169.253",
+    "0.0.0.1",
+    # Deprecated IPv4-compatible IPv6 (::/96) even with public IPv4 tail
+    "::93.184.216.34",
 ]
 
 
@@ -123,19 +138,33 @@ def test_validate_ip_literal_rejects_obfuscated_and_noncanonical_forms(
     "always_denied",
     [
         "169.254.169.254",
-        "::ffff:169.254.169.254",
+        "169.254.170.2",
+        "169.254.169.253",
         "0.0.0.0",
+        "0.0.0.1",
+        "0.1.2.3",
         "::",
         "255.255.255.255",
         "224.0.0.1",
         "ff02::1",
+        "fd00:ec2::254",
+        "::ffff:169.254.169.254",
+        "::ffff:169.254.170.2",
+        "::ffff:0.0.0.1",
+        "::ffff:0:169.254.169.254",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b:1::169.254.169.254",
+        "::93.184.216.34",
     ],
 )
 def test_allowed_cidrs_never_overrides_hard_deny_list(always_denied: str) -> None:
-    """V-06: Even broad MCP_ALLOWED_CIDRS never permits metadata, multicast, unspecified, or broadcast."""
+    """V-06 / H-01: Even broad MCP_ALLOWED_CIDRS never permits metadata, NAT64/SIIT metadata, deprecated ::/96, 0.0.0.0/8, multicast, unspecified, or broadcast."""
     broad_allow = (
         ipaddress.ip_network("0.0.0.0/0"),
         ipaddress.ip_network("::/0"),
+        ipaddress.ip_network("fd00::/8"),
+        ipaddress.ip_network("64:ff9b::/96"),
+        ipaddress.ip_network("64:ff9b:1::/48"),
         ipaddress.ip_network("169.254.169.254/32"),
         ipaddress.ip_network("224.0.0.0/4"),
         ipaddress.ip_network("ff00::/8"),
@@ -143,6 +172,35 @@ def test_allowed_cidrs_never_overrides_hard_deny_list(always_denied: str) -> Non
     ip = validate_ip_literal(always_denied)
     with pytest.raises(TargetDeniedError):
         check_ip_allowed(ip, allowed_cidrs=broad_allow)
+
+
+def test_ipv6_imds_denied_even_with_fd00_allowed_cidr() -> None:
+    """H-01: fd00:ec2::254 is hard-denied even when MCP_ALLOWED_CIDRS=fd00::/8."""
+    cfg = load_config({"MCP_ALLOWED_CIDRS": "fd00::/8"})
+    with pytest.raises(TargetDeniedError):
+        check_ip_allowed(validate_ip_literal("fd00:ec2::254"), allowed_cidrs=cfg.allowed_cidrs)
+    with pytest.raises(TargetDeniedError):
+        resolve_and_pin_target("fd00:ec2::254", allowed_cidrs=cfg.allowed_cidrs)
+
+
+@pytest.mark.parametrize(
+    "obfuscated",
+    [
+        "127.0.0.0x1",
+        "93.184.0xd822",
+        "0177.0.0.1",
+        "0x7f.0.0.1",
+        "0x7f000001",
+        "2130706433",
+        "127.1",
+    ],
+)
+def test_mixed_radix_and_numeric_obfuscated_ipv4_rejected(obfuscated: str) -> None:
+    """M-03: Mixed-radix and all-numeric obfuscated IPv4 tokens rejected in hostname & target resolution."""
+    with pytest.raises(TargetValidationError):
+        validate_hostname(obfuscated)
+    with pytest.raises(TargetValidationError):
+        resolve_and_pin_target(obfuscated, resolver=lambda _: ["93.184.216.34"])
 
 
 def test_allowed_cidrs_opt_in_permits_configured_private_subnet_only() -> None:

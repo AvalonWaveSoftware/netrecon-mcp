@@ -9,6 +9,8 @@ import json
 import secrets
 from typing import Any
 
+import pytest
+
 from netrecon_mcp import http_security
 from netrecon_mcp.config import Config, load_config
 from netrecon_mcp.http_security import HttpSecurityMiddleware
@@ -625,3 +627,135 @@ def test_unhandled_downstream_exception_sanitized_500(ephemeral_token: str) -> N
     assert "Traceback" not in text
     # Must be valid JSON
     json.loads(text)
+
+
+def test_host_header_normalized_to_lowercase_in_downstream_scope(
+    ephemeral_token: str,
+) -> None:
+    """H-03: Uppercase Host header is lowercased in downstream scope without mutating caller scope."""
+    seen_hosts: list[bytes] = []
+
+    async def capture_host_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        seen_hosts.extend(v for k, v in scope.get("headers", []) if k.lower() == b"host")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b'{"ok":true}'})
+
+    mw = _make_middleware(ephemeral_token, app=capture_host_app)
+    orig_headers = _valid_headers(ephemeral_token, host=b"LOCALHOST:8080")
+    status, _, _ = asyncio.run(
+        send_asgi_request(mw, headers=orig_headers, body=_valid_rpc_body())
+    )
+    assert status == 200
+    assert seen_hosts == [b"localhost:8080"]
+    assert (b"host", b"LOCALHOST:8080") in orig_headers
+
+
+def test_unauthenticated_junk_does_not_exhaust_global_rate_limit(
+    ephemeral_token: str,
+) -> None:
+    """M-01: Unauthenticated requests must not consume global_rate_per_min quota for authenticated clients."""
+    mw = _make_middleware(
+        ephemeral_token, global_rate_per_min=2, failed_auth_per_min=10
+    )
+    body = _valid_rpc_body()
+    wrong_token = secrets.token_urlsafe(32)
+
+    # Send 5 unauthenticated/bad-token requests (more than global_rate_per_min=2)
+    for i in range(5):
+        st, _, _ = asyncio.run(
+            send_asgi_request(
+                mw,
+                headers=_valid_headers(wrong_token),
+                body=body,
+                client=(f"192.0.2.{i + 1}", 50000 + i),
+            )
+        )
+        assert st == 401
+
+    # Legitimate authenticated client still gets full global_rate_per_min=2 quota
+    auth_hdrs = _valid_headers(ephemeral_token)
+    for _ in range(2):
+        st, _, _ = asyncio.run(send_asgi_request(mw, headers=auth_hdrs, body=body))
+        assert st == 200
+
+    st_over, _, _ = asyncio.run(send_asgi_request(mw, headers=auth_hdrs, body=body))
+    assert st_over == 429
+
+
+def test_x_forwarded_host_spoofing_ignored(ephemeral_token: str) -> None:
+    """H-03: X-Forwarded-Host cannot bypass Host allowlist validation."""
+    mw = _make_middleware(ephemeral_token)
+    body = _valid_rpc_body()
+
+    spoofed = _valid_headers(ephemeral_token, host=b"evil.example:8080") + [
+        (b"x-forwarded-host", b"localhost:8080")
+    ]
+    status, _, _ = asyncio.run(send_asgi_request(mw, headers=spoofed, body=body))
+    assert status == 403
+
+
+def test_origin_null_rejected(ephemeral_token: str) -> None:
+    """V-18: Origin: null is rejected even when allowed origins are configured."""
+    cfg = load_config({"MCP_ALLOWED_ORIGINS": "https://trusted.example"})
+    mw = _make_middleware(ephemeral_token, config=cfg)
+    status, _, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            headers=_valid_headers(ephemeral_token, origin=b"null"),
+            body=_valid_rpc_body(),
+        )
+    )
+    assert status == 403
+
+
+@pytest.mark.parametrize(
+    "bad_json",
+    [
+        b'{"jsonrpc":"2.0","id":1,"value":NaN}',
+        b'{"jsonrpc":"2.0","id":1,"value":Infinity}',
+        b'{"jsonrpc":"2.0","id":1,"value":-Infinity}',
+    ],
+)
+def test_json_nan_and_infinity_rejected(ephemeral_token: str, bad_json: bytes) -> None:
+    """V-23: Non-standard JSON constants NaN, Infinity, and -Infinity are rejected with 400."""
+    mw = _make_middleware(ephemeral_token)
+    status, _, _ = asyncio.run(
+        send_asgi_request(
+            mw, headers=_valid_headers(ephemeral_token), body=bad_json
+        )
+    )
+    assert status == 400
+
+
+def test_auth_failure_emits_log_event_without_leaking_token(
+    ephemeral_token: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """M-02: Failed auth emits structured auth_failed log_event to stderr without leaking token."""
+    bad_token = secrets.token_urlsafe(32)
+    mw = _make_middleware(ephemeral_token)
+    status, _, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            headers=_valid_headers(bad_token),
+            body=_valid_rpc_body(),
+            client=("198.51.100.7", 43210),
+        )
+    )
+    assert status == 401
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert bad_token not in captured.err
+    assert ephemeral_token not in captured.err
+    events = [json.loads(line) for line in captured.err.splitlines() if line.strip()]
+    assert any(
+        ev.get("event") == "auth_failed"
+        and ev.get("client") == "198.51.100.7"
+        and ev.get("status") == "401"
+        for ev in events
+    )

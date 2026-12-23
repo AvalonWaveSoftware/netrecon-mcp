@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from typing import Any
 
@@ -305,8 +306,7 @@ def test_fixed_argv_templates() -> None:
 
     dig_argv = build_dig_argv("example.com", "MX")
     assert os.path.isabs(dig_argv[0]) and os.path.basename(dig_argv[0]) == "dig"
-    assert "example.com" in dig_argv
-    assert "MX" in dig_argv
+    assert dig_argv[-6:] == ["-c", "IN", "-t", "MX", "-q", "example.com"]
     assert not any(arg.startswith("@") for arg in dig_argv)
     assert "-f" not in dig_argv
 
@@ -419,3 +419,55 @@ def test_execute_tool_maps_timeout_and_busy_errors() -> None:
     assert busy_res["ok"] is False
     assert busy_res["error"]["code"] == "BUSY"
     assert busy_res["untrusted_output"] is True
+
+
+@pytest.mark.parametrize("tricky_name", ["axfr", "ch", "any", "hs", "ixfr"])
+def test_build_dig_argv_disambiguates_class_type_and_query_name(tricky_name: str) -> None:
+    """H-02: Explicit -c IN -t <type> -q <name> prevents dig positional arg confusion."""
+    argv = build_dig_argv(tricky_name, "A")
+    assert argv == [
+        "/usr/bin/dig",
+        "+time=2",
+        "+tries=1",
+        "+noall",
+        "+answer",
+        "-c",
+        "IN",
+        "-t",
+        "A",
+        "-q",
+        tricky_name,
+    ]
+
+
+def test_execute_tool_logs_security_events_without_raw_output(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """M-02: execute_tool emits tool_executed/tool_denied/tool_failed with safe metadata only."""
+    cfg = load_config({})
+    limiter = ConcurrencyLimiter()
+    sample_stdout = "tool stdout line"
+    sample_stderr = "tool stderr line"
+
+    async def ok_runner(*args: Any, **kwargs: Any) -> CommandResult:
+        return CommandResult(exit_code=0, stdout=sample_stdout, stderr=sample_stderr, truncated=False)
+
+    asyncio.run(
+        execute_tool("dig_lookup", _valid_args("dig_lookup"), cfg, limiter, runner=ok_runner)
+    )
+    asyncio.run(
+        execute_tool("ping", _valid_args("ping", "127.0.0.1"), cfg, limiter, runner=ok_runner)
+    )
+    asyncio.run(
+        execute_tool("ping", _valid_args("ping", ";id"), cfg, limiter, runner=ok_runner)
+    )
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert sample_stdout not in captured.err
+    assert sample_stderr not in captured.err
+    events = [json.loads(line) for line in captured.err.splitlines() if line.strip()]
+    assert [ev["event"] for ev in events] == ["tool_executed", "tool_denied", "tool_failed"]
+    assert events[0]["tool"] == "dig_lookup" and events[0]["ok"] == "True"
+    assert events[1]["error_code"] == "TARGET_DENIED"
+    assert events[2]["error_code"] == "INVALID_INPUT"

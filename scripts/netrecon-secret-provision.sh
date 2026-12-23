@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-unset CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE XDG_CONFIG_HOME XDG_DATA_HOME REGISTRY_AUTH_FILE
-export PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL="C"
+unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE XDG_CONFIG_HOME XDG_DATA_HOME REGISTRY_AUTH_FILE
+export HOME="/root" PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL="C" IFS=$' \t\n'
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 check_ancestors() {

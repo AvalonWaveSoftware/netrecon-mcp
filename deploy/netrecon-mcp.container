@@ -2,6 +2,7 @@
 Description=netrecon-mcp (Hardened read-only network reconnaissance MCP server, bridged)
 # These units are mutually exclusive: both bind 127.0.0.1:8080; install only one.
 Conflicts=netrecon-mcp-host.service
+After=netrecon-mcp-host.service
 StartLimitIntervalSec=60s
 StartLimitBurst=3
 

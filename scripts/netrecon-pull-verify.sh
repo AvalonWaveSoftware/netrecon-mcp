@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-unset CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE XDG_CONFIG_HOME XDG_DATA_HOME REGISTRY_AUTH_FILE
-export PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL="C"
+unset BASH_ENV ENV CDPATH CONTAINERS_POLICY_JSON CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE XDG_CONFIG_HOME XDG_DATA_HOME REGISTRY_AUTH_FILE
+export HOME="/root" PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL="C" IFS=$' \t\n'
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 check_ancestors() {
@@ -36,7 +36,7 @@ IMAGE_REF="$1"
 check_file /etc/containers/policy.json
 check_file /etc/containers/registries.d/netrecon-mcp.yaml
 check_file /etc/containers/keys/netrecon-mcp-cosign.pub
-podman pull --policy /etc/containers/policy.json -- "$IMAGE_REF"
+podman pull --signature-policy /etc/containers/policy.json -- "$IMAGE_REF"
 inspection="$(podman image inspect --format '{{.Digest}} {{.Id}}' -- "$IMAGE_REF")" || fail "Image inspection failed"
 read -r digest image_id extra <<< "$inspection"
 [[ "$digest" == "${IMAGE_REF##*@}" && "$image_id" =~ ^sha256:[0-9a-f]{64}$ && -z "${extra:-}" ]] || fail "Image digest or ID verification failed"

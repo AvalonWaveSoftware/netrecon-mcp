@@ -27,6 +27,8 @@ RUN dnf install -y \
         python3 \
         python3-mcp \
         python3-cryptography \
+        python3-jwt+crypto \
+        python3-httpx \
     && dnf clean all \
     && rm -rf /var/cache/dnf /var/lib/dnf/history* \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -exec chmod a-s {} + \
@@ -58,7 +60,7 @@ RUN dnf install -y \
         '        except OSError as exc:' \
         '            if exc.errno not in ignored:' \
         '                raise' \
-        | python3 - \
+        | /usr/bin/python3 -I -S - \
     && rm -rf /usr/share/nmap/scripts \
     && groupadd --gid 10001 --system netrecon \
     && useradd --uid 10001 --gid 10001 --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin netrecon \

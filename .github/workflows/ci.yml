@@ -40,13 +40,13 @@ jobs:
 
       - name: Install project and test/lint dependencies
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install -e ".[dev]"
+          python3 -I -m pip install --upgrade pip
+          python3 -I -m pip install -e ".[dev]"
 
       - name: Verify action pins online
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/verify_action_pins.py --online
+        run: python3 -I scripts/verify_action_pins.py --online
 
       - name: Run ruff lint check
         run: ruff check src tests
@@ -105,14 +105,15 @@ jobs:
           INSPECT_JSON="$(mktemp)"
           trap 'rm -f "${INSPECT_JSON}"' EXIT
           podman image inspect localhost/netrecon-mcp:ci > "${INSPECT_JSON}"
-          python3 - "${INSPECT_JSON}" <<'PY'
+          /usr/bin/python3 -I -S - "${INSPECT_JSON}" <<'PY'
           import json
           import os
           import sys
 
           with open(sys.argv[1], "r", encoding="utf-8") as fh:
               data = json.load(fh)
-          assert len(data) == 1, f"Expected 1 inspected image, got {len(data)}"
+          if not (len(data) == 1):
+              raise SystemExit(f"Expected 1 inspected image, got {len(data)}")
           labels = data[0]["Config"]["Labels"] or {}
 
           expected_notice = (
@@ -141,11 +142,14 @@ jobs:
           }
           for key, want in expected.items():
               got = labels.get(key)
-              assert got == want, f"Label mismatch for {key}: got {got!r}, want {want!r}"
+              if not (got == want):
+                  raise SystemExit(f"Label mismatch for {key}: got {got!r}, want {want!r}")
 
           licenses = labels.get("org.opencontainers.image.licenses", "")
-          assert "BSD-3-Clause" in licenses, "Missing BSD-3-Clause in licenses label"
-          assert "LicenseRef-Nmap" in licenses, "Missing LicenseRef-Nmap in licenses label"
+          if not ("BSD-3-Clause" in licenses):
+              raise SystemExit("Missing BSD-3-Clause in licenses label")
+          if not ("LicenseRef-Nmap" in licenses):
+              raise SystemExit("Missing LicenseRef-Nmap in licenses label")
           print("All OCI labels verified.")
           PY
 
@@ -190,7 +194,7 @@ jobs:
             suid_count="$(find / -xdev \( -perm -4000 -o -perm -2000 \) 2>/dev/null | wc -l)"
             test "$suid_count" -eq 0
 
-            /usr/bin/python3 - <<"PY"
+            /usr/bin/python3 -I -S - <<"PY"
           import errno, os, stat
 
           root_dev = os.lstat("/").st_dev
@@ -222,7 +226,8 @@ jobs:
                   except OSError as exc:
                       if exc.errno not in ignored:
                           raise
-          assert not caps_found, f"Unexpected file capabilities found: {caps_found}"
+          if not (not caps_found):
+              raise SystemExit(f"Unexpected file capabilities found: {caps_found}")
           print("Zero file capabilities confirmed.")
           PY
           '
@@ -233,7 +238,7 @@ jobs:
           podman run --rm --entrypoint /bin/cat localhost/netrecon-mcp:ci /app/rpm-manifest.txt > "${RUNNER_TEMP}/image-rpm-manifest.txt"
           test -s "${RUNNER_TEMP}/image-rpm-manifest.txt"
           diff -u rpm-manifest.txt "${RUNNER_TEMP}/image-rpm-manifest.txt"
-          python3 scripts/verify_srpm_and_licenses.py \
+          /usr/bin/python3 -I -S scripts/verify_srpm_and_licenses.py \
             --manifest rpm-manifest.txt \
             --third-party THIRD-PARTY-LICENSES \
             --notice NOTICE \

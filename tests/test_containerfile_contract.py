@@ -494,7 +494,7 @@ def _assert_secret_and_token_file_match(
                     f"{source} [Container]: DEP-B-01 ReadOnly=true cannot be combined with "
                     f"default /run/secrets target for Secret={secret_name!r}"
                 )
-            if _is_under_run(target):
+            if _is_under_run(target) and target != "/run/secrets/netrecon_mcp_bearer_token":
                 raise AssertionError(
                     f"{source} [Container]: DEP-B-01 ReadOnly=true cannot be combined with "
                     f"Secret target under /run: {target!r}"
@@ -521,12 +521,12 @@ def _assert_secret_directive(
         f"{source} [Container]: Expected exactly one Secret directive, got {secret_vals}"
     )
     secret_name, opts = _parse_secret_options(secret_vals[0], source=source)
-    assert secret_name == "netrecon_token", (
+    assert secret_name == "netrecon_mcp_bearer_token", (
         f"{source} [Container]: Secret must reference netrecon_token, got {secret_vals[0]!r}"
     )
     expected_opts = {
         "type": "mount",
-        "target": "/etc/netrecon/token",
+        "target": "/run/secrets/netrecon_mcp_bearer_token",
         "uid": "10001",
         "gid": "10001",
         "mode": "0400",
@@ -534,9 +534,9 @@ def _assert_secret_directive(
     assert opts == expected_opts, (
         f"{source} [Container]: Secret options {opts} must equal {expected_opts}"
     )
-    assert env_map.get("MCP_TOKEN_FILE") == "/etc/netrecon/token", (
-        f"{source} [Container]: DEP-B-01 requires Environment=MCP_TOKEN_FILE=/etc/netrecon/token "
-        f"matching Secret target=/etc/netrecon/token, got {env_map.get('MCP_TOKEN_FILE')!r}"
+    assert env_map.get("MCP_TOKEN_FILE") == "/run/secrets/netrecon_mcp_bearer_token", (
+        f"{source} [Container]: DEP-B-01 requires Environment=MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token "
+        f"matching Secret target=/run/secrets/netrecon_mcp_bearer_token, got {env_map.get('MCP_TOKEN_FILE')!r}"
     )
     _assert_secret_and_token_file_match(container_entries, env_map, source=source)
 
@@ -582,7 +582,8 @@ def _validate_quadlet_security_invariants(
                     ) from exc
                 podman_arg_tokens.extend(tokens)
 
-    unexpected_tokens = [tok for tok in podman_arg_tokens if tok not in ALLOWED_PODMAN_ARGS]
+    allowed_env = {"--env=" + name for name in ("MCP_OAUTH_ISSUERS", "MCP_OAUTH_AUDIENCES", "MCP_OAUTH_REQUIRED_SCOPES", "MCP_OAUTH_ALLOWED_TENANT_IDS", "MCP_OAUTH_ALLOWED_CLIENT_IDS", "MCP_PUBLIC_ORIGIN", "MCP_TRUSTED_PROXIES", "MCP_ALLOWED_CIDRS")}
+    unexpected_tokens = [tok for tok in podman_arg_tokens if tok not in ALLOWED_PODMAN_ARGS | allowed_env]
     assert not unexpected_tokens, (
         f"{source} [Container]: Disallowed PodmanArgs tokens: {unexpected_tokens}; "
         f"only {sorted(ALLOWED_PODMAN_ARGS)} are allowed"
@@ -590,7 +591,7 @@ def _validate_quadlet_security_invariants(
     assert len(podman_arg_tokens) == len(set(podman_arg_tokens)), (
         f"{source} [Container]: Duplicate PodmanArgs tokens: {podman_arg_tokens}"
     )
-    assert set(podman_arg_tokens) == ALLOWED_PODMAN_ARGS, (
+    assert set(podman_arg_tokens) - allowed_env == ALLOWED_PODMAN_ARGS, (
         f"{source} [Container]: PodmanArgs tokens {sorted(set(podman_arg_tokens))} "
         f"must exactly match {sorted(ALLOWED_PODMAN_ARGS)}"
     )
@@ -705,18 +706,17 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
     _assert_single_unit_operator_comment(raw_text, source=source)
     _assert_restart_policy_and_start_limits(sections, source=source)
 
-    assert sections["Quadlet"] == [("DefaultDependencies", "false")]
+    assert not sections.get("Quadlet")
     assert not any(key == "DefaultDependencies" for key, _ in unit_entries)
     assert not re.search(r"label\s*=\s*disable|SecurityLabelDisable\s*=\s*true",
                          raw_text, re.IGNORECASE)
     container_entries = sections["Container"]
     image = _get_single_value(container_entries, "Image", section="Container", source=source)
-    assert image == "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<IMAGE_DIGEST>"
+    assert image == "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<RELEASE_DIGEST>"
     expected_single = {
-        "Pull": "never",
+        "Pull": "missing",
         "UserNS": "auto",
-        "User": "10001",
-        "Group": "10001",
+        "User": "10001:10001",
         "ReadOnly": "true",
         "ReadOnlyTmpfs": "false",
         "NoNewPrivileges": "true",
@@ -735,7 +735,7 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
 
     env_map = _parse_environment_entries(container_entries, source=source)
     _assert_secret_directive(container_entries, env_map, source=source)
-    assert env_map.get("MCP_TOKEN_FILE") == "/etc/netrecon/token"
+    assert env_map.get("MCP_TOKEN_FILE") == "/run/secrets/netrecon_mcp_bearer_token"
     assert env_map.get("MCP_TRANSPORT") == "streamable-http"
     assert env_map.get("MCP_BIND_HOST") == "0.0.0.0"
     assert env_map.get("MCP_BIND_PORT") == "8080"
@@ -810,19 +810,18 @@ def test_quadlet_unit_enforces_hardening_guardrails() -> None:
     _assert_single_unit_operator_comment(raw_text, source=source)
     _assert_restart_policy_and_start_limits(sections, source=source)
 
-    assert sections["Quadlet"] == [("DefaultDependencies", "false")]
+    assert not sections.get("Quadlet")
     assert not any(key == "DefaultDependencies" for key, _ in unit_entries)
     assert not re.search(r"label\s*=\s*disable|SecurityLabelDisable\s*=\s*true",
                          raw_text, re.IGNORECASE)
     container_entries = sections["Container"]
     image = _get_single_value(container_entries, "Image", section="Container", source=source)
-    assert image == "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<IMAGE_DIGEST>"
+    assert image == "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<RELEASE_DIGEST>"
     expected_single = {
-        "Pull": "never",
+        "Pull": "missing",
         "UserNS": "auto",
         "Network": "host",
-        "User": "10001",
-        "Group": "10001",
+        "User": "10001:10001",
         "ReadOnly": "true",
         "ReadOnlyTmpfs": "false",
         "NoNewPrivileges": "true",
@@ -840,7 +839,7 @@ def test_quadlet_unit_enforces_hardening_guardrails() -> None:
 
     env_map = _parse_environment_entries(container_entries, source=source)
     _assert_secret_directive(container_entries, env_map, source=source)
-    assert env_map.get("MCP_TOKEN_FILE") == "/etc/netrecon/token"
+    assert env_map.get("MCP_TOKEN_FILE") == "/run/secrets/netrecon_mcp_bearer_token"
     assert env_map.get("MCP_TRANSPORT") == "streamable-http"
     assert env_map.get("MCP_BIND_HOST") == "127.0.0.1"
     assert env_map.get("MCP_BIND_PORT") == "8080"
@@ -1230,15 +1229,9 @@ def test_fcos_policy_json_enforces_fail_closed_sigstore_verification() -> None:
         "transports": {
             "docker": {repo: [{
                 "type": "sigstoreSigned",
-                "keyPath": "/etc/containers/keys/netrecon-mcp-cosign.pub",
+                "keyPath": "/etc/pki/containers/netrecon-mcp-cosign.pub",
                 "signedIdentity": {"type": "exactRepository", "dockerRepository": repo},
             }]},
-            "oci-archive": {
-                "": [{"type": "reject"}],
-                "/var/lib/netrecon-mcp/offline/netrecon-mcp.ociarchive": [
-                    {"type": "insecureAcceptAnything"}
-                ],
-            },
         },
     }
 

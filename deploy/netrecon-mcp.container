@@ -1,5 +1,4 @@
 [Unit]
-ConditionPathExists=/var/lib/netrecon-mcp/image-pinned
 Description=netrecon-mcp (Hardened read-only network reconnaissance MCP server, bridged)
 # These units are mutually exclusive: both bind 127.0.0.1:8080; install only one.
 Conflicts=netrecon-mcp-host.service
@@ -7,22 +6,19 @@ After=netrecon-mcp-host.service
 StartLimitIntervalSec=60s
 StartLimitBurst=3
 
-[Quadlet]
-DefaultDependencies=false
-
 [Container]
-# Replace with reviewed release digest before starting; Pull=never enforces pre-verified local image
-Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<IMAGE_DIGEST>
-Pull=never
+ContainerName=netrecon-mcp
+Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<RELEASE_DIGEST>
+Pull=missing
 UserNS=auto
 # Default bridged profile: isolated container network namespace with loopback-only host publish.
 PublishPort=127.0.0.1:8080:8080
-User=10001
-Group=10001
+User=10001:10001
 ReadOnly=true
 ReadOnlyTmpfs=false
 Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m
 NoNewPrivileges=true
+SecurityLabelType=container_t
 DropCapability=ALL
 # All capabilities stay dropped (DropCapability=ALL). For unprivileged ICMP ping,
 # use deploy/netrecon-mcp-host.container (Network=host, DropCapability=ALL,
@@ -30,15 +26,24 @@ DropCapability=ALL
 PidsLimit=128
 Memory=256m
 PodmanArgs=--memory-swap=256m --cpus=1 --init
-Secret=netrecon_token,type=mount,target=/etc/netrecon/token,uid=10001,gid=10001,mode=0400
-Environment=MCP_TOKEN_FILE=/etc/netrecon/token
+PodmanArgs=--env=MCP_OAUTH_ISSUERS
+PodmanArgs=--env=MCP_OAUTH_AUDIENCES
+PodmanArgs=--env=MCP_OAUTH_REQUIRED_SCOPES
+PodmanArgs=--env=MCP_OAUTH_ALLOWED_TENANT_IDS
+PodmanArgs=--env=MCP_OAUTH_ALLOWED_CLIENT_IDS
+PodmanArgs=--env=MCP_PUBLIC_ORIGIN
+PodmanArgs=--env=MCP_TRUSTED_PROXIES
+PodmanArgs=--env=MCP_ALLOWED_CIDRS
+Secret=netrecon_mcp_bearer_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,uid=10001,gid=10001,mode=0400
+Environment=MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token
 Environment=MCP_TRANSPORT=streamable-http
 Environment=MCP_BIND_HOST=0.0.0.0
 Environment=MCP_BIND_PORT=8080
 Environment=MCP_ALLOWED_HOSTS=127.0.0.1:8080,localhost:8080
 
 [Service]
-ExecStartPre=/bin/sh -c 'if /usr/bin/grep -Eq "^Image=.*@sha256:(<IMAGE_DIGEST>|0{64})($$|[[:space:]])" "/etc/containers/systemd/netrecon-mcp.container"; then echo "Refusing to start: image digest is unpinned" >&2; exit 1; else test $$? -eq 1; fi'
+MemoryMax=256M
+TasksMax=128
 Restart=on-failure
 RestartSec=5s
 SuccessExitStatus=143

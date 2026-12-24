@@ -77,7 +77,7 @@ jobs:
             exit 1
           fi
           VERSION="${REF_NAME#v}"
-          EXPECTED_PEP440_VERSION="$(python3 - "${REF_NAME}" <<'PY'
+          EXPECTED_PEP440_VERSION="$(/usr/bin/python3 -I -S - "${REF_NAME}" <<'PY'
           import re
           import sys
 
@@ -89,7 +89,7 @@ jobs:
           print(f"{base}rc{rc}" if rc is not None else base)
           PY
           )"
-          PYPROJECT_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          PYPROJECT_VERSION="$(/usr/bin/python3 -I -S -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           if [ "${EXPECTED_PEP440_VERSION}" != "${PYPROJECT_VERSION}" ]; then
             echo "ERROR: Tag '${REF_NAME}' (PEP 440 '${EXPECTED_PEP440_VERSION}') does not match pyproject.toml version '${PYPROJECT_VERSION}'." >&2
             exit 1
@@ -142,21 +142,28 @@ jobs:
           INSPECT_JSON="$(mktemp)"
           trap 'rm -f "${INSPECT_JSON}"' EXIT
           podman image inspect "localhost/netrecon-mcp:${VERSION}" > "${INSPECT_JSON}"
-          python3 - "${INSPECT_JSON}" <<'PY'
+          /usr/bin/python3 -I -S - "${INSPECT_JSON}" <<'PY'
           import json
           import os
           import sys
 
           with open(sys.argv[1], "r", encoding="utf-8") as fh:
               data = json.load(fh)
-          assert len(data) == 1
+          if not (len(data) == 1):
+              raise SystemExit('Image verification failed: len(data) == 1')
           labels = data[0]["Config"]["Labels"] or {}
-          assert labels.get("org.opencontainers.image.title") == "netrecon-mcp"
-          assert labels.get("org.opencontainers.image.version") == os.environ["VERSION"]
-          assert labels.get("org.opencontainers.image.revision") == os.environ["VCS_REF"]
-          assert labels.get("org.opencontainers.image.created") == os.environ["BUILD_DATE"]
-          assert "BSD-3-Clause" in labels.get("org.opencontainers.image.licenses", "")
-          assert "LicenseRef-Nmap" in labels.get("org.opencontainers.image.licenses", "")
+          if not (labels.get("org.opencontainers.image.title") == "netrecon-mcp"):
+              raise SystemExit('Image verification failed: labels.get("org.opencontainers.image.title") == "netrecon-mcp"')
+          if not (labels.get("org.opencontainers.image.version") == os.environ["VERSION"]):
+              raise SystemExit('Image verification failed: labels.get("org.opencontainers.image.version") == os.environ["VERSION"]')
+          if not (labels.get("org.opencontainers.image.revision") == os.environ["VCS_REF"]):
+              raise SystemExit('Image verification failed: labels.get("org.opencontainers.image.revision") == os.environ["VCS_REF"]')
+          if not (labels.get("org.opencontainers.image.created") == os.environ["BUILD_DATE"]):
+              raise SystemExit('Image verification failed: labels.get("org.opencontainers.image.created") == os.environ["BUILD_DATE"]')
+          if not ("BSD-3-Clause" in labels.get("org.opencontainers.image.licenses", "")):
+              raise SystemExit('Image verification failed: "BSD-3-Clause" in labels.get("org.opencontainers.image.licenses", "")')
+          if not ("LicenseRef-Nmap" in labels.get("org.opencontainers.image.licenses", "")):
+              raise SystemExit('Image verification failed: "LicenseRef-Nmap" in labels.get("org.opencontainers.image.licenses", "")')
           PY
 
           podman run --rm --entrypoint /bin/sh "localhost/netrecon-mcp:${VERSION}" -eu -c '
@@ -181,7 +188,7 @@ jobs:
             test -x /usr/bin/nc
             suid_count="$(find / -xdev \( -perm -4000 -o -perm -2000 \) 2>/dev/null | wc -l)"
             test "$suid_count" -eq 0
-            /usr/bin/python3 - <<"PY"
+            /usr/bin/python3 -I -S - <<"PY"
           import errno, os, stat
 
           root_dev = os.lstat("/").st_dev
@@ -213,7 +220,8 @@ jobs:
                   except OSError as exc:
                       if exc.errno not in ignored:
                           raise
-          assert not caps_found, f"Unexpected file capabilities found: {caps_found}"
+          if not (not caps_found):
+              raise SystemExit(f"Unexpected file capabilities found: {caps_found}")
           PY
           '
 
@@ -228,7 +236,7 @@ jobs:
           test -s dist/image-rpm-manifest.txt
           diff -u rpm-manifest.txt dist/image-rpm-manifest.txt
 
-          KOJI_URL="$(IMAGE_NMAP_SRPM="${IMAGE_NMAP_SRPM}" python3 - <<'PY'
+          KOJI_URL="$(IMAGE_NMAP_SRPM="${IMAGE_NMAP_SRPM}" /usr/bin/python3 -I -S - <<'PY'
           import os
           import sys
           from pathlib import Path
@@ -256,7 +264,7 @@ jobs:
             --output "dist/${IMAGE_NMAP_SRPM}" \
             "${KOJI_URL}"
 
-          python3 scripts/verify_srpm_and_licenses.py \
+          /usr/bin/python3 -I -S scripts/verify_srpm_and_licenses.py \
             --manifest dist/image-rpm-manifest.txt \
             --third-party THIRD-PARTY-LICENSES \
             --notice NOTICE \
@@ -406,7 +414,7 @@ jobs:
           IMAGE_DIGEST="$(tr -d '[:space:]' < dist/image.digest)"
           test "${IMAGE_DIGEST}" = "${OCI_DIGEST}"
           skopeo copy --preserve-digests --authfile "${HOME}/.docker/config.json" "docker://${IMAGE_REPO}@${IMAGE_DIGEST}" "oci-archive:dist/netrecon-mcp-offline.ociarchive:${IMAGE_REPO}:${VERSION}"
-          IMAGE_ID="$(skopeo inspect --raw "oci:dist/oci-layout:${VERSION}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"].removeprefix("sha256:"))')"
+          IMAGE_ID="$(skopeo inspect --raw "oci:dist/oci-layout:${VERSION}" | /usr/bin/python3 -I -S -c 'import json,sys; print(json.load(sys.stdin)["config"]["digest"].removeprefix("sha256:"))')"
           [[ "${IMAGE_ID}" =~ ^[0-9a-f]{64}$ ]]
           OFFLINE_SHA256="$(sha256sum dist/netrecon-mcp-offline.ociarchive | awk '{print $1}')"
           printf 'digest=%s\nimage_id=%s\noffline_sha256=%s\n' "${IMAGE_DIGEST}" "${IMAGE_ID}" "${OFFLINE_SHA256}" >> "${GITHUB_OUTPUT}"
@@ -484,7 +492,7 @@ jobs:
           GH_BIN="${GH_TMPDIR}/gh_2.102.0_linux_amd64/bin/gh"
           chmod 0700 "${GH_BIN}"
           GH_VERSION_OUT="$("${GH_BIN}" --version)"
-          python3 - "${GH_VERSION_OUT}" <<'PY'
+          /usr/bin/python3 -I -S - "${GH_VERSION_OUT}" <<'PY'
           import re
           import sys
 

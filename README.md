@@ -4,6 +4,8 @@ Hardened, read-only network reconnaissance Model Context Protocol (MCP) server b
 
 ## Authorized-Use Notice
 
+Scanning requires authorization from the network owner.
+
 `netrecon-mcp` executes active network probes (`ping`, `nmap`, `tracepath`) and public registry/DNS queries (`dig`, `whois`). Operate this server **only** against domains, hosts, and IP ranges that you own or have explicit written authorization to assess. By default, private, loopback, link-local, CGNAT, ULA, multicast, broadcast, unspecified, and cloud metadata (`169.254.169.254`) addresses are denied.
 
 ## AI/LLM Client Indirect Prompt-Injection Notice
@@ -74,40 +76,46 @@ podman run -d --init --name netrecon-mcp \
 
 To enable unprivileged `ping`, use `deploy/netrecon-mcp-host.container` with `Network=host`, `--cap-drop=ALL`, and the host's `net.ipv4.ping_group_range` configured to allow the container user.
 
-### 3. Fedora CoreOS Podman Quadlets
+### 3. Stock Fedora CoreOS 45 first boot
 
-Two hardened Quadlet unit files are provided under `deploy/`:
+Use stock FCOS 45 with the Ignition produced from `deploy/fcos/netrecon-mcp.bu` by Butane. Before generating Ignition, replace `<SSH_PUBLIC_KEY>` with the administrator's public key, replace `<RELEASE_DIGEST>` in both the source Quadlet and its embedded copy with the reviewed release's 64 lowercase hexadecimal SHA-256 digest, and replace the embedded **TEST placeholder** public key with the approved release signing public key. Keep the embedded policy, registry configuration, key, and Quadlet in parity with their source files. No RPM layering, host helper scripts, updater, or proxy is bundled. Provision the Ignition at first boot; networking must reach GHCR and its sigstore attachments. The rootful Quadlet pulls the digest under the installed signature policy. The service cannot start in static bearer mode until the secret exists.
 
-#### Default Bridged Quadlet (`deploy/netrecon-mcp.container`)
-
-The recommended default unit is [`deploy/netrecon-mcp.container`](deploy/netrecon-mcp.container). It keeps `netrecon-mcp` inside an isolated container network namespace (`MCP_BIND_HOST=0.0.0.0`, `MCP_BIND_PORT=8080`) while publishing strictly to host loopback (`PublishPort=127.0.0.1:8080:8080`).
-
-- **Guardrails**: `User=10001`/`Group=10001`, `ReadOnly=true`, `ReadOnlyTmpfs=false`, `Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`, `NoNewPrivileges=true`, `DropCapability=ALL`, `PidsLimit=128`, `Memory=256m`, `PodmanArgs=--memory-swap=256m --cpus=1 --init`, and a read-only Podman secret mount (`netrecon_token`).
-
-Install the default bridged Quadlet on Fedora CoreOS after creating the `netrecon_token` Podman secret:
+After boot, create the rootful static secret in one command. Enter a high-entropy bearer token when prompted; input is hidden and passed via stdin without entering shell history:
 
 ```bash
-sudo install -D -m 0644 deploy/netrecon-mcp.container \
-  /etc/containers/systemd/netrecon-mcp.container
-sudo systemctl daemon-reload
-sudo systemctl start netrecon-mcp.service
+bash -c 'read -r -s -p "Bearer token: " token && printf "\n" >&2 && printf "%s" "$token" | sudo podman secret create netrecon_mcp_bearer_token -; status=$?; unset token; exit "$status"'
 ```
 
-#### Optional Host-Network Quadlet (`deploy/netrecon-mcp-host.container`)
+Store the client credential in an approved secret manager. Start with `sudo systemctl start netrecon-mcp.service` after provisioning. The optional `deploy/netrecon-mcp-host.container` shares the host network and is mutually exclusive with the bridged unit.
 
-An optional host-network unit is provided at [`deploy/netrecon-mcp-host.container`](deploy/netrecon-mcp-host.container) for Fedora CoreOS deployments that require direct LAN/ARP discovery on the host network interface.
-
-- **Why it exists & isolation tradeoff**: Unlike the default bridged Quadlet (`deploy/netrecon-mcp.container`, which keeps the server inside an isolated network namespace with `PublishPort=127.0.0.1:8080:8080`), `Network=host` shares the host network namespace so probes can reach local Layer-2/ARP segments directly. Because network-namespace isolation is traded away, the Quadlet preserves all other container guardrails (`ReadOnly=true`, `ReadOnlyTmpfs=false`, `Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`, `NoNewPrivileges=true`, `DropCapability=ALL`, `User=10001`/`Group=10001`, `PidsLimit=64`, `Memory=256m`, `PodmanArgs=--memory-swap=256m --cpus=1 --init`, and a read-only Podman secret mount). Unprivileged ICMP `ping` relies on host `net.ipv4.ping_group_range`, such as `0 2147483647` on Fedora/CoreOS; never grant `CAP_NET_RAW`, `CAP_NET_ADMIN`, or `--privileged`.
-- **Why `MCP_BIND_HOST` defaults to `127.0.0.1` in `Network=host` mode**: Binding `0.0.0.0` inside `Network=host` would expose unencrypted HTTP on every host interface. The Quadlet therefore pins `MCP_BIND_HOST=127.0.0.1` so the service sits behind a local TLS reverse proxy. If direct LAN binding is required, override `MCP_BIND_HOST` with an explicit IPv4 or IPv6 LAN IP (for example `192.168.1.10` or `fd00::10`), restrict ingress with the host firewall (`nftables`/`firewalld`), and set `MCP_ALLOWED_HOSTS` (plus `MCP_ALLOWED_CIDRS` for authorized internal subnets) accordingly.
-
-Install the optional host-network Quadlet on Fedora CoreOS after creating the `netrecon_token` Podman secret:
+For redeploy, set `DIGEST` to the reviewed 64-character lowercase digest in the command below. It validates the digest, pulls under the host signature policy, updates the installed Quadlet, reloads systemd, and restarts the service. Use the **same command with the previous reviewed digest** for rollback. Ensure the prior signed image and its signature remain available, or are already present locally.
 
 ```bash
-sudo install -D -m 0644 deploy/netrecon-mcp-host.container \
-  /etc/containers/systemd/netrecon-mcp-host.container
-sudo systemctl daemon-reload
-sudo systemctl start netrecon-mcp-host.service
+DIGEST='<RELEASE_DIGEST>'; [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] && sudo podman pull "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST" && sudo sed -i "s|^Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:.*$|Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST|" /etc/containers/systemd/netrecon-mcp.container && sudo systemctl daemon-reload && sudo systemctl restart netrecon-mcp.service
 ```
+
+For OAuth, configure `/etc/systemd/system/netrecon-mcp.service.d/oauth.conf` with deployment-specific values, then run `sudo systemctl daemon-reload` and `sudo systemctl restart netrecon-mcp.service`. The Quadlet explicitly forwards these variables. Do not put a client secret in this file.
+
+```ini
+[Service]
+Environment="MCP_OAUTH_ISSUERS=https://issuer.example"
+Environment="MCP_OAUTH_AUDIENCES=api://netrecon"
+Environment="MCP_OAUTH_REQUIRED_SCOPES=netrecon.read"
+Environment="MCP_OAUTH_ALLOWED_TENANT_IDS=<TENANT_ID>"
+Environment="MCP_OAUTH_ALLOWED_CLIENT_IDS=<CLIENT_ID>"
+Environment="MCP_PUBLIC_ORIGIN=https://mcp.example.com"
+Environment="MCP_TRUSTED_PROXIES=<PROXY_CIDR>"
+Environment="MCP_ALLOWED_CIDRS=<AUTHORIZED_CIDR>"
+```
+
+Read service and container logs with:
+
+```bash
+sudo journalctl -u netrecon-mcp.service
+sudo podman logs netrecon-mcp
+```
+
+Live M365 Copilot, FCOS VM, rootful, and release tests have not yet been run.
 
 ### 4. `stdio` Transport (Optional Local Mode)
 
@@ -148,14 +156,18 @@ curl -sS -X POST http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-### Microsoft 365 Copilot Studio (Behind HTTPS Reverse Proxy)
+### Microsoft 365 Copilot plugin administration
 
-Do not expose `netrecon-mcp` directly on a public interface. Terminate TLS at a hardened reverse proxy (e.g., NGINX, Caddy, or Azure Application Gateway / Entra App Proxy):
+No plugin artifacts are shipped. A human administrator owns plugin registration, authentication selection, identity configuration, and approval. Do **not** pick None / anonymous.
 
-1. Enforce HTTPS (`TLS 1.2+`) at the proxy and authenticate callers with **Microsoft Entra ID OAuth 2.0** (preferred) or a dedicated API key validated at the proxy.
-2. Have the proxy forward `POST /mcp` to `http://127.0.0.1:8080/mcp`, injecting the internal `Authorization: Bearer <netrecon_token>` header and preserving or rewriting `Host` to match `MCP_ALLOWED_HOSTS`.
-3. Configure `MCP_ALLOWED_HOSTS=mcp.example.internal` (exact public or proxy hostname, no wildcards) and, if browser clients connect, set `MCP_ALLOWED_ORIGINS` to the exact origin allowlist.
-4. Register the HTTPS `/mcp` URL as an MCP connector in Copilot Studio using OAuth 2.0 (Entra ID app registration) or API-key authentication.
+| Authentication choice | Administrator responsibility |
+| --- | --- |
+| OAuth 2.0 authorization code | Configure the authorization server, redirect URI, scopes, and issuer/audience validation. |
+| Entra SSO with Enterprise token store | Configure Entra SSO and the Enterprise token store client ID `ab3be6b7-f5df-413d-ac2d-abf1e3fd9c0b`. |
+| OAuth 2.0 with DCR | Enable and govern dynamic client registration on the authorization server (AS side). |
+| Static Bearer | Provision and protect a dedicated bearer credential using the secret store. |
+
+Place an externally managed DMZ reverse proxy in front of the loopback service; no proxy is bundled. Terminate HTTPS, enforce access controls and request limits, protect any upstream bearer credential, preserve the required authorization and host headers, and accept forwarded headers only from configured trusted proxies. Configure DNS, firewall rules, certificates, allowed hosts and CIDRs, and issuer/audience settings for the deployment.
 
 ### Generic `stdio` Client (Grok Bot / Cursor / Local MCP Hosts)
 
@@ -227,3 +239,9 @@ podman rmi localhost/netrecon-mcp:0.1.0
 If deployed behind an HTTPS reverse proxy or Copilot Studio:
 - Remove the `/mcp` reverse-proxy upstream route and stored upstream bearer token.
 - Revoke and delete the corresponding Copilot Studio connector and Entra ID app registration / client secrets.
+
+## Nmap NPSL distribution notice
+
+`netrecon-mcp`, including its container image, cannot be shipped as a product or commercial product as is. It is for internal use only unless you purchase a commercial Nmap license (Nmap OEM, https://nmap.org/oem/) from the Nmap project. The container image bundles Fedora's `nmap` package, which carries the Nmap license (`LicenseRef-Nmap`) and does not permit this as is. The `BSD-3-Clause` license covers only `netrecon-mcp`'s own code.
+
+See /app/licenses/NMAP-LICENSE.txt for the bundled Nmap license text (LicenseRef-Nmap / Nmap Public Source License Version 0.93) and /app/licenses/SOURCE-POINTERS.txt for upstream source pointers.

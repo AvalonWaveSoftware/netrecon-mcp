@@ -333,3 +333,12 @@ def test_version_consistency_for_v0_1_0_rc1() -> None:
 def test_version_mapping_detects_drift(oci_version: str, pyproject_version: str) -> None:
     """Negative self-test: SemVer-to-PEP-440 mapping catches version mismatches."""
     assert _oci_semver_to_pep440(oci_version) != pyproject_version
+
+
+def test_direct_oauth_dependencies_are_declared() -> None:
+    project = tomllib.loads(PYPROJECT_FILE.read_text())["project"]
+    assert "PyJWT[crypto]>=2.8,<3" in project["dependencies"]
+    assert "httpx>=0.27" in project["dependencies"]
+    container = CONTAINERFILE.read_text()
+    assert "python3-jwt+crypto" in container
+    assert "python3-httpx" in container

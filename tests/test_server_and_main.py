@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import secrets
+import stat
 import sys
 import types
 from contextlib import asynccontextmanager
@@ -19,6 +20,7 @@ from typing import Any
 import pytest
 
 from netrecon_mcp import __main__ as cli_main
+from netrecon_mcp import config as config_mod
 from netrecon_mcp.config import load_config
 from netrecon_mcp.http_security import HttpSecurityMiddleware
 from netrecon_mcp.schemas import (
@@ -693,3 +695,95 @@ def test_run_http_configures_hardened_uvicorn_settings(
     assert kwargs["access_log"] is False
     assert kwargs["limit_concurrency"] == 16
     assert kwargs["ws"] == "none"
+
+
+def test_qa_k_m3_nr_k_m9_main_oauth_only_startup_and_allowed_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """QA-K-M3 / NR-K-M9 / T-OAuth-OnlyStartup / SR-AUTH-01 / V-14, V-15, V-17: main() starts OAuth-only when default container secret is missing/empty/placeholder and fails closed on non-OAuth or custom missing paths."""
+    oauth_env = {
+        "MCP_OAUTH_ISSUERS": "https://issuer.example",
+        "MCP_OAUTH_AUDIENCES": "netrecon",
+        "MCP_OAUTH_REQUIRED_SCOPES": "scan",
+        "MCP_PUBLIC_ORIGIN": "https://mcp.example",
+        "MCP_ALLOWED_HOSTS": "mcp.example,127.0.0.1:8080",
+    }
+
+    captured: list[tuple[Any, Any]] = []
+    fake_server = types.ModuleType("netrecon_mcp.server")
+    fake_server.run_http = lambda config, digest: captured.append((config, digest))  # type: ignore[attr-defined]
+    fake_server.run_stdio = lambda config: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "netrecon_mcp.server", fake_server)
+
+    # 1. OAuth-only with empty MCP_TOKEN_FILE=""
+    _clear_mcp_env(monkeypatch)
+    for k, v in oauth_env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("MCP_TOKEN_FILE", "")
+    cli_main.main()
+    assert len(captured) == 1
+    assert captured[-1][0].oauth_enabled is True
+    assert captured[-1][0].static_token is None
+    assert captured[-1][0].allowed_hosts == ("mcp.example", "127.0.0.1:8080")
+    assert captured[-1][1] is None
+
+    # 2. OAuth-only with missing default container secret path
+    default_secret = tmp_path / "netrecon_mcp_bearer_token"
+    monkeypatch.setattr(config_mod, "DEFAULT_CONTAINER_TOKEN_FILE", str(default_secret))
+    monkeypatch.setenv("MCP_TOKEN_FILE", str(default_secret))
+    cli_main.main()
+    assert len(captured) == 2
+    assert captured[-1][0].oauth_enabled is True
+    assert captured[-1][0].static_token is None
+    assert captured[-1][1] is None
+
+    # 3. OAuth-only with 0-byte root:root mode-0444 mount-point placeholder
+    default_secret.write_bytes(b"")
+    os.chmod(default_secret, 0o444)
+    placeholder_ino = default_secret.stat().st_ino
+    real_fstat = os.fstat
+
+    def fake_placeholder_fstat(fd: int) -> os.stat_result:
+        st = real_fstat(fd)
+        if st.st_ino != placeholder_ino:
+            return st
+        return os.stat_result(
+            (
+                stat.S_IFREG | 0o444,
+                st.st_ino,
+                st.st_dev,
+                st.st_nlink,
+                0,
+                0,
+                0,
+                st.st_atime,
+                st.st_mtime,
+                st.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(os, "fstat", fake_placeholder_fstat)
+    cli_main.main()
+    assert len(captured) == 3
+    assert captured[-1][0].oauth_enabled is True
+    assert captured[-1][0].static_token is None
+    assert captured[-1][1] is None
+
+    # 4. Non-OAuth with 0-byte placeholder MUST fail closed (no anonymous mode!)
+    _clear_mcp_env(monkeypatch)
+    monkeypatch.setenv("MCP_TOKEN_FILE", str(default_secret))
+    with pytest.raises(SystemExit) as exc_no_oauth:
+        cli_main.main()
+    assert exc_no_oauth.value.code != 0
+
+    monkeypatch.setattr(os, "fstat", real_fstat)
+
+    # 5. OAuth with explicit custom missing MCP_TOKEN_FILE MUST fail closed!
+    _clear_mcp_env(monkeypatch)
+    for k, v in oauth_env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("MCP_TOKEN_FILE", str(tmp_path / "explicit_missing_token"))
+    with pytest.raises(SystemExit) as exc_custom:
+        cli_main.main()
+    assert exc_custom.value.code != 0

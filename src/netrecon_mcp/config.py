@@ -10,7 +10,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .targets import TargetValidationError, validate_hostname, validate_ip_literal
+from .targets import (
+    TargetDeniedError,
+    TargetValidationError,
+    check_ip_allowed,
+    validate_hostname,
+    validate_ip_literal,
+)
+
+DEFAULT_TOKEN_FILE = "/run/secrets/netrecon_token"
+DEFAULT_CONTAINER_TOKEN_FILE = "/run/secrets/netrecon_mcp_bearer_token"
 
 ENTRA_ISSUER_HOSTS: frozenset[str] = frozenset(
     {
@@ -151,6 +160,18 @@ def validate_https_issuer(issuer: str) -> str:
                 if byte_val <= 32 or byte_val >= 127:
                     raise ValueError("Control character percent encoding in issuer")
                 pos = idx + 3
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+        raise ValueError("Localhost issuer is not allowed")
+    try:
+        ip = validate_ip_literal(hostname)
+    except TargetValidationError:
+        pass
+    else:
+        try:
+            check_ip_allowed(ip)
+        except TargetDeniedError as exc:
+            raise ValueError("Issuer IP address is self-protected") from exc
     return issuer
 
 
@@ -219,7 +240,7 @@ class Config:
     transport: str = "streamable-http"
     bind_host: str = "127.0.0.1"
     bind_port: int = 8080
-    token_file: str | None = "/run/secrets/netrecon_token"
+    token_file: str | None = DEFAULT_TOKEN_FILE
     allowed_hosts: tuple[str, ...] = ("127.0.0.1:8080", "localhost:8080")
     allowed_origins: tuple[str, ...] = ()
     allowed_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
@@ -430,7 +451,7 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
                     raise ValueError
                 token_file = token_file_raw
         else:
-            token_file = None if oauth_issuers else "/run/secrets/netrecon_token"
+            token_file = None if oauth_issuers else DEFAULT_TOKEN_FILE
 
         return Config(
             transport=transport,
@@ -456,24 +477,28 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         raise ConfigError("Invalid configuration") from exc
 
 
-def _read_bearer_token_bytes(path: str) -> bytes:
-    if not isinstance(path, str) or not path or "\x00" in path:
-        raise ValueError("Invalid token file path")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        st = os.fstat(fd)
-        if st.st_uid != os.geteuid():
-            raise ValueError
-        if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) & 0o077:
-            raise ValueError
-        chunks = bytearray()
-        while len(chunks) < 1024:
-            chunk = os.read(fd, 1024 - len(chunks))
-            if not chunk:
-                break
-            chunks.extend(chunk)
-    finally:
-        os.close(fd)
+def _is_empty_placeholder_stat(st: os.stat_result) -> bool:
+    """Return True only for a 0-byte root:root mode-0444 regular-file mount placeholder."""
+    return (
+        stat.S_ISREG(st.st_mode)
+        and st.st_size == 0
+        and st.st_uid == 0
+        and st.st_gid == 0
+        and stat.S_IMODE(st.st_mode) == 0o444
+    )
+
+
+def _read_validated_token_from_fd(fd: int, st: os.stat_result) -> bytes:
+    if st.st_uid != os.geteuid():
+        raise ValueError
+    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) & 0o077:
+        raise ValueError
+    chunks = bytearray()
+    while len(chunks) < 1024:
+        chunk = os.read(fd, 1024 - len(chunks))
+        if not chunk:
+            break
+        chunks.extend(chunk)
     token = bytes(chunks)
     if token.endswith(b"\r\n"):
         token = token[:-2]
@@ -494,6 +519,17 @@ def _read_bearer_token_bytes(path: str) -> bytes:
     return token
 
 
+def _read_bearer_token_bytes(path: str) -> bytes:
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError("Invalid token file path")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        return _read_validated_token_from_fd(fd, st)
+    finally:
+        os.close(fd)
+
+
 def load_static_token(path: str) -> str:
     try:
         return _read_bearer_token_bytes(path).decode("ascii")
@@ -506,3 +542,41 @@ def load_bearer_token_digest(path: str) -> bytes:
         return hashlib.sha256(_read_bearer_token_bytes(path)).digest()
     except (OSError, ValueError, TypeError) as exc:
         raise ConfigError("Unable to load bearer token") from exc
+
+
+def load_optional_bearer_token_digest(config: Config) -> bytes | None:
+    """Load the static bearer token digest for config, allowing OAuth-only mode with no static secret."""
+    if config.transport != "streamable-http":
+        return None
+    if config.token_file is None:
+        if not config.oauth_enabled and config.static_token is None:
+            raise ConfigError("Authentication must be configured")
+        return None
+
+    allow_absent_or_placeholder = (
+        config.oauth_enabled and config.token_file == DEFAULT_CONTAINER_TOKEN_FILE
+    )
+    if not allow_absent_or_placeholder:
+        return load_bearer_token_digest(config.token_file)
+
+    try:
+        fd = os.open(config.token_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError) as exc:
+        raise ConfigError("Unable to load bearer token") from exc
+
+    try:
+        st = os.fstat(fd)
+        if _is_empty_placeholder_stat(st):
+            if os.read(fd, 1) == b"":
+                return None
+            raise ConfigError("Unable to load bearer token")
+        token = _read_validated_token_from_fd(fd, st)
+        return hashlib.sha256(token).digest()
+    except ConfigError:
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        raise ConfigError("Unable to load bearer token") from exc
+    finally:
+        os.close(fd)

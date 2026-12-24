@@ -14,7 +14,7 @@ import pytest
 from netrecon_mcp import http_security, sanitize
 from netrecon_mcp.config import Config, load_config
 from netrecon_mcp.http_security import HttpSecurityMiddleware
-from netrecon_mcp.oauth import AuthPrincipal
+from netrecon_mcp.oauth import AuthPrincipal, OAuthForbiddenError
 
 
 def test_request_context_propagates_identity_and_restores_nested_context():
@@ -1118,3 +1118,73 @@ def test_failed_auth_burst_does_not_lock_out_valid_token_from_same_ip(
     )
     assert st_still_throttled == 429
     assert _header_values(hdrs_still_throttled, b"retry-after") != []
+
+
+def test_nr_k_m9_allowed_hosts_env_enforced_in_middleware(
+    ephemeral_token: str,
+) -> None:
+    """NR-K-M9 / QA-K-M3 / T-AllowedHosts / SR-NET-02 / V-17: MCP_ALLOWED_HOSTS env var controls accepted Host headers."""
+    cfg = load_config({"MCP_ALLOWED_HOSTS": "mcp.corp.example,127.0.0.1:8080"})
+    mw = _make_middleware(ephemeral_token, config=cfg)
+    body = _valid_rpc_body()
+
+    st_ok, _, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            headers=_valid_headers(ephemeral_token, host=b"MCP.CORP.EXAMPLE"),
+            body=body,
+        )
+    )
+    assert st_ok == 200
+
+    st_denied, _, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            headers=_valid_headers(ephemeral_token, host=b"localhost:8080"),
+            body=body,
+        )
+    )
+    assert st_denied == 403
+
+
+def test_nr_k_l1_auth_forbidden_without_principal_logs_empty_identity_fields(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NR-K-L1 / T-OAuth-Audit403 / SR-AUD-01 / V-OAuth-19: auth_forbidden logs safe empty identity fields when OAuthForbiddenError has principal=None."""
+    cfg = load_config(
+        {
+            "MCP_OAUTH_ISSUERS": "https://idp.example.com/realms/main",
+            "MCP_OAUTH_AUDIENCES": "https://mcp.example.com/mcp",
+            "MCP_OAUTH_REQUIRED_SCOPES": "netrecon.execute",
+            "MCP_PUBLIC_ORIGIN": "https://mcp.example.com",
+            "MCP_ALLOWED_HOSTS": "127.0.0.1:8080",
+        }
+    )
+
+    class _ForbiddenValidator:
+        async def validate_token(self, _token: str) -> AuthPrincipal:
+            raise OAuthForbiddenError(code="insufficient_scope", message="Forbidden")
+
+    mw = HttpSecurityMiddleware(
+        _make_echo_app(),
+        cfg,
+        oauth_validator=_ForbiddenValidator(),  # type: ignore[arg-type]
+    )
+    capsys.readouterr()
+    status, _, _ = asyncio.run(
+        send_asgi_request(
+            mw,
+            headers=_valid_headers("dummy-oauth-token"),
+            body=_valid_rpc_body(),
+            client=("198.51.100.88", 55010),
+        )
+    )
+    assert status == 403
+    err = capsys.readouterr().err
+    events = [json.loads(line) for line in err.splitlines() if line.strip()]
+    forbidden = [ev for ev in events if ev.get("event") == "auth_forbidden"]
+    assert len(forbidden) == 1
+    assert forbidden[0]["status"] == "403"
+    assert forbidden[0]["client"] == "198.51.100.88"
+    for field in ("iss", "sub", "oid", "tid", "client_id"):
+        assert forbidden[0][field] == ""

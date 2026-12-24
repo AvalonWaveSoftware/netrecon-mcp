@@ -475,12 +475,43 @@ class HttpSecurityMiddleware:
                 if principal is None and self.oauth_validator is not None:
                     try:
                         principal = await self.oauth_validator.validate_token(credential)
-                    except OAuthForbiddenError:
+                    except OAuthForbiddenError as exc:
+                        forbidden_principal = exc.principal
                         log_event(
                             "auth_forbidden",
                             client=client_ip,
                             status=403,
-                            reason="insufficient_scope",
+                            reason=exc.code or "insufficient_scope",
+                            auth_mode=(
+                                forbidden_principal.auth_mode
+                                if forbidden_principal is not None
+                                else "oauth"
+                            ),
+                            iss=(
+                                forbidden_principal.iss or ""
+                                if forbidden_principal is not None
+                                else ""
+                            ),
+                            sub=(
+                                forbidden_principal.sub or ""
+                                if forbidden_principal is not None
+                                else ""
+                            ),
+                            oid=(
+                                forbidden_principal.oid or ""
+                                if forbidden_principal is not None
+                                else ""
+                            ),
+                            tid=(
+                                forbidden_principal.tid or ""
+                                if forbidden_principal is not None
+                                else ""
+                            ),
+                            client_id=(
+                                forbidden_principal.client_id or ""
+                                if forbidden_principal is not None
+                                else ""
+                            ),
                         )
                         await reject(
                             403,

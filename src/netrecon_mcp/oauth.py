@@ -2,14 +2,19 @@
 import asyncio
 import base64
 import binascii
+import ipaddress
 import json
 import re
+import ssl
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
@@ -18,6 +23,15 @@ from jwt.exceptions import InvalidTokenError
 
 from .config import Config, _authority, extract_entra_tenant_id
 from .sanitize import log_event
+from .targets import (
+    PinnedTarget,
+    TargetDeniedError,
+    TargetResolutionError,
+    TargetValidationError,
+    check_ip_allowed,
+    resolve_and_pin_target,
+    validate_ip_literal,
+)
 
 ALLOWED_ALGS: frozenset[str] = frozenset({"RS256"})
 FORBIDDEN_HEADER_PARAMS: frozenset[str] = frozenset({"jku", "x5u", "jwk", "x5c", "crit"})
@@ -29,9 +43,14 @@ MIN_RSA_KEY_BITS = 2048
 MAX_JSON_DEPTH = 16
 DEFAULT_JWKS_TTL_S = 300.0
 DEFAULT_UNKNOWN_KID_COOLDOWN_S = 30.0
+DEFAULT_FAILURE_COOLDOWN_S = 30.0
+DEFAULT_FETCH_DEADLINE_S = 5.0
 DEFAULT_LEEWAY_S = 60
 DEFAULT_CONNECT_TIMEOUT_S = 3.0
 DEFAULT_READ_TIMEOUT_S = 5.0
+
+_OAUTH_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="oauth-dns")
+_OAUTH_DNS_SLOTS = threading.BoundedSemaphore(4)
 
 _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _KID_RE = re.compile(r"^[\x21-\x7e]{1,256}$")
@@ -64,9 +83,16 @@ class OAuthUnauthorizedError(OAuthError):
 class OAuthForbiddenError(OAuthError):
     """Cryptographically valid token lacking required scope/role/client authorization (HTTP 403)."""
 
-    def __init__(self, code: str = "insufficient_scope", message: str = "Forbidden") -> None:
+    def __init__(
+        self,
+        code: str = "insufficient_scope",
+        message: str = "Forbidden",
+        *,
+        principal: AuthPrincipal | None = None,
+    ) -> None:
         self.code = code
         self.message = message
+        self.principal = principal
         super().__init__(message)
 
 
@@ -152,7 +178,264 @@ def _validate_https_endpoint_url(url: str) -> str:
     if parsed.path:
         if any(seg in (".", "..") for seg in parsed.path.split("/")):
             raise ValueError("Dot segment not allowed in URL path")
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+        raise ValueError("Localhost endpoint is not allowed")
+    try:
+        ip = validate_ip_literal(hostname)
+    except TargetValidationError:
+        pass
+    else:
+        try:
+            check_ip_allowed(ip)
+        except TargetDeniedError as exc:
+            raise ValueError("Endpoint IP address is self-protected") from exc
     return url
+
+
+def _build_tls_context() -> ssl.SSLContext:
+    """Create default TLS verification context honoring SSL_CERT_FILE and SSL_CERT_DIR."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+async def _resolve_and_pin_host(
+    host: str,
+    *,
+    resolver: Callable[[str], Sequence[str]] | None = None,
+    timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S,
+) -> PinnedTarget:
+    """Resolve host, enforce fixed self-protection on every answer, and return a pinned IP."""
+    lookup_host = host
+    if host.startswith("[") and host.endswith("]"):
+        try:
+            inner_ip = validate_ip_literal(host[1:-1])
+        except TargetValidationError as exc:
+            raise httpcore.ConnectError("Invalid host literal") from exc
+        if not isinstance(inner_ip, ipaddress.IPv6Address):
+            raise httpcore.ConnectError("Invalid IPv6 host literal")
+        lookup_host = str(inner_ip)
+
+    try:
+        validate_ip_literal(lookup_host)
+    except TargetValidationError:
+        pass
+    else:
+        try:
+            return resolve_and_pin_target(lookup_host, allowed_cidrs=(), resolver=resolver)
+        except (TargetDeniedError, TargetValidationError, TargetResolutionError) as exc:
+            raise httpcore.ConnectError("Destination IP denied") from exc
+
+    if lookup_host.lower() == "localhost" or lookup_host.lower().endswith(".localhost"):
+        raise httpcore.ConnectError("Destination host denied")
+
+    if not _OAUTH_DNS_SLOTS.acquire(blocking=False):
+        raise httpcore.ConnectError("DNS resolver busy")
+    try:
+        future = _OAUTH_DNS_EXECUTOR.submit(
+            resolve_and_pin_target,
+            lookup_host,
+            (),
+            resolver,
+        )
+    except BaseException:
+        _OAUTH_DNS_SLOTS.release()
+        raise
+    future.add_done_callback(lambda _: _OAUTH_DNS_SLOTS.release())
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(future), timeout=timeout_s)
+    except TimeoutError as exc:
+        raise httpcore.ConnectTimeout("DNS resolution timed out") from exc
+    except (TargetDeniedError, TargetValidationError, TargetResolutionError) as exc:
+        raise httpcore.ConnectError("Destination host denied or unresolved") from exc
+
+
+class _PinnedAsyncStream(httpcore.AsyncNetworkStream):
+    """Fallback stdlib asyncio stream supporting pinned TCP connect and hostname-verified TLS."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader = reader
+        self._writer = writer
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        try:
+            coro = self._reader.read(max_bytes)
+            if timeout is not None:
+                return await asyncio.wait_for(coro, timeout=timeout)
+            return await coro
+        except TimeoutError as exc:
+            raise httpcore.ReadTimeout("Read timed out") from exc
+        except OSError as exc:
+            raise httpcore.ReadError("Read failed") from exc
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        if not buffer:
+            return
+        try:
+            self._writer.write(buffer)
+            coro = self._writer.drain()
+            if timeout is not None:
+                await asyncio.wait_for(coro, timeout=timeout)
+            else:
+                await coro
+        except TimeoutError as exc:
+            raise httpcore.WriteTimeout("Write timed out") from exc
+        except OSError as exc:
+            raise httpcore.WriteError("Write failed") from exc
+
+    async def aclose(self) -> None:
+        try:
+            self._writer.close()
+            await self._writer.wait_closed()
+        except OSError:
+            pass
+
+    async def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        try:
+            coro = self._writer.start_tls(
+                ssl_context,
+                server_hostname=server_hostname,
+                ssl_handshake_timeout=timeout,
+            )
+            if timeout is not None:
+                await asyncio.wait_for(coro, timeout=timeout)
+            else:
+                await coro
+            return self
+        except TimeoutError as exc:
+            await self.aclose()
+            raise httpcore.ConnectTimeout("TLS handshake timed out") from exc
+        except (OSError, ssl.SSLError) as exc:
+            await self.aclose()
+            raise httpcore.ConnectError("TLS handshake failed") from exc
+
+    def get_extra_info(self, info: str) -> Any:
+        if info == "is_readable":
+            return False
+        if info == "client_addr":
+            return self._writer.get_extra_info("sockname")
+        if info == "server_addr":
+            return self._writer.get_extra_info("peername")
+        return self._writer.get_extra_info(info)
+
+
+class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Network backend that validates all DNS answers against self-protection and pins TCP to the validated IP."""
+
+    def __init__(
+        self,
+        *,
+        inner: httpcore.AsyncNetworkBackend | None = None,
+        resolver: Callable[[str], Sequence[str]] | None = None,
+        default_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S,
+    ) -> None:
+        self._inner = inner
+        self._resolver = resolver
+        self._default_timeout_s = default_timeout_s
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        effective_timeout = (
+            self._default_timeout_s if timeout is None else max(0.05, float(timeout))
+        )
+        pinned = await _resolve_and_pin_host(
+            host,
+            resolver=self._resolver,
+            timeout_s=effective_timeout,
+        )
+        if self._inner is not None:
+            if socket_options is not None:
+                return await self._inner.connect_tcp(
+                    host=pinned.pinned_ip,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            return await self._inner.connect_tcp(
+                host=pinned.pinned_ip,
+                port=port,
+                timeout=timeout,
+                local_address=local_address,
+            )
+        try:
+            coro = asyncio.open_connection(
+                host=pinned.pinned_ip,
+                port=port,
+                family=pinned.family,
+                local_addr=(local_address, 0) if local_address is not None else None,
+            )
+            reader, writer = await asyncio.wait_for(coro, timeout=effective_timeout)
+            return _PinnedAsyncStream(reader, writer)
+        except TimeoutError as exc:
+            raise httpcore.ConnectTimeout("TCP connect timed out") from exc
+        except OSError as exc:
+            raise httpcore.ConnectError("TCP connect failed") from exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("Unix sockets are not permitted")
+
+    async def sleep(self, seconds: float) -> None:
+        if self._inner is not None:
+            await self._inner.sleep(seconds)
+        else:
+            await asyncio.sleep(seconds)
+
+
+class _PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
+    """HTTP transport enforcing fixed self-protection IP pinning while preserving hostname TLS SNI."""
+
+    def __init__(
+        self,
+        *,
+        ssl_context: ssl.SSLContext,
+        resolver: Callable[[str], Sequence[str]] | None = None,
+        connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S,
+        inner_backend: httpcore.AsyncNetworkBackend | None = None,
+    ) -> None:
+        super().__init__(
+            verify=ssl_context,
+            http1=True,
+            http2=False,
+            limits=httpx.Limits(max_connections=4, max_keepalive_connections=0),
+            trust_env=False,
+        )
+        base_backend = (
+            inner_backend
+            if inner_backend is not None
+            else getattr(self._pool, "_network_backend", None)
+        )
+        self._ssl_context = ssl_context
+        self._network_backend = _PinnedAsyncNetworkBackend(
+            inner=base_backend,
+            resolver=resolver,
+            default_timeout_s=connect_timeout_s,
+        )
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=4,
+            max_keepalive_connections=0,
+            http1=True,
+            http2=False,
+            network_backend=self._network_backend,
+        )
 
 
 def _discovery_urls_for_issuer(issuer: str) -> tuple[str, ...]:
@@ -269,8 +552,11 @@ class OAuthValidator:
         *,
         http_client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        resolver: Callable[[str], Sequence[str]] | None = None,
         jwks_ttl_s: float = DEFAULT_JWKS_TTL_S,
         unknown_kid_cooldown_s: float = DEFAULT_UNKNOWN_KID_COOLDOWN_S,
+        failure_cooldown_s: float = DEFAULT_FAILURE_COOLDOWN_S,
+        fetch_deadline_s: float = DEFAULT_FETCH_DEADLINE_S,
         leeway_s: int = DEFAULT_LEEWAY_S,
         connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S,
         read_timeout_s: float = DEFAULT_READ_TIMEOUT_S,
@@ -278,7 +564,13 @@ class OAuthValidator:
     ) -> None:
         if not config.oauth_enabled:
             raise ValueError("OAuth is not enabled in configuration")
-        if jwks_ttl_s <= 0 or unknown_kid_cooldown_s < 0 or leeway_s < 0:
+        if (
+            jwks_ttl_s <= 0
+            or unknown_kid_cooldown_s < 0
+            or failure_cooldown_s < 0
+            or fetch_deadline_s <= 0
+            or leeway_s < 0
+        ):
             raise ValueError("Invalid OAuthValidator timing parameters")
         self._config = config
         self._allowed_issuers: frozenset[str] = frozenset(config.oauth_issuers)
@@ -292,18 +584,25 @@ class OAuthValidator:
             if entra_tid is not None:
                 self._entra_issuer_tenants[issuer] = entra_tid
 
+        self._resolver = resolver
         self._jwks_ttl_s = jwks_ttl_s
         self._unknown_kid_cooldown_s = unknown_kid_cooldown_s
+        self._failure_cooldown_s = failure_cooldown_s
+        self._fetch_deadline_s = fetch_deadline_s
+        self._connect_timeout_s = connect_timeout_s
         self._leeway_s = leeway_s
         self._clock = clock
         self._locks: dict[str, asyncio.Lock] = {
             issuer: asyncio.Lock() for issuer in config.oauth_issuers
         }
         self._cache: dict[str, _IssuerJWKSCache] = {}
+        self._issuer_failure_until: dict[str, float] = {}
+        self._ssl_context: ssl.SSLContext | None = None
 
         if http_client is not None:
             self._client = http_client
             self._owns_client = False
+            self._uses_pinned_transport = False
         else:
             timeout = httpx.Timeout(
                 connect=connect_timeout_s,
@@ -311,11 +610,24 @@ class OAuthValidator:
                 write=read_timeout_s,
                 pool=read_timeout_s,
             )
+            ssl_context = _build_tls_context()
+            self._ssl_context = ssl_context
+            if transport is None:
+                resolved_transport: httpx.AsyncBaseTransport = _PinnedAsyncHTTPTransport(
+                    ssl_context=ssl_context,
+                    resolver=resolver,
+                    connect_timeout_s=connect_timeout_s,
+                )
+                self._uses_pinned_transport = True
+            else:
+                resolved_transport = transport
+                self._uses_pinned_transport = isinstance(transport, _PinnedAsyncHTTPTransport)
             self._client = httpx.AsyncClient(
-                verify=True,
+                verify=ssl_context,
                 follow_redirects=False,
                 timeout=timeout,
-                transport=transport,
+                transport=resolved_transport,
+                trust_env=False,
             )
             self._owns_client = True
 
@@ -331,24 +643,50 @@ class OAuthValidator:
         except ValueError as exc:
             raise _FetchError("Invalid URL") from exc
 
+        if self._resolver is not None and not self._uses_pinned_transport:
+            parsed = urlsplit(url)
+            host = parsed.hostname or ""
+            try:
+                await _resolve_and_pin_host(
+                    host,
+                    resolver=self._resolver,
+                    timeout_s=self._connect_timeout_s,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                raise _FetchError("Destination host denied or unresolved") from exc
+
         try:
             async with self._client.stream(
                 "GET",
                 url,
-                headers={"Accept": "application/json"},
+                headers={
+                    "Accept": "application/json",
+                    "Accept-Encoding": "identity",
+                },
                 follow_redirects=False,
             ) as response:
                 if allow_not_found and response.status_code == 404:
                     raise _DiscoveryNotFoundError()
                 if response.status_code != 200:
                     raise _FetchError("Unexpected status code")
+                if hasattr(response.headers, "get_list"):
+                    raw_encodings = response.headers.get_list("content-encoding")
+                else:
+                    raw_ce = response.headers.get("content-encoding")
+                    raw_encodings = [raw_ce] if raw_ce is not None else []
+                for raw_ce in raw_encodings:
+                    if not isinstance(raw_ce, str):
+                        raise _FetchError("Invalid Content-Encoding header")
+                    ce_clean = raw_ce.strip().lower()
+                    if ce_clean not in ("", "identity"):
+                        raise _FetchError("Compressed response encoding not allowed")
                 content_length = response.headers.get("content-length")
                 if content_length is not None:
                     cl_clean = content_length.strip()
                     if not _DIGITS_RE.fullmatch(cl_clean) or int(cl_clean) > max_bytes:
                         raise _FetchError("Response exceeds size limit")
                 buf = bytearray()
-                async for chunk in response.aiter_bytes():
+                async for chunk in response.aiter_raw():
                     if len(buf) + len(chunk) > max_bytes:
                         raise _FetchError("Response exceeds size limit")
                     buf.extend(chunk)
@@ -401,6 +739,13 @@ class OAuthValidator:
         if entry is not None and now < entry.expires_at and kid in entry.keys:
             return entry.keys[kid]
 
+        # Fast-fail before acquiring the per-issuer lock when cache is empty/expired
+        # and the issuer is in its failure backoff cooldown window.
+        if entry is None or now >= entry.expires_at:
+            if now < self._issuer_failure_until.get(issuer, float("-inf")):
+                log_event("oauth_jwks_failure_backoff", issuer=issuer)
+                raise OAuthUnauthorizedError()
+
         lock = self._locks.get(issuer)
         if lock is None:
             raise OAuthUnauthorizedError()
@@ -412,38 +757,56 @@ class OAuthValidator:
                 if kid in entry.keys:
                     return entry.keys[kid]
                 # Unknown kid against a non-expired cache: enforce per-issuer refresh cooldown.
-                if now - entry.last_unknown_kid_refresh_at < self._unknown_kid_cooldown_s:
+                if (
+                    now - entry.last_unknown_kid_refresh_at < self._unknown_kid_cooldown_s
+                    or now < self._issuer_failure_until.get(issuer, float("-inf"))
+                ):
                     log_event("oauth_jwks_refresh_throttled", issuer=issuer)
                     raise OAuthUnauthorizedError()
                 entry.last_unknown_kid_refresh_at = now
                 try:
-                    new_keys = await self._fetch_issuer_jwks(issuer)
-                except _FetchError:
+                    new_keys = await asyncio.wait_for(
+                        self._fetch_issuer_jwks(issuer),
+                        timeout=self._fetch_deadline_s,
+                    )
+                except (_FetchError, TimeoutError):
+                    self._issuer_failure_until[issuer] = self._clock() + self._failure_cooldown_s
                     log_event("oauth_jwks_fetch_failed", issuer=issuer)
                     raise OAuthUnauthorizedError() from None
+                self._issuer_failure_until.pop(issuer, None)
+                fetched_at = self._clock()
                 self._cache[issuer] = _IssuerJWKSCache(
                     keys=new_keys,
-                    expires_at=now + self._jwks_ttl_s,
-                    last_unknown_kid_refresh_at=now,
+                    expires_at=fetched_at + self._jwks_ttl_s,
+                    last_unknown_kid_refresh_at=fetched_at,
                 )
                 key = new_keys.get(kid)
                 if key is None:
                     raise OAuthUnauthorizedError()
                 return key
 
-            # Missing or expired cache: fail closed if fetch fails (never serve expired keys).
+            # Missing or expired cache: fail closed immediately during failure backoff cooldown.
             if entry is not None:
                 del self._cache[issuer]
+            if now < self._issuer_failure_until.get(issuer, float("-inf")):
+                log_event("oauth_jwks_failure_backoff", issuer=issuer)
+                raise OAuthUnauthorizedError()
             try:
-                new_keys = await self._fetch_issuer_jwks(issuer)
-            except _FetchError:
+                new_keys = await asyncio.wait_for(
+                    self._fetch_issuer_jwks(issuer),
+                    timeout=self._fetch_deadline_s,
+                )
+            except (_FetchError, TimeoutError):
+                self._issuer_failure_until[issuer] = self._clock() + self._failure_cooldown_s
                 log_event("oauth_jwks_fetch_failed", issuer=issuer)
                 raise OAuthUnauthorizedError() from None
+            self._issuer_failure_until.pop(issuer, None)
+            fetched_at = self._clock()
             key = new_keys.get(kid)
             self._cache[issuer] = _IssuerJWKSCache(
                 keys=new_keys,
-                expires_at=now + self._jwks_ttl_s,
-                last_unknown_kid_refresh_at=float("-inf") if key is not None else now,
+                expires_at=fetched_at + self._jwks_ttl_s,
+                last_unknown_kid_refresh_at=float("-inf") if key is not None else fetched_at,
             )
             if key is None:
                 raise OAuthUnauthorizedError()
@@ -547,7 +910,8 @@ class OAuthValidator:
                 raise OAuthUnauthorizedError()
             oid = oid_raw
 
-        # Enforce tenant binding for Entra issuers (and any configured tenant restriction).
+        # Enforce tenant binding whenever allowed_tenant_ids is configured (for ALL issuers)
+        # and exact issuer-URL tenant binding for Entra issuers.
         tid_raw = claims.get("tid")
         tid: str | None = None
         if tid_raw is not None:
@@ -555,12 +919,14 @@ class OAuthValidator:
                 raise OAuthUnauthorizedError()
             tid = tid_raw
 
+        if self._allowed_tenants:
+            if tid is None or tid not in self._allowed_tenants:
+                raise OAuthUnauthorizedError()
+
         expected_entra_tid = self._entra_issuer_tenants.get(verified_iss)
         if expected_entra_tid is not None:
-            if tid is None or tid not in self._allowed_tenants or tid != expected_entra_tid:
+            if tid is None or tid != expected_entra_tid:
                 raise OAuthUnauthorizedError()
-        elif self._allowed_tenants and tid is not None and tid not in self._allowed_tenants:
-            raise OAuthUnauthorizedError()
 
         # Validate optional azp / appid client identity.
         azp_raw = claims.get("azp")
@@ -579,17 +945,10 @@ class OAuthValidator:
             raise OAuthUnauthorizedError()
         client_id = azp or appid
 
-        if self._allowed_client_ids:
-            if client_id is None or client_id not in self._allowed_client_ids:
-                raise OAuthForbiddenError(code="insufficient_scope", message="Forbidden")
-
-        # Enforce exact scope / role membership (never substring or mutable identity claims).
+        # Extract scopes/roles before authorization checks so malformed claims return 401
+        # and verified principal attribution is available for 403 audit logs.
         scopes, roles = _extract_scopes_and_roles(claims)
-        granted = set(scopes) | set(roles)
-        if not self._required_scopes.issubset(granted):
-            raise OAuthForbiddenError(code="insufficient_scope", message="Forbidden")
-
-        return AuthPrincipal(
+        principal = AuthPrincipal(
             auth_mode="oauth",
             iss=verified_iss,
             sub=sub,
@@ -599,3 +958,22 @@ class OAuthValidator:
             scopes=scopes,
             roles=roles,
         )
+
+        if self._allowed_client_ids:
+            if client_id is None or client_id not in self._allowed_client_ids:
+                raise OAuthForbiddenError(
+                    code="insufficient_scope",
+                    message="Forbidden",
+                    principal=principal,
+                )
+
+        # Enforce exact scope / role membership (never substring or mutable identity claims).
+        granted = set(scopes) | set(roles)
+        if not self._required_scopes.issubset(granted):
+            raise OAuthForbiddenError(
+                code="insufficient_scope",
+                message="Forbidden",
+                principal=principal,
+            )
+
+        return principal

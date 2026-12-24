@@ -73,7 +73,8 @@ def test_signed_registry_only_and_exact_parity():
     ):
         assert embedded(destination) == read(source)
     assert "use-sigstore-attachments: true" in read("deploy/fcos/registries.d/netrecon-mcp.yaml")
-    assert "PLACEHOLDER TEST PUBLIC KEY" in read("deploy/cosign.pub")
+    assert "-----BEGIN PUBLIC KEY-----" in read("deploy/cosign.pub")
+    assert "PLACEHOLDER" not in read("deploy/cosign.pub")
 
 
 def test_stock_fcos_accounts_and_no_helpers():

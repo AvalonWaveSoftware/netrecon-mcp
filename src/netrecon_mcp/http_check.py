@@ -644,9 +644,9 @@ def run_http_check(
                 raise ValueError("Redirect limit")
             data["redirects_followed"] += 1
             current = next_url
-    except TargetValidationError:
-        result["error"] = {"code": "INVALID_INPUT", "message": "Invalid tool input"}
-    except (TargetDeniedError, TargetResolutionError):
+    except (TargetValidationError, TargetDeniedError, TargetResolutionError) as exc:
+        if _audit_info is not None:
+            _audit_info["decision"] = "error" if isinstance(exc, TargetResolutionError) else "deny"
         result["error"] = {
             "code": "TARGET_DENIED", "message": "Target is not permitted or could not be resolved"
         }

@@ -8,6 +8,7 @@ passwd:
     - name: admin
       groups:
         - wheel
+        - sudo
       ssh_authorized_keys:
         - "<SSH_PUBLIC_KEY>"
     - name: containers
@@ -80,7 +81,7 @@ storage:
           # Security notice (fail-closed):
           # - NO private key exists in this repository or in CI/CD secrets.
           # - Replace this file with the custodian-generated production Cosign ECDSA
-          #   public key before deploying /etc/containers/keys/netrecon-mcp-cosign.pub
+          #   public key before deploying /etc/pki/containers/netrecon-mcp-cosign.pub
           #   for Fedora CoreOS sigstoreSigned policy enforcement.
           -----BEGIN PUBLIC KEY-----
           PLACEHOLDER-TEST-PUBLIC-KEY-DO-NOT-USE-IN-PRODUCTION
@@ -97,7 +98,9 @@ storage:
           Conflicts=netrecon-mcp-host.service
           After=netrecon-mcp-host.service
           StartLimitIntervalSec=60s
-          StartLimitBurst=3
+          StartLimitBurst=10
+          ConditionPathExists=|/var/lib/containers/storage/secrets
+          ConditionPathExists=|/etc/systemd/system/netrecon-mcp.service.d/oauth.conf
 
           [Container]
           ContainerName=netrecon-mcp
@@ -133,6 +136,8 @@ storage:
           Environment=MCP_BIND_HOST=0.0.0.0
           Environment=MCP_BIND_PORT=8080
           Environment=MCP_ALLOWED_HOSTS=127.0.0.1:8080,localhost:8080
+          PodmanArgs=--env=MCP_ALLOWED_HOSTS
+          PodmanArgs=--env=MCP_TOKEN_FILE
 
           [Service]
           MemoryMax=256M

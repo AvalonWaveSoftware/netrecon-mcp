@@ -52,7 +52,7 @@ def test_valid_srpm_header_and_digest(inputs):
     with patch.object(verifier, "RPM_BIN", rpm), patch.object(
         verifier.subprocess, "run", side_effect=rpm_response()
     ):
-        result = verifier.verify_srpm_match(manifest, srpm_file=srpm)
+        result = verifier.verify_srpm_match(manifest, srpm_file=srpm, skip_signature=True)
     assert {key: result[key] for key in ("sourcepackage", "sourcerpm", "name", "epoch")} == {
         "sourcepackage": "1",
         "sourcerpm": "(none)",
@@ -80,7 +80,7 @@ def test_rejects_mismatched_srpm_header(inputs, header):
         patch.object(verifier.subprocess, "run", side_effect=rpm_response(header)),
         pytest.raises(ValueError),
     ):
-        verifier.verify_srpm_match(manifest, srpm_file=srpm)
+        verifier.verify_srpm_match(manifest, srpm_file=srpm, skip_signature=True)
 
 
 def test_rejects_corrupted_srpm_payload(inputs):
@@ -90,7 +90,7 @@ def test_rejects_corrupted_srpm_payload(inputs):
         patch.object(verifier.subprocess, "run", side_effect=rpm_response(digest_rc=1)),
         pytest.raises(ValueError),
     ):
-        verifier.verify_srpm_match(manifest, srpm_file=srpm)
+        verifier.verify_srpm_match(manifest, srpm_file=srpm, skip_signature=True)
 
 
 @pytest.mark.parametrize("missing", [True, False], ids=["missing", "not-executable"])
@@ -106,10 +106,10 @@ def test_unavailable_rpm_fails_closed(inputs, tmp_path, missing, capsys):
     licenses.write_text("Distribution notice.\n\nNEVRA\tLICENSE\nnmap-4:7.92-11.fc44.x86_64\tMIT\n")
     with patch.object(verifier, "RPM_BIN", rpm), patch.object(verifier.subprocess, "run") as run:
         with pytest.raises(RuntimeError):
-            verifier.verify_srpm_match(manifest, srpm_file=srpm)
+            verifier.verify_srpm_match(manifest, srpm_file=srpm, skip_signature=True)
         assert verifier.main([
             "--manifest", str(manifest), "--third-party", str(licenses),
-            "--notice", str(notice), "--srpm-file", str(srpm),
+            "--notice", str(notice), "--srpm-file", str(srpm), "--skip-srpm-signature",
         ]) != 0
     run.assert_not_called()
     assert "ERROR:" in capsys.readouterr().err
@@ -120,7 +120,7 @@ def test_rpm_commands_use_absolute_executable_and_option_terminators(inputs):
     with patch.object(verifier, "RPM_BIN", rpm), patch.object(
         verifier.subprocess, "run", side_effect=rpm_response()
     ) as run:
-        verifier.verify_srpm_match(manifest, srpm_file=srpm)
+        verifier.verify_srpm_match(manifest, srpm_file=srpm, skip_signature=True)
     commands = [call.args[0] for call in run.call_args_list]
     assert len(commands) == 2
     assert "-qp" in commands[0]
@@ -249,3 +249,32 @@ def test_pubkey_exemption_scoped_strictly_to_gpg_pubkey_pseudo_package(tmp_path)
         manifest.write_text(row + "\n")
         with pytest.raises(ValueError):
             verifier.extract_spdx_licenses_from_manifest(manifest)
+
+
+def test_fedora_srpm_signature_required_with_host_key(inputs, tmp_path):
+    """T-L-07 / SR-SUPPLY / V-SIGNATURE: NR-K-L5 verifies or rejects signatures."""
+    manifest, srpm, rpm = inputs
+    key_dir = tmp_path / 'keys'
+    key_dir.mkdir()
+    (key_dir / 'RPM-GPG-KEY-fedora-44-primary').write_text('fixture key')
+    def response(argv, **kwargs):
+        if '-qp' in argv:
+            output = f'1\t(none)\tnmap\t4\t{SRPM}'
+        elif '--checksig' in argv:
+            output = 'Header V4 RSA/SHA256 Signature, key ID 12345678: OK'
+        else:
+            output = 'OK'
+        return subprocess.CompletedProcess(argv, 0, output, '')
+    with patch.object(verifier, 'RPM_BIN', rpm), patch.object(verifier, 'FEDORA_KEY_DIR', key_dir), patch.object(verifier.subprocess, 'run', side_effect=response) as run:
+        result = verifier.verify_srpm_match(manifest, srpm_file=srpm)
+        assert result['signature_check'] == 'verified'
+        assert any('--import' in call.args[0] for call in run.call_args_list)
+        assert any('--checksig' in call.args[0] for call in run.call_args_list)
+        def unsigned(argv, **kwargs):
+            result = response(argv, **kwargs)
+            if '--checksig' in argv:
+                result.stdout = 'digests OK'
+            return result
+        run.side_effect = unsigned
+        with pytest.raises(ValueError, match='signature missing'):
+            verifier.verify_srpm_match(manifest, srpm_file=srpm)

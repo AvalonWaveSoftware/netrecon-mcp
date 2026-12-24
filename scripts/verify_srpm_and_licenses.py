@@ -32,6 +32,7 @@ MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024  # 16 MiB bound for manifest/license text
 MAX_SRPM_BYTES = 100 * 1024 * 1024  # 100 MiB bound for SRPM snapshot copies
 HASH_CHUNK_BYTES = 65536
 RPM_BIN = Path("/usr/bin/rpm")
+FEDORA_KEY_DIR = Path("/etc/pki/rpm-gpg")
 RPM_QUERY_TIMEOUT_SECONDS = 30
 
 # Strict allowlists for RPM NVR / SRPM filename components (Rule 1 / SI-10).
@@ -864,6 +865,7 @@ def verify_srpm_match(
     srpm_file: Path | None = None,
     image_nmap_srpm: str | None = None,
     manifest_rows: list[ManifestRow] | None = None,
+    skip_signature: bool = False,
 ) -> dict[str, str | bool]:
     """Verify nmap SRPM name, image RPM query, and SRPM file/header against rpm-manifest.txt."""
     manifest_path = Path(manifest_path)
@@ -932,6 +934,16 @@ def verify_srpm_match(
                  "%{NAME}-%{VERSION}-%{RELEASE}.src.rpm", "--", str(private_path)],
                 [str(RPM_BIN), "-K", "--nosignature", "--", str(private_path)],
             ]
+            keys = sorted(FEDORA_KEY_DIR.glob("RPM-GPG-KEY-fedora-*-primary"))
+            if keys and not skip_signature:
+                db_path = Path(temp_dir) / "rpmdb"
+                db_path.mkdir(mode=0o700)
+                for key in keys:
+                    commands.append([str(RPM_BIN), "--dbpath", str(db_path), "--import", str(key)])
+                commands.append([str(RPM_BIN), "--dbpath", str(db_path), "--checksig", "--verbose", "--", str(private_path)])
+                result["signature_check"] = "verified"
+            else:
+                result["signature_check"] = "explicitly skipped" if skip_signature else "unavailable: no Fedora primary key"
             outputs = []
             for cmd in commands:
                 try:
@@ -947,6 +959,10 @@ def verify_srpm_match(
                     raise ValueError(f"RPM verification failed for {srpm_path}: {detail}")
                 outputs.append(proc.stdout)
 
+            if keys and not skip_signature:
+                signature_output = outputs[-1]
+                if not re.search(r"(?im)^.*(?:RSA|DSA|ECDSA|EdDSA).*signature.*: OK\s*$", signature_output):
+                    raise ValueError(f"RPM signature missing or unverified for {srpm_path}")
             fields = outputs[0].strip().split("\t")
             expected_fields = ["1", "(none)", "nmap", expected_epoch, expected]
             if fields != expected_fields:
@@ -1000,6 +1016,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional local SRPM file to verify filename, SHA-256, and RPM header NEVRA",
     )
+    parser.add_argument("--skip-srpm-signature", action="store_true",
+                        help="Skip signature verification for offline or synthetic fixtures")
     parser.add_argument(
         "--image-nmap-srpm",
         type=str,
@@ -1042,6 +1060,7 @@ def main(argv: list[str] | None = None) -> int:
                 srpm_file=args.srpm_file,
                 image_nmap_srpm=args.image_nmap_srpm,
                 manifest_rows=manifest_rows,
+                skip_signature=args.skip_srpm_signature,
             )
         except (ValueError, OSError, RuntimeError) as exc:
             errors.append(str(exc))

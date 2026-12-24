@@ -6,7 +6,7 @@ Hardened, read-only network reconnaissance Model Context Protocol (MCP) server b
 
 Scanning requires authorization from the network owner.
 
-`netrecon-mcp` executes active network probes (`ping`, `nmap`, `tracepath`) and public registry/DNS queries (`dig`, `whois`). Operate this server **only** against domains, hosts, and IP ranges that you own or have explicit written authorization to assess. By default, private, loopback, link-local, CGNAT, ULA, multicast, broadcast, unspecified, and cloud metadata (`169.254.169.254`) addresses are denied.
+`netrecon-mcp` executes active network probes (`ping`, `nmap`, `tracepath`) and public registry/DNS queries (`dig`, `whois`). Operate this server **only** against domains, hosts, and IP ranges that you own or have explicit written authorization to assess. By default, non-self targets are allowed, including private, CGNAT and ULA addresses. Loopback, link-local, multicast, broadcast and unspecified addresses are blocked by fixed self-protection; set `MCP_ALLOWED_CIDRS` to restrict targets further.
 
 ## AI/LLM Client Indirect Prompt-Injection Notice
 
@@ -19,9 +19,10 @@ All five tools enforce strict JSON Schema input validation (`additionalPropertie
 | Tool | Purpose | Strict Bounds |
 | --- | --- | --- |
 | `ping` | ICMP echo reachability | Single validated IP or hostname (resolved once to numeric IP); fixed 4-packet count, numeric output (`-n`), strict timeout. |
-| `nmap_scan` | Unprivileged TCP connect port probe | Single validated IP or hostname (resolved once to numeric IP); `-sT -Pn -n`, 1–20 unique ports (`1..65535`); no scripts, OS detection, or file I/O. |
+| `nmap_scan` | Unprivileged TCP connect port probe | Single validated IP, hostname (resolved once to numeric IP), or bounded CIDR; `-sT -Pn -n`, 1–20 unique ports (`1..65535`); no scripts, OS detection, or file I/O. |
 | `dig_lookup` | DNS record lookup | Validated ASCII DNS name (`1..253` chars), including underscore DNS labels (e.g. `_dmarc.example.com`, `_sip._tcp.example.com`), while host-probing tools (`ping`, `nmap_scan`, `tracepath`) enforce strict RFC 1123 hostnames; allowlisted RR types only (`A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SOA`, `TXT`, `CAA`, `SRV`); no zone transfers (`AXFR`/`IXFR`). |
-| `whois_lookup` | Domain WHOIS lookup | Validated domain name (`>= 2` labels, non-IP); optional fixed server via `MCP_WHOIS_SERVER` only. |
+| `whois_lookup` | Domain WHOIS lookup | Validated domain name (`>= 2` labels, non-IP); optional initial server via `MCP_WHOIS_SERVER`; follows at most one validated referral. |
+| `http_check` | HTTP(S) response check | Validated URL with bounded redirects, target validation and pinned DNS resolution. |
 | `tracepath` | Path MTU / hop discovery | Single validated IP or hostname (resolved once to numeric IP); numeric output (`-n`), bounded hops (`-m 12`) and timeout. |
 
 Every tool returns a common structured object (`ok`, `tool`, `exit_code`, `stdout`, `stderr`, `truncated`, `untrusted_output`, `error`) where `untrusted_output` is always `true` and `error` uses the closed error-code set (`INVALID_INPUT`, `TARGET_DENIED`, `RESOLUTION_FAILED`, `CAPABILITY_UNAVAILABLE`, `BUSY`, `TIMEOUT`, `TOOL_FAILED`, `INTERNAL_ERROR`).
@@ -64,9 +65,9 @@ podman run -d --init --name netrecon-mcp \
   --memory-swap=256m \
   --cpus=1 \
   --user 10001:10001 \
-  --secret netrecon_token,type=mount,target=/etc/netrecon/token,mode=0400,uid=10001,gid=10001 \
+  --secret netrecon_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,mode=0400,uid=10001,gid=10001 \
   -p 127.0.0.1:8080:8080 \
-  -e MCP_TOKEN_FILE=/etc/netrecon/token \
+  -e MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token \
   -e MCP_TRANSPORT=streamable-http \
   -e MCP_BIND_HOST=0.0.0.0 \
   -e MCP_BIND_PORT=8080 \
@@ -80,24 +81,40 @@ To enable unprivileged `ping`, use `deploy/netrecon-mcp-host.container` with `Ne
 
 Use stock FCOS 45 with the Ignition produced from `deploy/fcos/netrecon-mcp.bu` by Butane. Before generating Ignition, replace `<SSH_PUBLIC_KEY>` with the administrator's public key, replace `<RELEASE_DIGEST>` in both the source Quadlet and its embedded copy with the reviewed release's 64 lowercase hexadecimal SHA-256 digest, and replace the embedded **TEST placeholder** public key with the approved release signing public key. Keep the embedded policy, registry configuration, key, and Quadlet in parity with their source files. No RPM layering, host helper scripts, updater, or proxy is bundled. Provision the Ignition at first boot; networking must reach GHCR and its sigstore attachments. The rootful Quadlet pulls the digest under the installed signature policy. The service cannot start in static bearer mode until the secret exists.
 
+Compile the edited Butane file to Ignition with Butane installed locally:
+
+```bash
+butane --strict --pretty deploy/fcos/netrecon-mcp.bu > netrecon-mcp.ign
+```
+
 After boot, create the rootful static secret in one command. Enter a high-entropy bearer token when prompted; input is hidden and passed via stdin without entering shell history:
 
 ```bash
 bash -c 'read -r -s -p "Bearer token: " token && printf "\n" >&2 && printf "%s" "$token" | sudo podman secret create netrecon_mcp_bearer_token -; status=$?; unset token; exit "$status"'
 ```
 
-Store the client credential in an approved secret manager. Start with `sudo systemctl start netrecon-mcp.service` after provisioning. The optional `deploy/netrecon-mcp-host.container` shares the host network and is mutually exclusive with the bridged unit.
+Store the client credential in an approved secret manager. Start with `sudo systemctl start netrecon-mcp.service` after provisioning. Check it with `sudo systemctl status netrecon-mcp.service`. The optional `deploy/netrecon-mcp-host.container` shares the host network and is mutually exclusive with the bridged unit.
 
 For redeploy, set `DIGEST` to the reviewed 64-character lowercase digest in the command below. It validates the digest, pulls under the host signature policy, updates the installed Quadlet, reloads systemd, and restarts the service. Use the **same command with the previous reviewed digest** for rollback. Ensure the prior signed image and its signature remain available, or are already present locally.
 
 ```bash
-DIGEST='<RELEASE_DIGEST>'; [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] && sudo podman pull "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST" && sudo sed -i "s|^Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:.*$|Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST|" /etc/containers/systemd/netrecon-mcp.container && sudo systemctl daemon-reload && sudo systemctl restart netrecon-mcp.service
+DIGEST='<RELEASE_DIGEST>'; [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] && sudo podman pull "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST" && sudo sed -i "s|^Image=ghcr\.io/avalonwavesoftware/netrecon-mcp@sha256:.*$|Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST|" /etc/containers/systemd/netrecon-mcp.container && sudo grep -Fxq "Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST" /etc/containers/systemd/netrecon-mcp.container && sudo systemctl daemon-reload && sudo systemctl reset-failed netrecon-mcp.service && sudo systemctl restart netrecon-mcp.service
 ```
 
-For OAuth, configure `/etc/systemd/system/netrecon-mcp.service.d/oauth.conf` with deployment-specific values, then run `sudo systemctl daemon-reload` and `sudo systemctl restart netrecon-mcp.service`. The Quadlet explicitly forwards these variables. Do not put a client secret in this file.
+For OAuth-only operation, remove the `Secret=` line from the installed Quadlet (otherwise Podman still requires the static secret), and create a service drop-in. The drop-in must be owned by root and mode `0600`. Do not put a client secret in it. Set `MCP_ALLOWED_HOSTS` for the public proxy host and set `MCP_TOKEN_FILE` to an empty value to disable static bearer authentication.
+
+```bash
+sudo mkdir -p /etc/systemd/system/netrecon-mcp.service.d
+sudo install -o root -g root -m 0600 /dev/null /etc/systemd/system/netrecon-mcp.service.d/oauth.conf
+sudoedit /etc/systemd/system/netrecon-mcp.service.d/oauth.conf
+```
+
+Add deployment-specific values:
 
 ```ini
 [Service]
+Environment="MCP_ALLOWED_HOSTS=mcp.example.com"
+Environment="MCP_TOKEN_FILE="
 Environment="MCP_OAUTH_ISSUERS=https://issuer.example"
 Environment="MCP_OAUTH_AUDIENCES=api://netrecon"
 Environment="MCP_OAUTH_REQUIRED_SCOPES=netrecon.read"
@@ -107,6 +124,8 @@ Environment="MCP_PUBLIC_ORIGIN=https://mcp.example.com"
 Environment="MCP_TRUSTED_PROXIES=<PROXY_CIDR>"
 Environment="MCP_ALLOWED_CIDRS=<AUTHORIZED_CIDR>"
 ```
+
+Then run `sudo systemctl daemon-reload`, `sudo systemctl reset-failed netrecon-mcp.service`, and `sudo systemctl restart netrecon-mcp.service`. Before either the secret store or `oauth.conf` exists, the service is skipped. Creating either provisioning path satisfies the first-boot condition.
 
 Read service and container logs with:
 
@@ -208,17 +227,24 @@ All configuration fails closed on startup (`ConfigError`) if any setting is malf
 | `MCP_TOKEN_FILE` | `/run/secrets/netrecon_token` | Path to mounted regular file containing the ASCII bearer token (`43..512` chars, no whitespace/control chars; symlinks and FIFOs rejected via `O_NOFOLLOW | O_NONBLOCK`). |
 | `MCP_ALLOWED_HOSTS` | `127.0.0.1:8080,localhost:8080` | Comma-separated exact `host[:port]` allowlist (lowercase, no wildcards `*`). |
 | `MCP_ALLOWED_ORIGINS` | *(empty)* | Comma-separated exact browser `Origin` allowlist (no wildcards `*`). Requests without an `Origin` header are allowed; unlisted origins receive `403`. |
-| `MCP_ALLOWED_CIDRS` | *(empty)* | Optional comma-separated IPv4/IPv6 CIDRs opted in for internal authorized testing. Never overrides hard denies for `169.254.169.254/32`, multicast, unspecified (`0.0.0.0`, `::`), or broadcast (`255.255.255.255/32`). |
+| `MCP_ALLOWED_CIDRS` | *(empty)* | Optional comma-separated IPv4/IPv6 CIDRs restricting target access; fixed self-protection always applies. |
+| `MCP_OAUTH_ISSUERS` | *(empty)* | Comma-separated trusted OAuth issuer URLs. |
+| `MCP_OAUTH_AUDIENCES` | *(empty)* | Comma-separated accepted OAuth audiences. |
+| `MCP_OAUTH_REQUIRED_SCOPES` | *(empty)* | Required OAuth scopes. |
+| `MCP_OAUTH_ALLOWED_TENANT_IDS` | *(empty)* | Optional accepted tenant IDs. |
+| `MCP_OAUTH_ALLOWED_CLIENT_IDS` | *(empty)* | Optional accepted client IDs. |
+| `MCP_PUBLIC_ORIGIN` | *(unset)* | External HTTPS origin used for OAuth metadata. |
+| `MCP_TRUSTED_PROXIES` | *(empty)* | Proxy CIDRs trusted to supply forwarded headers. |
 | `MCP_WHOIS_SERVER` | *(unset)* | Optional validated RFC 1123 hostname resolved and IP-pinned before passing to `whois -h`. |
 
-> **WHOIS Egress Operational Note**: When `MCP_WHOIS_SERVER` is configured, `netrecon-mcp` resolves the hostname once, validates all returned addresses against the SSRF allow/deny policy, and passes the pinned numeric IP to `whois -h`. When `MCP_WHOIS_SERVER` is unset, `whois` 5.6.6 performs default IANA/registry lookups over TCP/43; use host or container egress firewall rules to constrain outbound TCP/43 where required.
+> **WHOIS Egress Operational Note**: The initial server is selected from `MCP_WHOIS_SERVER`, a registry mapping, or IANA. The application follows at most one referral itself, resolving and validating every address and pinning a numeric IP for each `whois -h` invocation; automatic client referral chasing is disabled. Use host or container egress firewall rules to constrain outbound TCP/43 where required.
 
 ## Security Controls
 
 - **Supply Chain & Image Hardening**: Pinned Fedora 44 base digest, `gpgcheck=1`, `install_weak_deps=False`, zero PyPI downloads, zero compilers, root-owned read-only code (`0555`/`0444`), non-root UID/GID `10001` with `/sbin/nologin`, exec-form `ENTRYPOINT`, `PYTHONDONTWRITEBYTECODE=1`.
 - **Command & Argument Injection Defense**: Zero shell execution (`create_subprocess_exec`), sanitized minimal child environment (`PATH=/usr/bin:/bin`, `LC_ALL=C.UTF-8`), strict input schemas, leading-hyphen/metacharacter rejection, fixed argv templates.
 - **SSRF & DNS-Rebinding Defense**: Strict canonical IP parsing (rejecting octal/hex/zone IDs), IPv4-mapped/6to4/Teredo unwrapping, resolve-once IP pinning (all DNS answers checked; numeric IP passed to child), exact `Host` and `Origin` allowlists, no CORS wildcards.
-- **HTTP Transport Hardening**: Fail-closed token loading before bind, SHA-256 + `hmac.compare_digest` bearer auth, query-string token rejection, `POST /mcp`-only routing, `Content-Encoding` rejection (`415`), strict `Content-Type` (`415`) and `Accept` (`406`), 64 KiB body cap (`413`), 16 KiB header cap (`431`), JSON depth <= 16 and no batching (`400`), slow-body (`408`) and request (`504`) timeouts, concurrency/global/failed-auth rate limits (`429` + `Retry-After`), `Server` header stripping, and sanitized `500` responses with zero secret or traceback leakage.
+- **HTTP Transport Hardening**: Fail-closed token loading before bind, SHA-256 + `hmac.compare_digest` bearer auth, query-string token rejection, `POST /mcp` routing and OAuth protected-resource discovery at `GET /.well-known/oauth-protected-resource`, `Content-Encoding` rejection (`415`), strict `Content-Type` (`415`) and `Accept` (`406`), 64 KiB body cap (`413`), 16 KiB header cap (`431`), JSON depth <= 16 and no batching (`400`), slow-body (`408`) and request (`504`) timeouts, concurrency/global/failed-auth rate limits (`429` + `Retry-After`), `Server` header stripping, and sanitized `500` responses with zero secret or traceback leakage.
 - **Output & Resource Safety**: Bounded streaming stdout/stderr reads with truncation flags, ANSI/CSI/OSC/C0/C1/bidi-override stripping, UTF-8 replacement decoding, JSON logs to `stderr` only, process-group (`SIGTERM` -> `SIGKILL`) timeout reaping.
 
 ## Retirement & Removal
@@ -245,3 +271,5 @@ If deployed behind an HTTPS reverse proxy or Copilot Studio:
 `netrecon-mcp`, including its container image, cannot be shipped as a product or commercial product as is. It is for internal use only unless you purchase a commercial Nmap license (Nmap OEM, https://nmap.org/oem/) from the Nmap project. The container image bundles Fedora's `nmap` package, which carries the Nmap license (`LicenseRef-Nmap`) and does not permit this as is. The `BSD-3-Clause` license covers only `netrecon-mcp`'s own code.
 
 See /app/licenses/NMAP-LICENSE.txt for the bundled Nmap license text (LicenseRef-Nmap / Nmap Public Source License Version 0.93) and /app/licenses/SOURCE-POINTERS.txt for upstream source pointers.
+
+SRPM verification checks the signature against available Fedora primary GPG keys in an isolated RPM database. If no such key exists on the runner, the result reports signature verification unavailable; `--skip-srpm-signature` is an explicit opt-out for offline or synthetic fixtures.

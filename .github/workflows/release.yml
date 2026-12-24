@@ -240,7 +240,7 @@ jobs:
           test -s dist/image-rpm-manifest.txt
           diff -u rpm-manifest.txt dist/image-rpm-manifest.txt
 
-          KOJI_URL="$(IMAGE_NMAP_SRPM="${IMAGE_NMAP_SRPM}" /usr/bin/python3 -I -S - <<'PY'
+          mapfile -t SRPM_URLS < <(IMAGE_NMAP_SRPM="${IMAGE_NMAP_SRPM}" /usr/bin/python3 -I -S - <<'PY'
           import os
           import sys
           from pathlib import Path
@@ -254,19 +254,30 @@ jobs:
               raise SystemExit(
                   f"ERROR: Image nmap SRPM {image_srpm!r} does not match manifest SRPM {expected!r}"
               )
-          name, version, release = parse_srpm_nvr(image_srpm)
+          name, _version, _release = parse_srpm_nvr(image_srpm)
+          bucket = name[0].lower()
           print(
-              f"https://kojipkgs.fedoraproject.org/packages/{name}/{version}/{release}/src/{image_srpm}"
+              f"https://dl.fedoraproject.org/pub/fedora/linux/updates/44/Everything/source/tree/Packages/{bucket}/{image_srpm}"
+          )
+          print(
+              f"https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Everything/source/tree/Packages/{bucket}/{image_srpm}"
           )
           PY
-          )"
+          )
 
-          curl --fail --show-error --silent --location \
-            --proto '=https' --tlsv1.2 \
-            --max-redirs 5 \
-            --retry 3 --retry-delay 5 \
-            --output "dist/${IMAGE_NMAP_SRPM}" \
-            "${KOJI_URL}"
+          FETCHED=0
+          for SRPM_URL in "${SRPM_URLS[@]}"; do
+            if curl --fail --show-error --silent --location \
+              --proto '=https' --tlsv1.2 \
+              --max-redirs 5 \
+              --retry 3 --retry-delay 5 \
+              --output "dist/${IMAGE_NMAP_SRPM}" \
+              "${SRPM_URL}"; then
+              FETCHED=1
+              break
+            fi
+          done
+          test "${FETCHED}" -eq 1
 
           FEDORA_KEY="$(mktemp)"
           trap 'rm -f "${FEDORA_KEY}"' EXIT

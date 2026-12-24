@@ -18,7 +18,7 @@ from .targets import (
     validate_ip_literal,
 )
 
-DEFAULT_TOKEN_FILE = "/run/secrets/netrecon_token"
+DEFAULT_TOKEN_FILE = "/run/secrets/netrecon_mcp_bearer_token"
 DEFAULT_CONTAINER_TOKEN_FILE = "/run/secrets/netrecon_mcp_bearer_token"
 
 ENTRA_ISSUER_HOSTS: frozenset[str] = frozenset(

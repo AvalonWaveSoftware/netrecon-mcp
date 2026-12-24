@@ -93,8 +93,7 @@ RUN PURELIB="$(/usr/bin/python3 -I -c 'import sysconfig; print(sysconfig.get_pat
     && find /app -type d -exec chmod 0555 {} + \
     && find /app -type f -exec chmod 0444 {} +
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
+ENV MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token \
     MCP_TRANSPORT=streamable-http \
     MCP_BIND_HOST=127.0.0.1 \
     MCP_BIND_PORT=8080
@@ -107,4 +106,4 @@ EXPOSE 8080
 USER 10001:10001
 WORKDIR /app
 
-ENTRYPOINT ["/usr/bin/python3", "-I", "-m", "netrecon_mcp"]
+ENTRYPOINT ["/usr/bin/python3", "-I", "-u", "-B", "-m", "netrecon_mcp"]

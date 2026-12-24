@@ -1,6 +1,6 @@
 # netrecon-mcp
 
-Hardened, read-only network reconnaissance Model Context Protocol (MCP) server built on a digest-pinned Fedora 44 container using exclusively GPG-verified Fedora RPM packages (`python3-mcp`, `iputils`, `nmap`, `bind-utils`, `whois`).
+Hardened, read-only network reconnaissance Model Context Protocol (MCP) server built on a digest-pinned Fedora 44 container using exclusively GPG-verified Fedora RPM packages (`python3`, `python3-mcp`, `python3-cryptography`, `python3-jwt+crypto`, `python3-httpx`, `iputils`, `nmap`, `bind-utils`, `whois`).
 
 ## Authorized-Use Notice
 
@@ -25,7 +25,7 @@ All six tools enforce strict JSON Schema input validation (`additionalProperties
 | `http_check` | HTTP(S) response check | Validated URL with bounded redirects, target validation and pinned DNS resolution. |
 | `tracepath` | Path MTU / hop discovery | Single validated IP or hostname (resolved once to numeric IP); numeric output (`-n`), bounded hops (`-m 12`) and timeout. |
 
-Every tool returns a common structured object (`ok`, `tool`, `exit_code`, `stdout`, `stderr`, `truncated`, `untrusted_output`, `error`) where `untrusted_output` is always `true` and `error` uses the closed error-code set (`INVALID_INPUT`, `TARGET_DENIED`, `CAPABILITY_UNAVAILABLE`, `BUSY`, `TIMEOUT`, `TOOL_FAILED`, `INTERNAL_ERROR`).
+Every tool returns a common structured object (`ok`, `tool`, `exit_code`, `stdout`, `stderr`, `truncated`, `untrusted_output`, `error`) where `untrusted_output` is always `true` and `error` uses the closed schema error-code set (`INVALID_INPUT`, `TARGET_DENIED`, `RESOLUTION_FAILED`, `CAPABILITY_UNAVAILABLE`, `BUSY`, `TIMEOUT`, `TOOL_FAILED`, `INTERNAL_ERROR`); external client responses collapse DNS resolution failures to `TARGET_DENIED` (`NR-K-L7`).
 
 ### `ping` Capability Profile
 
@@ -48,7 +48,7 @@ Create a high-entropy bearer token (>= 43 URL-safe ASCII characters) stored as a
 
 ```bash
 python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' \
-  | podman secret create netrecon_token -
+  | podman secret create netrecon_mcp_bearer_token -
 ```
 
 Run the server bound strictly to host loopback (`127.0.0.1:8080`):
@@ -65,7 +65,7 @@ podman run -d --init --name netrecon-mcp \
   --memory-swap=256m \
   --cpus=1 \
   --user 10001:10001 \
-  --secret netrecon_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,mode=0400,uid=10001,gid=10001 \
+  --secret netrecon_mcp_bearer_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,mode=0400,uid=10001,gid=10001 \
   -p 127.0.0.1:8080:8080 \
   -e MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token \
   -e MCP_TRANSPORT=streamable-http \
@@ -79,7 +79,7 @@ To enable unprivileged `ping`, use `deploy/netrecon-mcp-host.container` with `Ne
 
 ### 3. Stock Fedora CoreOS 45 first boot
 
-Use stock FCOS 45 with the Ignition produced from `deploy/fcos/netrecon-mcp.bu` by Butane. Before generating Ignition, replace `<SSH_PUBLIC_KEY>` with the administrator's public key, replace `<RELEASE_DIGEST>` in both the source Quadlet and its embedded copy with the reviewed release's 64 lowercase hexadecimal SHA-256 digest, and replace the embedded **TEST placeholder** public key with the approved release signing public key. Keep the embedded policy, registry configuration, key, and Quadlet in parity with their source files. No RPM layering, host helper scripts, updater, or proxy is bundled. Provision the Ignition at first boot; networking must reach GHCR and its sigstore attachments. The rootful Quadlet pulls the digest under the installed signature policy. The service cannot start in static bearer mode until the secret exists.
+Use stock FCOS 45 with the Ignition produced from `deploy/fcos/netrecon-mcp.bu` by Butane. Before generating Ignition, replace `<SSH_PUBLIC_KEY>` with the administrator's public key, replace `<RELEASE_DIGEST>` in both the source Quadlet and its embedded copy with the reviewed release's 64 lowercase hexadecimal SHA-256 digest, and replace the embedded **TEST placeholder** public key with the approved release signing public key. Keep the embedded policy, registry configuration, key, and Quadlet in parity with their source files. No RPM layering, host helper scripts, updater, or proxy is bundled. Provision the Ignition at first boot; networking must reach GHCR and its sigstore attachments. The rootful Quadlet pulls the digest under the installed signature policy. The service cannot start in static bearer mode until the secret and its Quadlet drop-in exist.
 
 Compile the edited Butane file to Ignition with Butane installed locally:
 
@@ -87,13 +87,13 @@ Compile the edited Butane file to Ignition with Butane installed locally:
 butane --strict --pretty deploy/fcos/netrecon-mcp.bu > netrecon-mcp.ign
 ```
 
-After boot, create the rootful static secret in one command. Enter a high-entropy bearer token when prompted; input is hidden and passed via stdin without entering shell history:
+After boot, create the rootful static secret (reusing it if it already exists), install `/etc/containers/systemd/netrecon-mcp.container.d/10-static-token.conf` (`root:root 0600`), reload systemd, and start the service in one command. When creating a new secret, enter a high-entropy bearer token when prompted; input is hidden and passed via stdin without entering shell history:
 
 ```bash
-bash -c 'read -r -s -p "Bearer token: " token && printf "\n" >&2 && printf "%s" "$token" | sudo podman secret create netrecon_mcp_bearer_token -; status=$?; unset token; exit "$status"'
+bash -c '{ sudo podman secret exists netrecon_mcp_bearer_token || (read -r -s -p "Bearer token: " token && printf "\n" >&2 && printf "%s" "$token" | sudo podman secret create netrecon_mcp_bearer_token -); } && sudo install -d -o root -g root -m 0755 /etc/containers/systemd/netrecon-mcp.container.d && sudo install -o root -g root -m 0600 /dev/null /etc/containers/systemd/netrecon-mcp.container.d/10-static-token.conf && printf "%s\n" "[Container]" "Secret=netrecon_mcp_bearer_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,uid=10001,gid=10001,mode=0400" | sudo tee /etc/containers/systemd/netrecon-mcp.container.d/10-static-token.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl start netrecon-mcp.service'
 ```
 
-Store the client credential in an approved secret manager. Start with `sudo systemctl start netrecon-mcp.service` after provisioning. Check it with `sudo systemctl status netrecon-mcp.service`. The optional `deploy/netrecon-mcp-host.container` shares the host network and is mutually exclusive with the bridged unit.
+Store the client credential in an approved secret manager. Check the service with `sudo systemctl status netrecon-mcp.service`. The optional `deploy/netrecon-mcp-host.container` shares the host network and is mutually exclusive with the bridged unit (for host-network static bearer mode, place `10-static-token.conf` in `/etc/containers/systemd/netrecon-mcp-host.container.d/`).
 
 For redeploy, set `DIGEST` to the reviewed 64-character lowercase digest in the command below. It validates the digest, uses the locally cached image if present or pulls under the host signature policy, updates the installed Quadlet, reloads systemd, and restarts the service. Use the **same command with the previous reviewed digest** for rollback. Ensure the prior signed image is cached locally or that it and its signature remain available for a pull.
 
@@ -101,7 +101,7 @@ For redeploy, set `DIGEST` to the reviewed 64-character lowercase digest in the 
 DIGEST='<RELEASE_DIGEST>'; [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] && OLD_IMG="ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST" && { sudo podman image exists "$OLD_IMG" || sudo podman pull "$OLD_IMG"; } && sudo sed -i "s|^Image=ghcr\.io/avalonwavesoftware/netrecon-mcp@sha256:.*$|Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST|" /etc/containers/systemd/netrecon-mcp.container && sudo grep -Fxq "Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST" /etc/containers/systemd/netrecon-mcp.container && sudo systemctl daemon-reload && sudo systemctl reset-failed netrecon-mcp.service && sudo systemctl restart netrecon-mcp.service
 ```
 
-For OAuth-only operation, remove the `Secret=` line from the installed Quadlet (otherwise Podman still requires the static secret), and create a service drop-in. The drop-in must be owned by root and mode `0600`. Do not put a client secret in it. Set `MCP_ALLOWED_HOSTS` for the public proxy host and set `MCP_TOKEN_FILE` to an empty value to disable static bearer authentication.
+For OAuth-only operation, no edits to the base Quadlet are required; create a service drop-in owned by root and mode `0600`. Do not put a client secret in it. Set `MCP_ALLOWED_HOSTS` for the public proxy host and set `MCP_TOKEN_FILE` to an empty value to disable static bearer authentication. If migrating an existing static-Bearer deployment to OAuth-only, remove `/etc/containers/systemd/netrecon-mcp.container.d/10-static-token.conf` before running `sudo systemctl daemon-reload` so Podman no longer requires the static secret.
 
 ```bash
 sudo mkdir -p /etc/systemd/system/netrecon-mcp.service.d
@@ -125,7 +125,7 @@ Environment="MCP_TRUSTED_PROXIES=<PROXY_CIDR>"
 Environment="MCP_ALLOWED_CIDRS=<AUTHORIZED_CIDR>"
 ```
 
-Then run `sudo systemctl daemon-reload`, `sudo systemctl reset-failed netrecon-mcp.service`, and `sudo systemctl restart netrecon-mcp.service`. Before either the secret store or `oauth.conf` exists, the service is skipped. Creating either provisioning path satisfies the first-boot condition.
+Then run `sudo systemctl daemon-reload`, `sudo systemctl reset-failed netrecon-mcp.service`, and `sudo systemctl restart netrecon-mcp.service`. Before either `10-static-token.conf` or `oauth.conf` exists, the service is skipped. Creating either drop-in satisfies the first-boot condition.
 
 Read service and container logs with:
 
@@ -224,7 +224,7 @@ All configuration fails closed on startup (`ConfigError`) if any setting is malf
 | `MCP_TRANSPORT` | `streamable-http` | Transport mode: `streamable-http` or `stdio`. |
 | `MCP_BIND_HOST` | `127.0.0.1` (fail-closed image default; bridged Quadlet sets `0.0.0.0`) | Bind address for Streamable HTTP (`127.0.0.1`, `0.0.0.0`, or an explicit IPv4/IPv6 LAN IP such as `192.168.1.10` or `fd00::10`). Rejects brackets, zone IDs, CIDRs, wildcards, whitespace, and `host:port`. |
 | `MCP_BIND_PORT` | `8080` | Bind port (`1..65535`). |
-| `MCP_TOKEN_FILE` | `/run/secrets/netrecon_token` | Path to mounted regular file containing the ASCII bearer token (`43..512` chars, no whitespace/control chars; symlinks and FIFOs rejected via `O_NOFOLLOW | O_NONBLOCK`). |
+| `MCP_TOKEN_FILE` | `/run/secrets/netrecon_mcp_bearer_token` | Path to mounted regular file containing the ASCII bearer token (`43..512` chars, no whitespace/control chars; symlinks and FIFOs rejected via `O_NOFOLLOW | O_NONBLOCK`). |
 | `MCP_ALLOWED_HOSTS` | `127.0.0.1:8080,localhost:8080` | Comma-separated exact `host[:port]` allowlist (lowercase, no wildcards `*`). |
 | `MCP_ALLOWED_ORIGINS` | *(empty)* | Comma-separated exact browser `Origin` allowlist (no wildcards `*`). Requests without an `Origin` header are allowed; unlisted origins receive `403`. |
 | `MCP_ALLOWED_CIDRS` | *(empty)* | Optional comma-separated IPv4/IPv6 CIDRs restricting target access; fixed self-protection always applies. |
@@ -256,7 +256,7 @@ When retiring the deployment, remove running containers, secrets, images, and an
 podman rm -f netrecon-mcp
 
 # 2. Remove the bearer token secret
-podman secret rm netrecon_token
+podman secret rm netrecon_mcp_bearer_token
 
 # 3. Remove the container image
 podman rmi localhost/netrecon-mcp:0.1.0

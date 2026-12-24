@@ -6,16 +6,20 @@ import hashlib
 import ipaddress
 import os
 import secrets
+import stat
 from pathlib import Path
 
 import pytest
 
+from netrecon_mcp import config as config_mod
 from netrecon_mcp.config import (
+    DEFAULT_CONTAINER_TOKEN_FILE,
     Config,
     ConfigError,
     _authority,
     load_bearer_token_digest,
     load_config,
+    load_optional_bearer_token_digest,
 )
 
 
@@ -481,3 +485,108 @@ def test_load_config_rejects_uppercase_scheme_and_malformed_origins(
     """M-04: MCP_ALLOWED_ORIGINS requires lowercase http:// or https:// and strict authority."""
     with pytest.raises(ConfigError):
         load_config({"MCP_ALLOWED_ORIGINS": bad_origin})
+
+
+def test_qa_k_m3_nr_k_m9_load_optional_bearer_token_digest_oauth_only_and_fail_closed(
+    tmp_path: Path,
+    ephemeral_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-K-M3 / NR-K-M9 / T-OAuth-OnlyStartup / SR-AUTH-01 / V-14, V-15: OAuth-only mode works without static secret while non-OAuth and custom paths fail closed."""
+    oauth_env = {
+        "MCP_OAUTH_ISSUERS": "https://idp.example.com/realms/main",
+        "MCP_OAUTH_AUDIENCES": "https://mcp.example.com/mcp",
+        "MCP_OAUTH_REQUIRED_SCOPES": "netrecon.execute",
+        "MCP_PUBLIC_ORIGIN": "https://mcp.example.com",
+    }
+
+    # 1. OAuth configured + MCP_TOKEN_FILE unset -> OAuth-only (None)
+    cfg_unset = load_config(oauth_env)
+    assert cfg_unset.token_file is None
+    assert cfg_unset.static_token is None
+    assert load_optional_bearer_token_digest(cfg_unset) is None
+
+    # 2. OAuth configured + MCP_TOKEN_FILE="" -> OAuth-only (None)
+    cfg_empty = load_config({**oauth_env, "MCP_TOKEN_FILE": ""})
+    assert cfg_empty.token_file is None
+    assert load_optional_bearer_token_digest(cfg_empty) is None
+
+    # 3. OAuth configured + default container token file missing -> OAuth-only (None)
+    fake_default = tmp_path / "netrecon_mcp_bearer_token"
+    monkeypatch.setattr(config_mod, "DEFAULT_CONTAINER_TOKEN_FILE", str(fake_default))
+    cfg_default_missing = load_config({**oauth_env, "MCP_TOKEN_FILE": str(fake_default)})
+    assert load_optional_bearer_token_digest(cfg_default_missing) is None
+
+    # 4. OAuth configured + default container token file is 0-byte root:root mode 0444 placeholder -> OAuth-only (None)
+    fake_default.write_bytes(b"")
+    os.chmod(fake_default, 0o444)
+    placeholder_ino = fake_default.stat().st_ino
+    real_fstat = os.fstat
+
+    def fake_placeholder_fstat(fd: int) -> os.stat_result:
+        st = real_fstat(fd)
+        if st.st_ino != placeholder_ino:
+            return st
+        return os.stat_result(
+            (
+                stat.S_IFREG | 0o444,
+                st.st_ino,
+                st.st_dev,
+                st.st_nlink,
+                0,
+                0,
+                0,
+                st.st_atime,
+                st.st_mtime,
+                st.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(os, "fstat", fake_placeholder_fstat)
+    assert load_optional_bearer_token_digest(cfg_default_missing) is None
+
+    # 5. OAuth NOT configured + default container token file is 0-byte placeholder -> MUST fail closed!
+    cfg_no_oauth_placeholder = load_config({"MCP_TOKEN_FILE": str(fake_default)})
+    with pytest.raises(ConfigError):
+        load_optional_bearer_token_digest(cfg_no_oauth_placeholder)
+
+    # Restore real fstat for remaining checks.
+    monkeypatch.setattr(os, "fstat", real_fstat)
+
+    # 6. OAuth configured + explicit custom missing path -> MUST fail closed!
+    custom_missing = tmp_path / "custom_secret_missing"
+    cfg_custom = load_config({**oauth_env, "MCP_TOKEN_FILE": str(custom_missing)})
+    with pytest.raises(ConfigError):
+        load_optional_bearer_token_digest(cfg_custom)
+
+    # 7. OAuth configured + default container token file populated with valid secret -> dual mode digest!
+    os.chmod(fake_default, 0o600)
+    fake_default.write_text(ephemeral_token, encoding="ascii")
+    os.chmod(fake_default, 0o400)
+    expected_digest = hashlib.sha256(ephemeral_token.encode("ascii")).digest()
+    assert load_optional_bearer_token_digest(cfg_default_missing) == expected_digest
+    assert DEFAULT_CONTAINER_TOKEN_FILE == "/run/secrets/netrecon_mcp_bearer_token"
+
+
+def test_qa_k_m3_nr_k_m9_mcp_allowed_hosts_configurable_via_env() -> None:
+    """QA-K-M3 / NR-K-M9 / T-AllowedHosts / SR-NET-02 / V-17: MCP_ALLOWED_HOSTS cleanly configures custom and loopback hosts."""
+    cfg = load_config(
+        {
+            "MCP_ALLOWED_HOSTS": "MCP.Corp.Example, mcp.corp.example:443, 127.0.0.1:8080, [::1]:8080",
+            "MCP_OAUTH_ISSUERS": "https://idp.example.com/realms/main",
+            "MCP_OAUTH_AUDIENCES": "https://mcp.corp.example/mcp",
+            "MCP_OAUTH_REQUIRED_SCOPES": "netrecon.execute",
+            "MCP_PUBLIC_ORIGIN": "https://mcp.corp.example",
+        }
+    )
+    assert cfg.allowed_hosts == (
+        "mcp.corp.example",
+        "mcp.corp.example:443",
+        "127.0.0.1:8080",
+        "[::1]:8080",
+    )
+
+    with pytest.raises(ConfigError):
+        load_config({"MCP_ALLOWED_HOSTS": ""})
+    with pytest.raises(ConfigError):
+        load_config({"MCP_ALLOWED_HOSTS": "MCP.Corp.Example,mcp.corp.example"})

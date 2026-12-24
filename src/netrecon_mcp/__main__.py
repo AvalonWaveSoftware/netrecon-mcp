@@ -2,18 +2,14 @@
 import asyncio
 import sys
 
-from .config import ConfigError, load_bearer_token_digest, load_config
+from .config import ConfigError, load_config, load_optional_bearer_token_digest
 from .sanitize import log_event
 
 
 def main() -> None:
     try:
         config = load_config()
-        digest = (
-            load_bearer_token_digest(config.token_file)
-            if config.transport == "streamable-http" and config.token_file is not None
-            else None
-        )
+        digest = load_optional_bearer_token_digest(config)
     except ConfigError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1) from None

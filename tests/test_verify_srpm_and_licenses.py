@@ -278,3 +278,29 @@ def test_fedora_srpm_signature_required_with_host_key(inputs, tmp_path):
         run.side_effect = unsigned
         with pytest.raises(ValueError, match='signature missing'):
             verifier.verify_srpm_match(manifest, srpm_file=srpm)
+
+
+def test_missing_fedora_primary_key_fails_closed_by_default(inputs, tmp_path, capsys):
+    """NR-K-L5 / V-SIGNATURE: Missing trust anchors fail the helper and CLI."""
+    manifest, srpm, rpm = inputs
+    key_dir = tmp_path / "empty-keys"
+    key_dir.mkdir()
+    notice = tmp_path / "NOTICE"
+    notice.write_text("Distribution notice.\n")
+    licenses = tmp_path / "THIRD-PARTY-LICENSES"
+    licenses.write_text("Distribution notice.\n\nNEVRA\tLICENSE\nnmap-4:7.92-11.fc44.x86_64\tMIT\n")
+    with (
+        patch.object(verifier, "RPM_BIN", rpm),
+        patch.object(verifier, "FEDORA_KEY_DIR", key_dir),
+        patch.object(verifier.subprocess, "run") as run,
+    ):
+        with pytest.raises(ValueError, match="No trusted Fedora primary GPG key"):
+            verifier.verify_srpm_match(manifest, srpm_file=srpm)
+        assert verifier.main([
+            "--manifest", str(manifest), "--third-party", str(licenses),
+            "--notice", str(notice), "--srpm-file", str(srpm),
+        ]) != 0
+        run.assert_not_called()
+    captured = capsys.readouterr()
+    assert "No trusted Fedora primary GPG key" in captured.err
+    assert '"status": "ok"' not in captured.out

@@ -6,7 +6,7 @@ Before=netrecon-mcp.service
 StartLimitIntervalSec=60s
 StartLimitBurst=10
 ConditionPathExists=|/var/lib/containers/storage/secrets
-ConditionPathExists=|/etc/systemd/system/netrecon-mcp.service.d/oauth.conf
+ConditionPathExists=|/etc/systemd/system/netrecon-mcp-host.service.d/oauth.conf
 
 [Container]
 ContainerName=netrecon-mcp

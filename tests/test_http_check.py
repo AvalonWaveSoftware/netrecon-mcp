@@ -883,7 +883,7 @@ def test_http_check_rejects_dns_rebind_on_redirect_hop() -> None:
 def test_http_check_dns_answer_cap_and_mixed_answer_rejection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """V-58: Reject >32 DNS answers and reject any mixed allowed+denied answer set."""
+    """V-58 / NR-K-L7: Reject >32 DNS answers and reject any mixed allowed+denied answer set."""
     resp = b"HTTP/1.1 200 OK\r\n\r\n"
     with _LocalTestServer(_send_bytes(resp)) as srv:
         # Exactly 32 answers succeeds.

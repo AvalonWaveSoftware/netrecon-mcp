@@ -52,9 +52,9 @@ def test_srpm_snapshot_survives_original_replacement_and_is_cleaned(tmp_path, fa
     with patch.object(verifier, "RPM_BIN", rpm), patch.object(verifier.subprocess, "run", side_effect=run):
         if fail:
             with pytest.raises(ValueError):
-                verifier.verify_srpm_match(manifest, srpm_file=source)
+                verifier.verify_srpm_match(manifest, srpm_file=source, skip_signature=True)
         else:
-            result = verifier.verify_srpm_match(manifest, srpm_file=source)
+            result = verifier.verify_srpm_match(manifest, srpm_file=source, skip_signature=True)
             assert result["srpm_sha256"] == hashlib.sha256(original).hexdigest()
     assert len(paths) == 2 and paths[0] == paths[1]
     assert not paths[0].parent.exists()

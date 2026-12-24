@@ -32,7 +32,8 @@ def test_deployment_mount_and_boot_contract():
         text = (ROOT / 'deploy' / unit).read_text()
         assert 'StartLimitBurst=10' in text
         assert 'ConditionPathExists=|/var/lib/containers/storage/secrets' in text
-        assert 'ConditionPathExists=|/etc/systemd/system/netrecon-mcp.service.d/oauth.conf' in text
+        service = unit.removesuffix('.container')
+        assert f'ConditionPathExists=|/etc/systemd/system/{service}.service.d/oauth.conf' in text
 
 
 def test_configuration_and_documentation():

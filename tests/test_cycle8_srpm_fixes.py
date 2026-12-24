@@ -81,6 +81,7 @@ def test_main_parses_rpm_manifest_exactly_once(compliance_bundle, capsys):
                 str(notice),
                 "--srpm-file",
                 str(srpm),
+                "--skip-srpm-signature",
                 "--image-nmap-srpm",
                 SRPM,
             ]
@@ -142,14 +143,14 @@ def test_helpers_use_preparsed_rows_and_preserve_default_parsing(compliance_bund
             == []
         )
         result = verifier.verify_srpm_match(
-            manifest, srpm_file=srpm, image_nmap_srpm=SRPM, manifest_rows=rows
+            manifest, srpm_file=srpm, image_nmap_srpm=SRPM, skip_signature=True, manifest_rows=rows
         )
         assert result["digest_check_ok"] is True
         parse_spy.assert_not_called()
 
         # Backward compatibility: omitting manifest_rows parses manifest_path.
         assert verifier.verify_third_party_licenses(manifest, third_party, notice) == []
-        verifier.verify_srpm_match(manifest, srpm_file=srpm, image_nmap_srpm=SRPM)
+        verifier.verify_srpm_match(manifest, srpm_file=srpm, image_nmap_srpm=SRPM, skip_signature=True)
         assert parse_spy.call_count == 2
 
 

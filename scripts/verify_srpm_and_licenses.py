@@ -935,7 +935,9 @@ def verify_srpm_match(
                 [str(RPM_BIN), "-K", "--nosignature", "--", str(private_path)],
             ]
             keys = sorted(FEDORA_KEY_DIR.glob("RPM-GPG-KEY-fedora-*-primary"))
-            if keys and not skip_signature:
+            if not skip_signature and not keys:
+                raise ValueError("No trusted Fedora primary GPG key found; SRPM signature verification required")
+            if not skip_signature:
                 db_path = Path(temp_dir) / "rpmdb"
                 db_path.mkdir(mode=0o700)
                 for key in keys:
@@ -943,7 +945,7 @@ def verify_srpm_match(
                 commands.append([str(RPM_BIN), "--dbpath", str(db_path), "--checksig", "--verbose", "--", str(private_path)])
                 result["signature_check"] = "verified"
             else:
-                result["signature_check"] = "explicitly skipped" if skip_signature else "unavailable: no Fedora primary key"
+                result["signature_check"] = "explicitly skipped"
             outputs = []
             for cmd in commands:
                 try:

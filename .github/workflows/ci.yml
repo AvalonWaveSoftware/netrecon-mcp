@@ -159,6 +159,8 @@ jobs:
           podman run --rm --entrypoint /bin/sh localhost/netrecon-mcp:ci -eu -c '
             test "$(id -u)" = "10001"
             test "$(id -g)" = "10001"
+            test "$(stat -c "%u:%g:%a" /run/secrets)" = "0:0:555"
+            test "$(stat -c "%u:%g:%a:%s" /run/secrets/netrecon_mcp_bearer_token)" = "0:0:444:0"
 
             for f in \
               /app/LICENSE \

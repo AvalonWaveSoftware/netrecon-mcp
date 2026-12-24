@@ -708,9 +708,9 @@ def test_http_check_redirect_egress_gate_blocks_self_protected_targets(
 
     with _RedirectServer(redirect_location) as srv:
 
-        def routed_connect(ip: str, port: int, deadline: float) -> socket.socket:
+        def routed_connect(ip: str, port: int, deadline: float, cancel_event: Any = None) -> socket.socket:
             if ip == test_ip and port == srv.port:
-                return orig_connect("127.0.0.1", port, deadline)
+                return orig_connect("127.0.0.1", port, deadline, cancel_event)
             raise AssertionError(f"Unexpected connection attempt to {ip}:{port}")
 
         monkeypatch.setattr(http_check, "_connect", routed_connect)
@@ -1092,7 +1092,7 @@ def test_nr_k_m4_http_audit_redacts_url_and_attributes_denied_hop(
         def close(self) -> None:
             pass
 
-    def connect(ip: str, port: int, deadline: float) -> RedirectSocket:
+    def connect(ip: str, port: int, deadline: float, cancel_event: Any = None) -> RedirectSocket:
         assert ip == "198.51.100.10"
         return RedirectSocket()
 

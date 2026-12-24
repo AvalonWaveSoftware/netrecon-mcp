@@ -169,6 +169,8 @@ jobs:
           podman run --rm --entrypoint /bin/sh "localhost/netrecon-mcp:${VERSION}" -eu -c '
             test "$(id -u)" = "10001"
             test "$(id -g)" = "10001"
+            test "$(stat -c "%u:%g:%a" /run/secrets)" = "0:0:555"
+            test "$(stat -c "%u:%g:%a:%s" /run/secrets/netrecon_mcp_bearer_token)" = "0:0:444:0"
             for f in \
               /app/LICENSE \
               /app/licenses/NOTICE \
@@ -264,7 +266,12 @@ jobs:
             --output "dist/${IMAGE_NMAP_SRPM}" \
             "${KOJI_URL}"
 
+          FEDORA_KEY="$(mktemp)"
+          trap 'rm -f "${FEDORA_KEY}"' EXIT
+          podman run --rm --entrypoint /usr/bin/cat "localhost/netrecon-mcp:${VERSION}" \
+            /etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-44-primary > "${FEDORA_KEY}"
           /usr/bin/python3 -I -S scripts/verify_srpm_and_licenses.py \
+            --gpg-key "${FEDORA_KEY}" \
             --manifest dist/image-rpm-manifest.txt \
             --third-party THIRD-PARTY-LICENSES \
             --notice NOTICE \

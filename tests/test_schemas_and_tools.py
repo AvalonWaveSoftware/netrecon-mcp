@@ -438,6 +438,7 @@ def test_execute_tool_maps_timeout_and_busy_errors() -> None:
             cfg,
             limiter,
             runner=timeout_runner,
+            dig_server="1.1.1.1",
         )
     )
     assert timed_out["ok"] is False
@@ -452,6 +453,7 @@ def test_execute_tool_maps_timeout_and_busy_errors() -> None:
                 cfg,
                 limiter,
                 runner=timeout_runner,
+                dig_server="1.1.1.1",
             )
 
     busy_res = asyncio.run(run_busy_case())
@@ -492,7 +494,14 @@ def test_execute_tool_logs_security_events_without_raw_output(
         return CommandResult(exit_code=0, stdout=sample_stdout, stderr=sample_stderr, truncated=False)
 
     asyncio.run(
-        execute_tool("dig_lookup", _valid_args("dig_lookup"), cfg, limiter, runner=ok_runner)
+        execute_tool(
+            "dig_lookup",
+            _valid_args("dig_lookup"),
+            cfg,
+            limiter,
+            runner=ok_runner,
+            dig_server="1.1.1.1",
+        )
     )
     asyncio.run(
         execute_tool("ping", _valid_args("ping", "127.0.0.1"), cfg, limiter, runner=ok_runner)
@@ -507,7 +516,7 @@ def test_execute_tool_logs_security_events_without_raw_output(
     assert sample_stderr not in captured.err
     events = [json.loads(line) for line in captured.err.splitlines() if line.strip()]
     assert [ev["event"] for ev in events] == ["tool_executed", "tool_denied", "tool_failed"]
-    assert events[0]["tool"] == "dig_lookup" and events[0]["ok"] == "True"
+    assert events[0]["tool"] == "dig_lookup" and events[0]["decision"] == "allow"
     assert events[1]["error_code"] == "TARGET_DENIED"
     assert events[2]["error_code"] == "INVALID_INPUT"
 
@@ -682,6 +691,7 @@ def test_dig_lookup_accepts_underscore_labels_while_host_probes_reject(
             cfg,
             limiter,
             runner=spy_runner,
+            dig_server="1.1.1.1",
         )
     )
     assert dig_res["ok"] is True

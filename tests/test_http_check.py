@@ -41,7 +41,25 @@ from netrecon_mcp.schemas import (
 from netrecon_mcp.targets import TargetValidationError
 from netrecon_mcp.tools import execute_tool
 
-LOOPBACK_ALLOWED = load_config({"MCP_ALLOWED_CIDRS": "127.0.0.1/32"}).allowed_cidrs
+TEST_SERVER_IP = "198.51.100.1"
+TEST_SERVER_ALLOWED = load_config({"MCP_ALLOWED_CIDRS": f"{TEST_SERVER_IP}/32"}).allowed_cidrs
+_TEST_SERVER_PORTS: set[int] = set()
+_TEST_SERVER_PORTS_LOCK = threading.Lock()
+
+
+@pytest.fixture(autouse=True)
+def _route_test_server_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route TEST_SERVER_IP connections for active ephemeral local servers to 127.0.0.1 after egress validation."""
+    orig_connect = http_check._connect
+
+    def _routed_connect(ip: str, port: int, deadline: float) -> socket.socket:
+        with _TEST_SERVER_PORTS_LOCK:
+            is_local_test = ip == TEST_SERVER_IP and port in _TEST_SERVER_PORTS
+        if is_local_test:
+            return orig_connect("127.0.0.1", port, deadline)
+        return orig_connect(ip, port, deadline)
+
+    monkeypatch.setattr(http_check, "_connect", _routed_connect)
 
 BROAD_ALLOWED_CIDRS = (
     ipaddress.ip_network("0.0.0.0/0"),
@@ -117,6 +135,8 @@ class _LocalTestServer:
         sock.listen(16)
         sock.settimeout(0.05)
         self.port = int(sock.getsockname()[1])
+        with _TEST_SERVER_PORTS_LOCK:
+            _TEST_SERVER_PORTS.add(self.port)
         self._sock = sock
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
@@ -124,6 +144,8 @@ class _LocalTestServer:
 
     def __exit__(self, *exc: Any) -> None:
         self._stop.set()
+        with _TEST_SERVER_PORTS_LOCK:
+            _TEST_SERVER_PORTS.discard(self.port)
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -648,14 +670,14 @@ def test_http_check_accepts_ascii_alabel_and_canonical_bracketed_ipv6() -> None:
     assert v6_origin == "/status"
     assert v6_base == "http://[2606:2800:220:1:248:1893:25c8:1946]/status"
 
-    # End-to-end local check with ASCII A-label host pinned to 127.0.0.1.
+    # End-to-end local check with ASCII A-label host pinned to TEST_SERVER_IP.
     resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"
     with _LocalTestServer(_send_bytes(resp)) as srv:
         res = run_http_check(
             "http://xn--bcher-kva.example/alabel",
             "GET",
-            allowed_cidrs=LOOPBACK_ALLOWED,
-            resolver=lambda name: ["127.0.0.1"] if name == "xn--bcher-kva.example" else [],
+            allowed_cidrs=TEST_SERVER_ALLOWED,
+            resolver=lambda name: [TEST_SERVER_IP] if name == "xn--bcher-kva.example" else [],
             _port_override=srv.port,
         )
         _assert_http_check_envelope_shape(res)
@@ -734,10 +756,8 @@ def test_http_check_hard_denies_ssrf_targets_even_with_broad_allowed_cidrs(
     "target_ip",
     [
         "127.0.0.1",
-        "10.0.0.1",
-        "192.168.1.1",
+        "::1",
         "::ffff:127.0.0.1",
-        "::ffff:10.0.0.1",
         "64:ff9b::127.0.0.1",
         "2002:7f00:0001::1",  # 6to4 -> 127.0.0.1
         "2001:0000:0000:0000:0000:ffff:80ff:fffe",  # Teredo -> 127.0.0.1
@@ -746,13 +766,17 @@ def test_http_check_hard_denies_ssrf_targets_even_with_broad_allowed_cidrs(
 def test_http_check_denies_loopback_and_embedded_private_ips_under_default_and_v6_broad_cidrs(
     monkeypatch: pytest.MonkeyPatch, target_ip: str
 ) -> None:
-    """V-57 / CWE-918: IPv4-mapped, NAT64, 6to4, and Teredo loopback/private denied even with ::/0."""
+    """V-57 / SR-79: Loopback and IPv6-embedded loopback denied under default, ::/0, and broad allowed_cidrs."""
     monkeypatch.setattr(
         http_check,
         "_connect",
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Must not connect")),
     )
-    for allowed in ((), (ipaddress.ip_network("::/0"),)):
+    for allowed in (
+        (),
+        (ipaddress.ip_network("::/0"),),
+        (ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0")),
+    ):
         res = run_http_check(
             "http://private.example.test/",
             "GET",
@@ -762,6 +786,27 @@ def test_http_check_denies_loopback_and_embedded_private_ips_under_default_and_v
         _assert_http_check_envelope_shape(res)
         assert res["ok"] is False
         assert res["error"]["code"] == "TARGET_DENIED"
+
+
+@pytest.mark.parametrize("target_ip", ["10.0.0.1", "192.168.1.1", "::ffff:10.0.0.1"])
+def test_http_check_denies_private_and_embedded_private_ips_under_v6_only_allowed_cidrs(
+    monkeypatch: pytest.MonkeyPatch, target_ip: str
+) -> None:
+    """V-57: Private IPv4 and IPv4-mapped private IPv6 denied when restricted to ::/0."""
+    monkeypatch.setattr(
+        http_check,
+        "_connect",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Must not connect")),
+    )
+    res = run_http_check(
+        "http://private.example.test/",
+        "GET",
+        allowed_cidrs=(ipaddress.ip_network("::/0"),),
+        resolver=lambda _name: [target_ip],
+    )
+    _assert_http_check_envelope_shape(res)
+    assert res["ok"] is False
+    assert res["error"]["code"] == "TARGET_DENIED"
 
 
 # ---------------------------------------------------------------------------
@@ -788,7 +833,7 @@ def test_http_check_dns_pinning_holds_and_sets_host_header(
         nonlocal call_count
         call_count += 1
         if call_count == 1:
-            return ["127.0.0.1"]
+            return [TEST_SERVER_IP]
         return ["169.254.169.254"]
 
     resp = b"HTTP/1.1 200 OK\r\nX-Pinned: yes\r\n\r\n"
@@ -796,14 +841,14 @@ def test_http_check_dns_pinning_holds_and_sets_host_header(
         res = run_http_check(
             "http://pinned.example.test/check",
             "GET",
-            allowed_cidrs=LOOPBACK_ALLOWED,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
             resolver=rebinding_resolver,
             _port_override=srv.port,
         )
         _assert_http_check_envelope_shape(res)
         assert res["ok"] is True
         assert call_count == 1
-        assert connected_ips == ["127.0.0.1"]
+        assert connected_ips == [TEST_SERVER_IP]
         assert len(srv.requests) == 1
         assert srv.requests[0].headers["host"] == "pinned.example.test"
         assert srv.requests[0].target == "/check"
@@ -816,7 +861,7 @@ def test_http_check_rejects_dns_rebind_on_redirect_hop() -> None:
     def rebinding_resolver(_host: str) -> list[str]:
         nonlocal calls
         calls += 1
-        return ["127.0.0.1"] if calls == 1 else ["169.254.169.254"]
+        return [TEST_SERVER_IP] if calls == 1 else ["169.254.169.254"]
 
     resp = b"HTTP/1.1 302 Found\r\nLocation: /second\r\n\r\n"
     with _LocalTestServer(_send_bytes(resp)) as srv:
@@ -824,7 +869,7 @@ def test_http_check_rejects_dns_rebind_on_redirect_hop() -> None:
             "http://rebind.example.test/first",
             "GET",
             max_redirects=1,
-            allowed_cidrs=LOOPBACK_ALLOWED,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
             resolver=rebinding_resolver,
             _port_override=srv.port,
         )
@@ -838,15 +883,15 @@ def test_http_check_rejects_dns_rebind_on_redirect_hop() -> None:
 def test_http_check_dns_answer_cap_and_mixed_answer_rejection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """V-58: Reject >32 DNS answers and reject any mixed public+private/denied answer set."""
+    """V-58: Reject >32 DNS answers and reject any mixed allowed+denied answer set."""
     resp = b"HTTP/1.1 200 OK\r\n\r\n"
     with _LocalTestServer(_send_bytes(resp)) as srv:
         # Exactly 32 answers succeeds.
         res_32 = run_http_check(
             "http://many32.example.test/",
             "HEAD",
-            allowed_cidrs=LOOPBACK_ALLOWED,
-            resolver=lambda _h: ["127.0.0.1"] * 32,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
+            resolver=lambda _h: [TEST_SERVER_IP] * 32,
             _port_override=srv.port,
         )
         assert res_32["ok"] is True
@@ -855,25 +900,25 @@ def test_http_check_dns_answer_cap_and_mixed_answer_rejection(
         res_33 = run_http_check(
             "http://many33.example.test/",
             "HEAD",
-            allowed_cidrs=LOOPBACK_ALLOWED,
-            resolver=lambda _h: ["127.0.0.1"] * 33,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
+            resolver=lambda _h: [TEST_SERVER_IP] * 33,
             _port_override=srv.port,
         )
         _assert_http_check_envelope_shape(res_33)
         assert res_33["ok"] is False
         assert res_33["error"]["code"] == "RESOLUTION_FAILED"
 
-    # Mixed public + private/metadata answer sets must fail with TARGET_DENIED and zero sockets.
+    # Mixed allowed + self-protected answer sets must fail with TARGET_DENIED and zero sockets.
     monkeypatch.setattr(
         http_check,
         "_connect",
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Must not connect on mixed DNS")),
     )
     for mixed_answers in (
-        ["93.184.216.34", "10.0.0.1"],
         ["93.184.216.34", "169.254.169.254"],
         ["93.184.216.34", "127.0.0.1"],
         ["93.184.216.34", "fe80::1"],
+        ["93.184.216.34", "::ffff:127.0.0.1"],
     ):
         res_mixed = run_http_check(
             "http://mixed.example.test/",
@@ -884,6 +929,17 @@ def test_http_check_dns_answer_cap_and_mixed_answer_rejection(
         _assert_http_check_envelope_shape(res_mixed)
         assert res_mixed["ok"] is False
         assert res_mixed["error"]["code"] == "TARGET_DENIED"
+
+    # Mixed public + out-of-scope private answer denied when allowed_cidrs is configured.
+    res_scoped = run_http_check(
+        "http://mixed-scoped.example.test/",
+        "GET",
+        allowed_cidrs=(ipaddress.ip_network("93.184.216.0/24"),),
+        resolver=lambda _h: ["93.184.216.34", "10.0.0.1"],
+    )
+    _assert_http_check_envelope_shape(res_scoped)
+    assert res_scoped["ok"] is False
+    assert res_scoped["error"]["code"] == "TARGET_DENIED"
 
 
 # ---------------------------------------------------------------------------
@@ -897,17 +953,17 @@ def test_http_check_max_redirects_zero_returns_3xx_as_ok(status_code: int) -> No
     resp = f"HTTP/1.1 {status_code} Redirect\r\nLocation: /next\r\n\r\n".encode("ascii")
     with _LocalTestServer(_send_bytes(resp)) as srv:
         res = run_http_check(
-            "http://127.0.0.1/start",
+            f"http://{TEST_SERVER_IP}/start",
             "GET",
             max_redirects=0,
-            allowed_cidrs=LOOPBACK_ALLOWED,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
             _port_override=srv.port,
         )
         _assert_http_check_envelope_shape(res)
         assert res["ok"] is True
         assert res["data"]["status_code"] == status_code
         assert res["data"]["redirects_followed"] == 0
-        assert res["data"]["final_url"] == "http://127.0.0.1/start"
+        assert res["data"]["final_url"] == f"http://{TEST_SERVER_IP}/start"
         assert srv.connections == 1
 
 
@@ -934,8 +990,8 @@ def test_http_check_follows_3xx_relative_and_scheme_relative_redirects(status_co
             "http://hop1.example.test/dir/start",
             "GET",
             max_redirects=2,
-            allowed_cidrs=LOOPBACK_ALLOWED,
-            resolver=lambda _h: ["127.0.0.1"],
+            allowed_cidrs=TEST_SERVER_ALLOWED,
+            resolver=lambda _h: [TEST_SERVER_IP],
             _port_override=srv.port,
         )
         _assert_http_check_envelope_shape(res)
@@ -954,13 +1010,14 @@ def test_http_check_follows_3xx_relative_and_scheme_relative_redirects(status_co
     ("location", "expected_code"),
     [
         ("http://169.254.169.254/latest/meta-data/", "TARGET_DENIED"),
+        ("http://127.0.0.1/loopback", "TARGET_DENIED"),
         ("http://private.example.test/secret", "TARGET_DENIED"),
-        ("http://127.0.0.1:8080/nonstandard", "TOOL_FAILED"),
+        (f"http://{TEST_SERVER_IP}:8080/nonstandard", "TOOL_FAILED"),
         ("file:///etc/passwd", "TOOL_FAILED"),
         ("ftp://example.com/file", "TOOL_FAILED"),
-        ("http://127.0.0.1/path#fragment", "TOOL_FAILED"),
-        ("http://127.0.0.1/bad\\path", "TOOL_FAILED"),
-        ("http://127.0.0.1/has space", "TOOL_FAILED"),
+        (f"http://{TEST_SERVER_IP}/path#fragment", "TOOL_FAILED"),
+        (f"http://{TEST_SERVER_IP}/bad\\path", "TOOL_FAILED"),
+        (f"http://{TEST_SERVER_IP}/has space", "TOOL_FAILED"),
     ],
 )
 def test_http_check_revalidates_every_redirect_hop(
@@ -972,14 +1029,14 @@ def test_http_check_revalidates_every_redirect_hop(
     def resolver(host: str) -> list[str]:
         if host == "private.example.test":
             return ["10.0.0.1"]
-        return ["127.0.0.1"]
+        return [TEST_SERVER_IP]
 
     with _LocalTestServer(_send_bytes(resp)) as srv:
         res = run_http_check(
             "http://start.example.test/go",
             "GET",
             max_redirects=2,
-            allowed_cidrs=LOOPBACK_ALLOWED,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
             resolver=resolver,
             _port_override=srv.port,
         )
@@ -998,10 +1055,10 @@ def test_http_check_rejects_redirect_loops_multiple_locations_and_hop_limit_over
 
     with _LocalTestServer(loop_router) as srv:
         res_loop = run_http_check(
-            "http://127.0.0.1/a",
+            f"http://{TEST_SERVER_IP}/a",
             "GET",
             max_redirects=3,
-            allowed_cidrs=LOOPBACK_ALLOWED,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
             _port_override=srv.port,
         )
         _assert_http_check_envelope_shape(res_loop)
@@ -1016,10 +1073,10 @@ def test_http_check_rejects_redirect_loops_multiple_locations_and_hop_limit_over
     )
     with _LocalTestServer(_send_bytes(multi_loc)) as srv:
         res_multi = run_http_check(
-            "http://127.0.0.1/start",
+            f"http://{TEST_SERVER_IP}/start",
             "GET",
             max_redirects=2,
-            allowed_cidrs=LOOPBACK_ALLOWED,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
             _port_override=srv.port,
         )
         _assert_http_check_envelope_shape(res_multi)
@@ -1037,10 +1094,10 @@ def test_http_check_rejects_redirect_loops_multiple_locations_and_hop_limit_over
 
     with _LocalTestServer(chain_router) as srv:
         res_over = run_http_check(
-            "http://127.0.0.1/hop0",
+            f"http://{TEST_SERVER_IP}/hop0",
             "GET",
             max_redirects=2,
-            allowed_cidrs=LOOPBACK_ALLOWED,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
             _port_override=srv.port,
         )
         _assert_http_check_envelope_shape(res_over)
@@ -1048,7 +1105,7 @@ def test_http_check_rejects_redirect_loops_multiple_locations_and_hop_limit_over
         assert res_over["error"]["code"] == "TOOL_FAILED"
         assert res_over["data"]["redirects_followed"] == 2
         assert res_over["data"]["status_code"] == 302
-        assert res_over["data"]["final_url"] == "http://127.0.0.1/hop2"
+        assert res_over["data"]["final_url"] == f"http://{TEST_SERVER_IP}/hop2"
         assert any(h["name"] == "X-Hop-Num" and h["value"] == "2" for h in res_over["data"]["headers"])
 
 
@@ -1072,13 +1129,13 @@ def test_http_check_header_size_count_line_and_obs_fold_bounds() -> None:
 
     with _LocalTestServer(_send_bytes(exact_16k)) as srv:
         res_ok = run_http_check(
-            "http://127.0.0.1/", "GET", allowed_cidrs=LOOPBACK_ALLOWED, _port_override=srv.port
+            f"http://{TEST_SERVER_IP}/", "GET", allowed_cidrs=TEST_SERVER_ALLOWED, _port_override=srv.port
         )
         assert res_ok["ok"] is True
 
     with _LocalTestServer(_send_bytes(over_16k)) as srv:
         res_over = run_http_check(
-            "http://127.0.0.1/", "GET", allowed_cidrs=LOOPBACK_ALLOWED, _port_override=srv.port
+            f"http://{TEST_SERVER_IP}/", "GET", allowed_cidrs=TEST_SERVER_ALLOWED, _port_override=srv.port
         )
         assert res_over["ok"] is False
         assert res_over["error"]["code"] == "TOOL_FAILED"
@@ -1088,14 +1145,14 @@ def test_http_check_header_size_count_line_and_obs_fold_bounds() -> None:
     h101 = b"HTTP/1.1 200 OK\r\n" + b"".join(f"X-H{i}: v\r\n".encode("ascii") for i in range(101)) + b"\r\n"
     with _LocalTestServer(_send_bytes(h100)) as srv:
         res_100 = run_http_check(
-            "http://127.0.0.1/", "GET", allowed_cidrs=LOOPBACK_ALLOWED, _port_override=srv.port
+            f"http://{TEST_SERVER_IP}/", "GET", allowed_cidrs=TEST_SERVER_ALLOWED, _port_override=srv.port
         )
         assert res_100["ok"] is True
         assert len(res_100["data"]["headers"]) == 100
 
     with _LocalTestServer(_send_bytes(h101)) as srv:
         res_101 = run_http_check(
-            "http://127.0.0.1/", "GET", allowed_cidrs=LOOPBACK_ALLOWED, _port_override=srv.port
+            f"http://{TEST_SERVER_IP}/", "GET", allowed_cidrs=TEST_SERVER_ALLOWED, _port_override=srv.port
         )
         assert res_101["ok"] is False
         assert res_101["error"]["code"] == "TOOL_FAILED"
@@ -1104,7 +1161,7 @@ def test_http_check_header_size_count_line_and_obs_fold_bounds() -> None:
     long_line = b"HTTP/1.1 200 OK\r\nX-Long: " + b"x" * 8200 + b"\r\n\r\n"
     with _LocalTestServer(_send_bytes(long_line)) as srv:
         res_line = run_http_check(
-            "http://127.0.0.1/", "GET", allowed_cidrs=LOOPBACK_ALLOWED, _port_override=srv.port
+            f"http://{TEST_SERVER_IP}/", "GET", allowed_cidrs=TEST_SERVER_ALLOWED, _port_override=srv.port
         )
         assert res_line["ok"] is False
         assert res_line["error"]["code"] == "TOOL_FAILED"
@@ -1118,7 +1175,7 @@ def test_http_check_header_size_count_line_and_obs_fold_bounds() -> None:
     ):
         with _LocalTestServer(_send_bytes(obs_fold)) as srv:
             res_bad = run_http_check(
-                "http://127.0.0.1/", "GET", allowed_cidrs=LOOPBACK_ALLOWED, _port_override=srv.port
+                f"http://{TEST_SERVER_IP}/", "GET", allowed_cidrs=TEST_SERVER_ALLOWED, _port_override=srv.port
             )
             assert res_bad["ok"] is False
             assert res_bad["error"]["code"] == "TOOL_FAILED"
@@ -1142,7 +1199,7 @@ def test_http_check_sanitization_redaction_zero_body_and_32k_result_cap() -> Non
     esc_wire = b"HTTP/1.1 200 OK\r\nX-Bad: \x1b[31mred\r\n\r\n"
     with _LocalTestServer(_send_bytes(esc_wire)) as srv:
         res_esc = run_http_check(
-            "http://127.0.0.1/", "GET", allowed_cidrs=LOOPBACK_ALLOWED, _port_override=srv.port
+            f"http://{TEST_SERVER_IP}/", "GET", allowed_cidrs=TEST_SERVER_ALLOWED, _port_override=srv.port
         )
         assert res_esc["ok"] is False
         assert res_esc["error"]["code"] == "TOOL_FAILED"
@@ -1164,9 +1221,9 @@ def test_http_check_sanitization_redaction_zero_body_and_32k_result_cap() -> Non
     with _LocalTestServer(_send_bytes(resp)) as srv:
         for method in ("GET", "HEAD"):
             res = run_http_check(
-                "http://127.0.0.1/page",
+                f"http://{TEST_SERVER_IP}/page",
                 method,
-                allowed_cidrs=LOOPBACK_ALLOWED,
+                allowed_cidrs=TEST_SERVER_ALLOWED,
                 _port_override=srv.port,
             )
             _assert_http_check_envelope_shape(res)
@@ -1205,9 +1262,9 @@ def test_http_check_sanitization_redaction_zero_body_and_32k_result_cap() -> Non
     assert len(resp_32k) < 16384
     with _LocalTestServer(_send_bytes(resp_32k)) as srv:
         res_big = run_http_check(
-            "http://127.0.0.1/big",
+            f"http://{TEST_SERVER_IP}/big",
             "GET",
-            allowed_cidrs=LOOPBACK_ALLOWED,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
             _port_override=srv.port,
         )
         _assert_http_check_envelope_shape(res_big)
@@ -1240,10 +1297,10 @@ def test_http_check_enforces_deadline_on_hanging_slow_drip_and_slow_dns() -> Non
         with _LocalTestServer(slow_drip) as srv:
             started = time.monotonic()
             res = run_http_check(
-                "http://127.0.0.1/slow",
+                f"http://{TEST_SERVER_IP}/slow",
                 "GET",
                 timeout_s=1,
-                allowed_cidrs=LOOPBACK_ALLOWED,
+                allowed_cidrs=TEST_SERVER_ALLOWED,
                 _port_override=srv.port,
             )
             elapsed = time.monotonic() - started
@@ -1254,14 +1311,14 @@ def test_http_check_enforces_deadline_on_hanging_slow_drip_and_slow_dns() -> Non
 
         def slow_dns(_host: str) -> list[str]:
             release.wait(timeout=5.0)
-            return ["127.0.0.1"]
+            return [TEST_SERVER_IP]
 
         started_dns = time.monotonic()
         res_dns = run_http_check(
             "http://slow-dns.example.test/",
             "GET",
             timeout_s=1,
-            allowed_cidrs=LOOPBACK_ALLOWED,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
             resolver=slow_dns,
         )
         elapsed_dns = time.monotonic() - started_dns
@@ -1287,9 +1344,9 @@ def test_http_check_ignores_proxy_environment_variables(
             monkeypatch.setenv(var, proxy_url)
 
         res = run_http_check(
-            "http://127.0.0.1/direct",
+            f"http://{TEST_SERVER_IP}/direct",
             "GET",
-            allowed_cidrs=LOOPBACK_ALLOWED,
+            allowed_cidrs=TEST_SERVER_ALLOWED,
             _port_override=target_srv.port,
         )
         _assert_http_check_envelope_shape(res)
@@ -1312,7 +1369,7 @@ def test_http_check_tls_untrusted_diagnostic_vs_verified_and_downgrade(
         tmp_path,
         common_name="tls.example.test",
         dns_sans=("tls.example.test", "alt.example.test"),
-        ip_sans=("127.0.0.1",),
+        ip_sans=(TEST_SERVER_IP,),
     )
     _ensure_x509_parser(monkeypatch)
 
@@ -1333,8 +1390,8 @@ def test_http_check_tls_untrusted_diagnostic_vs_verified_and_downgrade(
         untrusted = run_http_check(
             "https://tls.example.test/check",
             "GET",
-            allowed_cidrs=LOOPBACK_ALLOWED,
-            resolver=lambda _h: ["127.0.0.1"],
+            allowed_cidrs=TEST_SERVER_ALLOWED,
+            resolver=lambda _h: [TEST_SERVER_IP],
             _port_override=tls_srv.port,
         )
         _assert_http_check_envelope_shape(untrusted)
@@ -1371,8 +1428,8 @@ def test_http_check_tls_untrusted_diagnostic_vs_verified_and_downgrade(
         verified_res = run_http_check(
             "https://tls.example.test/check",
             "GET",
-            allowed_cidrs=LOOPBACK_ALLOWED,
-            resolver=lambda _h: ["127.0.0.1"],
+            allowed_cidrs=TEST_SERVER_ALLOWED,
+            resolver=lambda _h: [TEST_SERVER_IP],
             _port_override=tls_srv.port,
         )
         _assert_http_check_envelope_shape(verified_res)
@@ -1398,8 +1455,8 @@ def test_http_check_tls_untrusted_diagnostic_vs_verified_and_downgrade(
         mismatch_res = run_http_check(
             "https://wrong-host.example.test/check",
             "GET",
-            allowed_cidrs=LOOPBACK_ALLOWED,
-            resolver=lambda _h: ["127.0.0.1"],
+            allowed_cidrs=TEST_SERVER_ALLOWED,
+            resolver=lambda _h: [TEST_SERVER_IP],
             _port_override=tls_srv.port,
         )
         _assert_http_check_envelope_shape(mismatch_res)
@@ -1413,8 +1470,8 @@ def test_http_check_tls_untrusted_diagnostic_vs_verified_and_downgrade(
             "https://tls.example.test/downgrade",
             "GET",
             max_redirects=2,
-            allowed_cidrs=LOOPBACK_ALLOWED,
-            resolver=lambda _h: ["127.0.0.1"],
+            allowed_cidrs=TEST_SERVER_ALLOWED,
+            resolver=lambda _h: [TEST_SERVER_IP],
             _port_override=tls_srv.port,
         )
         _assert_http_check_envelope_shape(downgrade_res)
@@ -1491,7 +1548,7 @@ def test_mcp_server_list_tools_and_execute_tool_http_check_integration(
     monkeypatch.delitem(sys.modules, "netrecon_mcp.server", raising=False)
     server_mod = importlib.import_module("netrecon_mcp.server")
 
-    cfg = load_config({"MCP_ALLOWED_CIDRS": "127.0.0.1/32"})
+    cfg = load_config({"MCP_ALLOWED_CIDRS": f"{TEST_SERVER_IP}/32"})
     srv = server_mod.create_server(cfg)
     listed = asyncio.run(srv.list_tools_handler())
     assert len(listed) == 6
@@ -1518,7 +1575,7 @@ def test_mcp_server_list_tools_and_execute_tool_http_check_integration(
         ok_res = asyncio.run(
             execute_tool(
                 "http_check",
-                {"url": "http://127.0.0.1/health", "method": "GET"},
+                {"url": f"http://{TEST_SERVER_IP}/health", "method": "GET"},
                 cfg,
                 limiter,
             )
@@ -1526,7 +1583,7 @@ def test_mcp_server_list_tools_and_execute_tool_http_check_integration(
         _assert_http_check_envelope_shape(ok_res)
         assert ok_res["ok"] is True
         assert ok_res["data"]["status_code"] == 200
-        assert ok_res["data"]["final_url"] == "http://127.0.0.1/health"
+        assert ok_res["data"]["final_url"] == f"http://{TEST_SERVER_IP}/health"
         assert "ignored body" not in json.dumps(ok_res)
         assert "secret" not in json.dumps(ok_res)
 
@@ -1547,7 +1604,7 @@ def test_mcp_server_list_tools_and_execute_tool_http_check_integration(
         invalid_res = asyncio.run(
             execute_tool(
                 "http_check",
-                {"url": "http://127.0.0.1/", "method": "POST"},
+                {"url": f"http://{TEST_SERVER_IP}/", "method": "POST"},
                 cfg,
                 limiter,
             )
@@ -1561,7 +1618,7 @@ def test_mcp_server_list_tools_and_execute_tool_http_check_integration(
             async with limiter.acquire("http_check"):
                 return await execute_tool(
                     "http_check",
-                    {"url": "http://127.0.0.1/health", "method": "GET"},
+                    {"url": f"http://{TEST_SERVER_IP}/health", "method": "GET"},
                     cfg,
                     limiter,
                 )

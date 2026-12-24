@@ -1,4 +1,7 @@
-"""Bounded asynchronous subprocess execution."""
+"""Bounded asynchronous subprocess execution with process-group reaping."""
+
+from __future__ import annotations
+
 import asyncio
 import os
 import signal
@@ -50,58 +53,102 @@ class ConcurrencyLimiter:
                 del self._counts[tool_name]
 
 
-async def run_command(argv: Sequence[str], *, timeout_s: float, max_stdout_bytes: int,
-                      max_stderr_bytes: int) -> CommandResult:
+async def _reap_process_group(
+    proc: asyncio.subprocess.Process,
+    pgid: int,
+    task: asyncio.Task[tuple[bytes, bytes]],
+) -> None:
+    """Terminate and reap an entire subprocess process group without leaving orphans."""
+    if proc.returncode is None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    try:
+        await asyncio.wait_for(asyncio.shield(task), 0.5)
+    except (TimeoutError, asyncio.CancelledError, Exception):
+        pass
+
+    if proc.returncode is None or not task.done():
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    if proc.returncode is None:
+        try:
+            await asyncio.wait_for(asyncio.shield(proc.wait()), 2.0)
+        except (TimeoutError, asyncio.CancelledError, Exception):
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+            try:
+                await proc.wait()
+            except BaseException:
+                pass
+
+    if not task.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(task), 1.0)
+        except (TimeoutError, asyncio.CancelledError, Exception):
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
+async def run_command(
+    argv: Sequence[str],
+    *,
+    timeout_s: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+) -> CommandResult:
     if not argv or timeout_s <= 0 or min(max_stdout_bytes, max_stderr_bytes) < 0:
         raise ValueError("Invalid command limits")
     proc = await asyncio.create_subprocess_exec(
-        *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE, close_fds=True, start_new_session=True,
-        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"})
+        *argv,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        close_fds=True,
+        start_new_session=True,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+    )
     pgid = proc.pid
 
     async def drain(stream: asyncio.StreamReader, limit: int) -> bytes:
         data = bytearray()
         while chunk := await stream.read(65536):
-            data.extend(chunk[:max(0, limit + 1 - len(data))])
+            data.extend(chunk[: max(0, limit + 1 - len(data))])
         return bytes(data)
 
     async def collect() -> tuple[bytes, bytes]:
         if proc.stdout is None or proc.stderr is None:
             raise RuntimeError("Subprocess pipes unavailable")
-        out, err, _ = await asyncio.gather(drain(proc.stdout, max_stdout_bytes),
-                                           drain(proc.stderr, max_stderr_bytes), proc.wait())
+        out, err, _ = await asyncio.gather(
+            drain(proc.stdout, max_stdout_bytes),
+            drain(proc.stderr, max_stderr_bytes),
+            proc.wait(),
+        )
         return out, err
 
     task = asyncio.create_task(collect())
     try:
         out, err = await asyncio.wait_for(asyncio.shield(task), timeout_s)
     except (TimeoutError, asyncio.CancelledError) as exc:
-        if proc.returncode is None:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
-        try:
-            await asyncio.wait_for(asyncio.shield(task), 0.5)
-        except TimeoutError:
-            pass
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        await proc.wait()
-        try:
-            await asyncio.wait_for(task, 1.0)
-        except TimeoutError:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        await _reap_process_group(proc, pgid, task)
         if isinstance(exc, asyncio.CancelledError):
             raise
         raise CommandTimeoutError("Command timed out") from exc
+    except BaseException:
+        await _reap_process_group(proc, pgid, task)
+        raise
+
     stdout, trunc_out = sanitize_output(out, max_stdout_bytes)
     stderr, trunc_err = sanitize_output(err, max_stderr_bytes)
-    return CommandResult(proc.returncode, stdout, stderr, trunc_out or trunc_err)
+    exit_code = proc.returncode if proc.returncode is not None else -1
+    return CommandResult(exit_code, stdout, stderr, trunc_out or trunc_err)

@@ -28,21 +28,11 @@ BLOCKED_DEFAULT_IPS = [
     "127.0.0.1",
     "127.255.255.254",
     "::1",
-    # RFC 1918 private
-    "10.0.0.1",
-    "172.16.0.1",
-    "172.31.255.254",
-    "192.168.1.1",
     # Cloud metadata & IPv4 link-local
     "169.254.169.254",
     "169.254.0.1",
-    # IPv6 link-local & ULA
+    # IPv6 link-local
     "fe80::1",
-    "fc00::1",
-    "fd12:3456:789a::1",
-    # CGNAT (RFC 6598)
-    "100.64.0.1",
-    "100.127.255.254",
     # Unspecified
     "0.0.0.0",
     "::",
@@ -52,14 +42,9 @@ BLOCKED_DEFAULT_IPS = [
     "ff02::1",
     # Broadcast
     "255.255.255.255",
-    # Reserved / non-global
-    "198.18.0.1",
-    "240.0.0.1",
-    # IPv4-mapped IPv6
+    # IPv4-mapped IPv6 embedding self-protected ranges
     "::ffff:127.0.0.1",
-    "::ffff:10.0.0.1",
     "::ffff:169.254.169.254",
-    "::ffff:192.168.1.1",
     "::ffff:0.0.0.0",
     "::ffff:255.255.255.255",
     # 6to4 embedding 127.0.0.1 and 169.254.169.254
@@ -67,10 +52,9 @@ BLOCKED_DEFAULT_IPS = [
     "2002:a9fe:a9fe::1",
     # Teredo embedding client 127.0.0.1 (0x7f000001 XOR 0xffffffff == 0x80fffffe)
     "2001:0000:0000:0000:0000:ffff:80ff:fffe",
-    # NAT64 Well-Known Prefix (64:ff9b::/96) and Local-Use Prefix (64:ff9b:1::/48)
+    # NAT64 Well-Known Prefix (64:ff9b::/96) embedding self-protected & Local-Use Prefix (64:ff9b:1::/48)
     "64:ff9b::169.254.169.254",
     "64:ff9b::127.0.0.1",
-    "64:ff9b::10.0.0.1",
     "64:ff9b:1::169.254.169.254",
     # SIIT IPv4-Translated Prefix (::ffff:0:0:0/96)
     "::ffff:0:169.254.169.254",
@@ -82,16 +66,12 @@ BLOCKED_DEFAULT_IPS = [
     "0.0.0.1",
     # Deprecated IPv4-compatible IPv6 (::/96) even with public IPv4 tail
     "::93.184.216.34",
-    # Deprecated IPv6 site-local (fec0::/10)
-    "fec0::1",
-    "fec0:0:0:ffff::1",
-    "feff::1",
 ]
 
 
 @pytest.mark.parametrize("raw_ip", BLOCKED_DEFAULT_IPS)
 def test_check_ip_allowed_blocks_non_global_and_special_ranges(raw_ip: str) -> None:
-    """V-06: All loopback, RFC1918, metadata, link-local, ULA, CGNAT, multicast, broadcast, mapped IPs denied."""
+    """V-06 / SR-79: Fixed self-protection denies loopback, metadata, link-local, multicast, broadcast, and mapped forms."""
     ip = validate_ip_literal(raw_ip)
     with pytest.raises(TargetDeniedError):
         check_ip_allowed(ip)
@@ -109,7 +89,9 @@ def test_check_ip_allowed_blocks_non_global_and_special_ranges(raw_ip: str) -> N
 def test_check_ip_allowed_permits_global_unicast(public_ip: str) -> None:
     ip = validate_ip_literal(public_ip)
     check_ip_allowed(ip)
-    assert resolve_and_pin_target(public_ip) == str(ip)
+    pinned = resolve_and_pin_target(public_ip)
+    assert pinned.pinned_ip == str(ip)
+    assert str(pinned) == str(ip)
 
 
 @pytest.mark.parametrize(
@@ -272,7 +254,7 @@ def test_validate_hostname_rules() -> None:
     [
         ["93.184.216.34", "127.0.0.1"],
         ["93.184.216.34", "169.254.169.254"],
-        ["93.184.216.34", "10.0.0.5"],
+        ["10.0.0.1", "127.0.0.1"],
         ["93.184.216.34", "::ffff:127.0.0.1"],
         ["2606:2800:220:1:248:1893:25c8:1946", "fe80::1"],
     ],
@@ -283,6 +265,13 @@ def test_resolve_and_pin_rejects_mixed_public_and_private_answers(
     """V-07: If ANY DNS answer violates policy, the entire request is denied."""
     with pytest.raises(TargetDeniedError):
         resolve_and_pin_target("dual.example.com", resolver=lambda _: mixed_answers)
+
+    with pytest.raises(TargetDeniedError):
+        resolve_and_pin_target(
+            "dual.example.com",
+            allowed_cidrs=(ipaddress.ip_network("93.184.216.0/24"),),
+            resolver=lambda _: ["93.184.216.34", "10.0.0.5"],
+        )
 
 
 def test_resolve_and_pin_rejects_empty_resolution() -> None:
@@ -304,7 +293,8 @@ def test_resolve_and_pin_resolves_once_and_pins_numeric_ip() -> None:
 
     pinned = resolve_and_pin_target("example.com", resolver=rebinding_resolver)
     assert calls == 1
-    assert pinned == "93.184.216.34"
+    assert pinned.pinned_ip == "93.184.216.34"
+    assert str(pinned) == "93.184.216.34"
 
 
 def _target_key(tool_name: str) -> str:
@@ -383,10 +373,12 @@ def test_execute_tool_denies_ssrf_hostname_without_running_child() -> None:
 def test_deprecated_ipv6_site_local_denied_by_default_and_allowed_via_cidrs(
     site_local_ip: str,
 ) -> None:
-    """QA-S4-02: Deprecated IPv6 site-local fec0::/10 is denied by default and allowed only via allowed_cidrs."""
+    """QA-S4-02 / build k: fec0::/10 is allowed when allowed_cidrs is empty, restricted when allowed_cidrs is set."""
     ip = validate_ip_literal(site_local_ip)
+    check_ip_allowed(ip)
+
     with pytest.raises(TargetDeniedError):
-        check_ip_allowed(ip)
+        check_ip_allowed(ip, allowed_cidrs=(ipaddress.ip_network("2001:db8::/32"),))
 
     allowed = (ipaddress.ip_network("fec0::/10"),)
     check_ip_allowed(ip, allowed_cidrs=allowed)
@@ -407,7 +399,9 @@ def test_validate_hostname_underscore_labels_opt_in_only(underscore_name: str) -
 def test_validate_hostname_allows_0x0_st_while_rejecting_hex_ips() -> None:
     """QA-S4-08: Real 0x-prefixed domain 0x0.st succeeds while hex/mixed-radix IPs remain rejected."""
     assert validate_hostname("0x0.st") == "0x0.st"
-    assert resolve_and_pin_target("0x0.st", resolver=lambda _: ["93.184.216.34"]) == "93.184.216.34"
+    pinned = resolve_and_pin_target("0x0.st", resolver=lambda _: ["93.184.216.34"])
+    assert pinned.pinned_ip == "93.184.216.34"
+    assert str(pinned) == "93.184.216.34"
 
     for hex_ip in ("0x7f000001", "127.0.0.0x1"):
         with pytest.raises(TargetValidationError):

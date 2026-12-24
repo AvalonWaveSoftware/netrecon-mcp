@@ -211,7 +211,7 @@ def test_hardened_env_and_exec_form_entrypoint() -> None:
     raw_json = entrypoint_lines[0][len("ENTRYPOINT ") :].strip()
     parsed = json.loads(raw_json)
     assert parsed == ["/usr/bin/python3", "-I", "-m", "netrecon_mcp"]
-    assert """/usr/bin/python3 -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))'""" in content
+    assert """/usr/bin/python3 -I -c 'import sysconfig; print(sysconfig.get_path("purelib", "rpm_prefix"))'""" in content
     assert 'cp -a /app/src/netrecon_mcp "${PURELIB}/netrecon_mcp"' in content
     assert 'chown -R 0:0 "${PURELIB}/netrecon_mcp"' in content
     assert 'find "${PURELIB}/netrecon_mcp" -type d -exec chmod 0555 {} +' in content

@@ -80,7 +80,7 @@ COPY --chown=0:0 --chmod=0444 NOTICE /app/licenses/NOTICE
 COPY --chown=0:0 --chmod=0444 SOURCE-POINTERS.txt /app/licenses/SOURCE-POINTERS.txt
 COPY --chown=0:0 --chmod=0444 THIRD-PARTY-LICENSES /app/licenses/THIRD-PARTY-LICENSES
 
-RUN PURELIB="$(/usr/bin/python3 -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+RUN PURELIB="$(/usr/bin/python3 -I -c 'import sysconfig; print(sysconfig.get_path("purelib", "rpm_prefix"))')" \
     && mkdir -p "${PURELIB}" \
     && cp -a /app/src/netrecon_mcp "${PURELIB}/netrecon_mcp" \
     && chown -R 0:0 "${PURELIB}/netrecon_mcp" \

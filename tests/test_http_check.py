@@ -52,12 +52,12 @@ def _route_test_server_ip(monkeypatch: pytest.MonkeyPatch) -> None:
     """Route TEST_SERVER_IP connections for active ephemeral local servers to 127.0.0.1 after egress validation."""
     orig_connect = http_check._connect
 
-    def _routed_connect(ip: str, port: int, deadline: float) -> socket.socket:
+    def _routed_connect(ip: str, port: int, deadline: float, cancel_event: Any = None) -> socket.socket:
         with _TEST_SERVER_PORTS_LOCK:
             is_local_test = ip == TEST_SERVER_IP and port in _TEST_SERVER_PORTS
         if is_local_test:
-            return orig_connect("127.0.0.1", port, deadline)
-        return orig_connect(ip, port, deadline)
+            return orig_connect("127.0.0.1", port, deadline, cancel_event)
+        return orig_connect(ip, port, deadline, cancel_event)
 
     monkeypatch.setattr(http_check, "_connect", _routed_connect)
 
@@ -821,9 +821,9 @@ def test_http_check_dns_pinning_holds_and_sets_host_header(
     connected_ips: list[str] = []
     real_connect = http_check._connect
 
-    def spy_connect(ip: str, port: int, deadline: float) -> socket.socket:
+    def spy_connect(ip: str, port: int, deadline: float, cancel_event: Any = None) -> socket.socket:
         connected_ips.append(ip)
-        return real_connect(ip, port, deadline)
+        return real_connect(ip, port, deadline, cancel_event)
 
     monkeypatch.setattr(http_check, "_connect", spy_connect)
 
@@ -1629,3 +1629,38 @@ def test_mcp_server_list_tools_and_execute_tool_http_check_integration(
         _assert_http_check_envelope_shape(busy_res)
         assert busy_res["ok"] is False
         assert busy_res["error"]["code"] == "BUSY"
+
+
+def test_nr_k_m6_stalled_connect_cancels_promptly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NR-K-M6 / T-82 / SR-81 / V-64: Cancellation interrupts a pending TCP connect."""
+    import errno
+
+    entered = threading.Event()
+    cancelled = threading.Event()
+    class StalledSocket:
+        closed = False
+        def setblocking(self, flag: bool) -> None:
+            assert not flag
+        def connect_ex(self, address: Any) -> int:
+            entered.set()
+            return errno.EINPROGRESS
+        def close(self) -> None:
+            self.closed = True
+    stalled = StalledSocket()
+    monkeypatch.setattr(http_check.socket, "socket", lambda *args: stalled)
+    def poll(read: Any, write: Any, error: Any, timeout: float) -> tuple[list, list, list]:
+        time.sleep(timeout)
+        return [], [], []
+    monkeypatch.setattr(http_check.select, "select", poll)
+    timer = threading.Timer(0.1, cancelled.set)
+    timer.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(http_check.CommandTimeoutError):
+            http_check._connect("198.51.100.1", 80, start + 5, cancelled)
+        assert entered.is_set()
+        assert time.monotonic() - start < 0.7
+        assert stalled.closed
+    finally:
+        timer.cancel()
+        timer.join()

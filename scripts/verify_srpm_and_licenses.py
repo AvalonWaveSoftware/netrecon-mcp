@@ -17,6 +17,8 @@ Security controls:
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -32,7 +34,9 @@ MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024  # 16 MiB bound for manifest/license text
 MAX_SRPM_BYTES = 100 * 1024 * 1024  # 100 MiB bound for SRPM snapshot copies
 HASH_CHUNK_BYTES = 65536
 RPM_BIN = Path("/usr/bin/rpm")
-FEDORA_KEY_DIR = Path("/etc/pki/rpm-gpg")
+RPMKEYS_BIN = Path("/usr/bin/rpmkeys")
+DEFAULT_GPG_KEY = Path("/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-44-primary")
+FEDORA_44_PRIMARY_FINGERPRINT = "36F612DCF27F7D1A48A835E4DBFCF71C6D9F90A6"
 RPM_QUERY_TIMEOUT_SECONDS = 30
 
 # Strict allowlists for RPM NVR / SRPM filename components (Rule 1 / SI-10).
@@ -858,6 +862,75 @@ def _snapshot_srpm_to_private(srpm_path: Path, private_path: Path) -> str:
     return digest.hexdigest()
 
 
+def _verify_fedora_key(path: Path) -> str:
+    """Read and authenticate a single ASCII-armored OpenPGP v4 public key."""
+    text = _read_regular_text_file(path, label="Fedora GPG key")
+    match = re.fullmatch(
+        r"\s*-----BEGIN PGP PUBLIC KEY BLOCK-----\r?\n"
+        r"(?:[A-Za-z0-9-]+: [^\r\n]*\r?\n)*\r?\n"
+        r"([A-Za-z0-9+/=\r\n]+)"
+        r"-----END PGP PUBLIC KEY BLOCK-----\s*", text,
+    )
+    if not match:
+        raise ValueError("Invalid Fedora GPG key armor")
+    lines = match.group(1).splitlines()
+    if lines and lines[-1].startswith("="):
+        lines.pop()  # Optional armor CRC; the pinned fingerprint authenticates the key.
+    try:
+        data = base64.b64decode("".join(lines), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid Fedora GPG key encoding") from exc
+    offset = 0
+    fingerprints = []
+    while offset < len(data):
+        header = data[offset]
+        offset += 1
+        if not header & 0x80:
+            raise ValueError("Invalid OpenPGP packet header")
+        if header & 0x40:
+            tag = header & 0x3f
+            if offset >= len(data):
+                raise ValueError("Truncated OpenPGP packet")
+            length = data[offset]
+            offset += 1
+            if 192 <= length <= 223:
+                if offset >= len(data):
+                    raise ValueError("Truncated OpenPGP packet length")
+                length = ((length - 192) << 8) + data[offset] + 192
+                offset += 1
+            elif length == 255:
+                if offset + 4 > len(data):
+                    raise ValueError("Truncated OpenPGP packet length")
+                length = int.from_bytes(data[offset:offset + 4], "big")
+                offset += 4
+            elif length >= 224:
+                raise ValueError("Partial OpenPGP packet lengths are not accepted")
+        else:
+            tag = (header >> 2) & 0x0f
+            size = (1, 2, 4, 0)[header & 3]
+            if not size or offset + size > len(data):
+                raise ValueError("Invalid OpenPGP packet length")
+            length = int.from_bytes(data[offset:offset + size], "big")
+            offset += size
+        if offset + length > len(data):
+            raise ValueError("Truncated OpenPGP packet body")
+        body = data[offset:offset + length]
+        offset += length
+        if tag in (5, 7):
+            raise ValueError("Secret key packets are not accepted")
+        if tag in (6, 14):
+            if not body or body[0] != 4 or length > 65535:
+                raise ValueError("OpenPGP key packet must be v4")
+            if tag == 6:
+                fingerprint = hashlib.sha1(
+                    b"\x99" + length.to_bytes(2, "big") + body, usedforsecurity=False
+                ).hexdigest().upper()
+                fingerprints.append(fingerprint)
+    if fingerprints != [FEDORA_44_PRIMARY_FINGERPRINT]:
+        raise ValueError("Fedora GPG key primary fingerprint mismatch")
+    return text
+
+
 def verify_srpm_match(
     manifest_path: Path,
     *,
@@ -865,7 +938,7 @@ def verify_srpm_match(
     srpm_file: Path | None = None,
     image_nmap_srpm: str | None = None,
     manifest_rows: list[ManifestRow] | None = None,
-    skip_signature: bool = False,
+    gpg_key: Path = DEFAULT_GPG_KEY,
 ) -> dict[str, str | bool]:
     """Verify nmap SRPM name, image RPM query, and SRPM file/header against rpm-manifest.txt."""
     manifest_path = Path(manifest_path)
@@ -928,24 +1001,19 @@ def verify_srpm_match(
             result["srpm_file"] = str(srpm_path)
             result["srpm_sha256"] = srpm_sha256
 
+            key_text = _verify_fedora_key(Path(gpg_key))
+            private_key = Path(temp_dir) / "fedora-key.asc"
+            private_key.write_text(key_text, encoding="utf-8")
+            db_path = Path(temp_dir) / "rpmdb"
+            db_path.mkdir(mode=0o700)
             commands = [
+                [str(RPMKEYS_BIN), "--dbpath", str(db_path), "--import", str(private_key)],
+                [str(RPM_BIN), "--dbpath", str(db_path), "--checksig", "--verbose", "--", str(private_path)],
                 [str(RPM_BIN), "-qp", "--qf",
                  "%{SOURCEPACKAGE}\t%{SOURCERPM}\t%{NAME}\t%{EPOCHNUM}\t"
                  "%{NAME}-%{VERSION}-%{RELEASE}.src.rpm", "--", str(private_path)],
                 [str(RPM_BIN), "-K", "--nosignature", "--", str(private_path)],
             ]
-            keys = sorted(FEDORA_KEY_DIR.glob("RPM-GPG-KEY-fedora-*-primary"))
-            if not skip_signature and not keys:
-                raise ValueError("No trusted Fedora primary GPG key found; SRPM signature verification required")
-            if not skip_signature:
-                db_path = Path(temp_dir) / "rpmdb"
-                db_path.mkdir(mode=0o700)
-                for key in keys:
-                    commands.append([str(RPM_BIN), "--dbpath", str(db_path), "--import", str(key)])
-                commands.append([str(RPM_BIN), "--dbpath", str(db_path), "--checksig", "--verbose", "--", str(private_path)])
-                result["signature_check"] = "verified"
-            else:
-                result["signature_check"] = "explicitly skipped"
             outputs = []
             for cmd in commands:
                 try:
@@ -959,13 +1027,13 @@ def verify_srpm_match(
                 if proc.returncode != 0:
                     detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
                     raise ValueError(f"RPM verification failed for {srpm_path}: {detail}")
-                outputs.append(proc.stdout)
-
-            if keys and not skip_signature:
-                signature_output = outputs[-1]
-                if not re.search(r"(?im)^.*(?:RSA|DSA|ECDSA|EdDSA).*signature.*: OK\s*$", signature_output):
+                if "--checksig" in cmd and not re.search(
+                    r"(?im)^.*(?:RSA|DSA|ECDSA|EdDSA).*signature.*: OK\s*$", proc.stdout
+                ):
                     raise ValueError(f"RPM signature missing or unverified for {srpm_path}")
-            fields = outputs[0].strip().split("\t")
+                outputs.append(proc.stdout)
+            result["signature_check"] = "verified"
+            fields = outputs[2].strip().split("\t")
             expected_fields = ["1", "(none)", "nmap", expected_epoch, expected]
             if fields != expected_fields:
                 raise ValueError(
@@ -1018,8 +1086,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional local SRPM file to verify filename, SHA-256, and RPM header NEVRA",
     )
-    parser.add_argument("--skip-srpm-signature", action="store_true",
-                        help="Skip signature verification for offline or synthetic fixtures")
+    parser.add_argument("--gpg-key", type=Path, default=DEFAULT_GPG_KEY,
+                        help="Fedora 44 primary public key file")
     parser.add_argument(
         "--image-nmap-srpm",
         type=str,
@@ -1062,7 +1130,7 @@ def main(argv: list[str] | None = None) -> int:
                 srpm_file=args.srpm_file,
                 image_nmap_srpm=args.image_nmap_srpm,
                 manifest_rows=manifest_rows,
-                skip_signature=args.skip_srpm_signature,
+                gpg_key=args.gpg_key,
             )
         except (ValueError, OSError, RuntimeError) as exc:
             errors.append(str(exc))

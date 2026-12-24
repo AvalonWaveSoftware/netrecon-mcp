@@ -32,7 +32,8 @@ def inputs(tmp_path):
     rpm = tmp_path / "rpm"
     rpm.write_text("test executable")
     rpm.chmod(0o700)
-    return manifest, srpm, rpm
+    with patch.object(verifier, "_verify_fedora_key", return_value="fixture key"):
+        yield manifest, srpm, rpm
 
 
 def rpm_response(header=HEADER, digest_rc=0):
@@ -40,8 +41,9 @@ def rpm_response(header=HEADER, digest_rc=0):
         if "-K" in argv:
             stderr = "bad digest" if digest_rc else ""
             return subprocess.CompletedProcess(argv, digest_rc, "", stderr)
-        # The legacy query asks only for NVR, which remains valid in each fixture.
-        output = header if "%{SOURCEPACKAGE}" in argv[3] else SRPM
+        if "--checksig" in argv:
+            return subprocess.CompletedProcess(argv, 0, "Header V4 RSA/SHA256 Signature: OK\n", "")
+        output = header if "-qp" in argv else "OK"
         return subprocess.CompletedProcess(argv, 0, output + "\n", "")
 
     return run
@@ -52,7 +54,7 @@ def test_valid_srpm_header_and_digest(inputs):
     with patch.object(verifier, "RPM_BIN", rpm), patch.object(
         verifier.subprocess, "run", side_effect=rpm_response()
     ):
-        result = verifier.verify_srpm_match(manifest, srpm_file=srpm, skip_signature=True)
+        result = verifier.verify_srpm_match(manifest, srpm_file=srpm)
     assert {key: result[key] for key in ("sourcepackage", "sourcerpm", "name", "epoch")} == {
         "sourcepackage": "1",
         "sourcerpm": "(none)",
@@ -80,7 +82,7 @@ def test_rejects_mismatched_srpm_header(inputs, header):
         patch.object(verifier.subprocess, "run", side_effect=rpm_response(header)),
         pytest.raises(ValueError),
     ):
-        verifier.verify_srpm_match(manifest, srpm_file=srpm, skip_signature=True)
+        verifier.verify_srpm_match(manifest, srpm_file=srpm)
 
 
 def test_rejects_corrupted_srpm_payload(inputs):
@@ -90,7 +92,7 @@ def test_rejects_corrupted_srpm_payload(inputs):
         patch.object(verifier.subprocess, "run", side_effect=rpm_response(digest_rc=1)),
         pytest.raises(ValueError),
     ):
-        verifier.verify_srpm_match(manifest, srpm_file=srpm, skip_signature=True)
+        verifier.verify_srpm_match(manifest, srpm_file=srpm)
 
 
 @pytest.mark.parametrize("missing", [True, False], ids=["missing", "not-executable"])
@@ -106,10 +108,10 @@ def test_unavailable_rpm_fails_closed(inputs, tmp_path, missing, capsys):
     licenses.write_text("Distribution notice.\n\nNEVRA\tLICENSE\nnmap-4:7.92-11.fc44.x86_64\tMIT\n")
     with patch.object(verifier, "RPM_BIN", rpm), patch.object(verifier.subprocess, "run") as run:
         with pytest.raises(RuntimeError):
-            verifier.verify_srpm_match(manifest, srpm_file=srpm, skip_signature=True)
+            verifier.verify_srpm_match(manifest, srpm_file=srpm)
         assert verifier.main([
             "--manifest", str(manifest), "--third-party", str(licenses),
-            "--notice", str(notice), "--srpm-file", str(srpm), "--skip-srpm-signature",
+            "--notice", str(notice), "--srpm-file", str(srpm),
         ]) != 0
     run.assert_not_called()
     assert "ERROR:" in capsys.readouterr().err
@@ -120,12 +122,15 @@ def test_rpm_commands_use_absolute_executable_and_option_terminators(inputs):
     with patch.object(verifier, "RPM_BIN", rpm), patch.object(
         verifier.subprocess, "run", side_effect=rpm_response()
     ) as run:
-        verifier.verify_srpm_match(manifest, srpm_file=srpm, skip_signature=True)
+        verifier.verify_srpm_match(manifest, srpm_file=srpm)
     commands = [call.args[0] for call in run.call_args_list]
-    assert len(commands) == 2
-    assert "-qp" in commands[0]
-    assert commands[1][1:3] == ["-K", "--nosignature"]
-    for command in commands:
+    assert len(commands) == 4
+    assert commands[0][0] == str(verifier.RPMKEYS_BIN)
+    assert "--import" in commands[0]
+    assert "--checksig" in commands[1]
+    assert "-qp" in commands[2]
+    assert commands[3][1:3] == ["-K", "--nosignature"]
+    for command in commands[1:]:
         assert command[0] == str(rpm)
         assert command[-2] == "--"
         assert Path(command[-1]).name == srpm.name
@@ -251,56 +256,108 @@ def test_pubkey_exemption_scoped_strictly_to_gpg_pubkey_pseudo_package(tmp_path)
             verifier.extract_spdx_licenses_from_manifest(manifest)
 
 
-def test_fedora_srpm_signature_required_with_host_key(inputs, tmp_path):
-    """T-L-07 / SR-SUPPLY / V-SIGNATURE: NR-K-L5 verifies or rejects signatures."""
+def test_fedora_srpm_signature_required_with_host_key(inputs):
+    """T-L-07 / SR-SUPPLY / V-SIGNATURE: NR-K-L5 rejects unsigned packages."""
     manifest, srpm, rpm = inputs
-    key_dir = tmp_path / 'keys'
-    key_dir.mkdir()
-    (key_dir / 'RPM-GPG-KEY-fedora-44-primary').write_text('fixture key')
-    def response(argv, **kwargs):
-        if '-qp' in argv:
-            output = f'1\t(none)\tnmap\t4\t{SRPM}'
-        elif '--checksig' in argv:
-            output = 'Header V4 RSA/SHA256 Signature, key ID 12345678: OK'
-        else:
-            output = 'OK'
-        return subprocess.CompletedProcess(argv, 0, output, '')
-    with patch.object(verifier, 'RPM_BIN', rpm), patch.object(verifier, 'FEDORA_KEY_DIR', key_dir), patch.object(verifier.subprocess, 'run', side_effect=response) as run:
-        result = verifier.verify_srpm_match(manifest, srpm_file=srpm)
-        assert result['signature_check'] == 'verified'
-        assert any('--import' in call.args[0] for call in run.call_args_list)
-        assert any('--checksig' in call.args[0] for call in run.call_args_list)
-        def unsigned(argv, **kwargs):
-            result = response(argv, **kwargs)
-            if '--checksig' in argv:
-                result.stdout = 'digests OK'
-            return result
-        run.side_effect = unsigned
-        with pytest.raises(ValueError, match='signature missing'):
+    def unsigned(argv, **kwargs):
+        result = rpm_response()(argv, **kwargs)
+        if "--checksig" in argv:
+            result.stdout = "digests OK"
+        return result
+    with patch.object(verifier, "RPM_BIN", rpm), patch.object(verifier.subprocess, "run", side_effect=unsigned) as run:
+        with pytest.raises(ValueError, match="signature missing"):
             verifier.verify_srpm_match(manifest, srpm_file=srpm)
+        assert not any("-qp" in call.args[0] for call in run.call_args_list)
 
 
-def test_missing_fedora_primary_key_fails_closed_by_default(inputs, tmp_path, capsys):
-    """NR-K-L5 / V-SIGNATURE: Missing trust anchors fail the helper and CLI."""
+def test_nr_l_h1_ubuntu_cli_key_and_signature(inputs, tmp_path):
+    """NR-L-H1 / T-L-08 / SR-SUPPLY / V-SIGNATURE: Explicit key works on Ubuntu."""
     manifest, srpm, rpm = inputs
-    key_dir = tmp_path / "empty-keys"
-    key_dir.mkdir()
+    key = tmp_path / "fedora.asc"
+    key.write_text("fixture key")
     notice = tmp_path / "NOTICE"
     notice.write_text("Distribution notice.\n")
     licenses = tmp_path / "THIRD-PARTY-LICENSES"
     licenses.write_text("Distribution notice.\n\nNEVRA\tLICENSE\nnmap-4:7.92-11.fc44.x86_64\tMIT\n")
-    with (
-        patch.object(verifier, "RPM_BIN", rpm),
-        patch.object(verifier, "FEDORA_KEY_DIR", key_dir),
-        patch.object(verifier.subprocess, "run") as run,
-    ):
-        with pytest.raises(ValueError, match="No trusted Fedora primary GPG key"):
-            verifier.verify_srpm_match(manifest, srpm_file=srpm)
-        assert verifier.main([
-            "--manifest", str(manifest), "--third-party", str(licenses),
-            "--notice", str(notice), "--srpm-file", str(srpm),
-        ]) != 0
+    with patch.object(verifier, "RPM_BIN", rpm), patch.object(verifier.subprocess, "run", side_effect=rpm_response()) as run:
+        assert verifier.main(["--manifest", str(manifest), "--third-party", str(licenses),
+                              "--notice", str(notice), "--srpm-file", str(srpm),
+                              "--gpg-key", str(key)]) == 0
+        verifier._verify_fedora_key.assert_called_once_with(key)
+        assert [next(x for x in ("--import", "--checksig", "-qp", "-K") if x in c.args[0])
+                for c in run.call_args_list] == ["--import", "--checksig", "-qp", "-K"]
+
+
+def test_nr_l_h1_wrong_fingerprint_stops_before_rpm(tmp_path):
+    """NR-L-H1 / T-L-09 / SR-SUPPLY / V-SIGNATURE: Wrong key cannot run RPM."""
+    import base64
+    manifest = tmp_path / "manifest"
+    manifest.write_text(f"nmap-4:7.92-11.fc44.x86_64\t{SRPM}\tMIT\n")
+    srpm = tmp_path / SRPM
+    srpm.write_bytes(b"fixture")
+    rpm = tmp_path / "rpm"
+    rpm.write_text("fixture")
+    rpm.chmod(0o700)
+    key = tmp_path / "key"
+    key.write_text("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n" +
+                   base64.b64encode(b"\xc6\x06\x04abcde").decode() +
+                   "\n-----END PGP PUBLIC KEY BLOCK-----\n")
+    with patch.object(verifier, "RPM_BIN", rpm), patch.object(verifier.subprocess, "run") as run:
+        with pytest.raises(ValueError, match="fingerprint mismatch"):
+            verifier.verify_srpm_match(manifest, srpm_file=srpm, gpg_key=key)
         run.assert_not_called()
-    captured = capsys.readouterr()
-    assert "No trusted Fedora primary GPG key" in captured.err
-    assert '"status": "ok"' not in captured.out
+
+
+def test_nr_l_h1_failed_checksig_stops_before_query(inputs):
+    """NR-L-H1 / T-L-10 / SR-SUPPLY / V-SIGNATURE: Bad signature prevents query."""
+    manifest, srpm, rpm = inputs
+    def response(argv, **kwargs):
+        if "--checksig" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "bad signature")
+        return rpm_response()(argv, **kwargs)
+    with patch.object(verifier, "RPM_BIN", rpm), patch.object(verifier.subprocess, "run", side_effect=response) as run:
+        with pytest.raises(ValueError, match="bad signature"):
+            verifier.verify_srpm_match(manifest, srpm_file=srpm)
+        assert not any("-qp" in call.args[0] for call in run.call_args_list)
+
+
+def test_nr_l_h1_key_packet_validation(tmp_path):
+    """NR-L-H1 / T-L-11 / SR-SUPPLY / V-SIGNATURE: Accept one pinned v4 primary only."""
+    import base64
+    import hashlib
+
+    body = b"\x04synthetic public key"
+    packet = b"\xc6" + bytes([len(body)]) + body
+    fingerprint = hashlib.sha1(b"\x99" + len(body).to_bytes(2, "big") + body,
+                               usedforsecurity=False).hexdigest().upper()
+    key = tmp_path / "key.asc"
+    def write(data):
+        key.write_text("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n" +
+                       base64.b64encode(data).decode() +
+                       "\n-----END PGP PUBLIC KEY BLOCK-----\n")
+    with patch.object(verifier, "FEDORA_44_PRIMARY_FINGERPRINT", fingerprint):
+        write(packet)
+        assert verifier._verify_fedora_key(key) == key.read_text()
+        for bad in (packet + packet, b"\xce" + packet[1:], b"\xc6\x01\x05", packet[:-1]):
+            write(bad)
+            with pytest.raises(ValueError):
+                verifier._verify_fedora_key(key)
+        link = tmp_path / "link.asc"
+        link.symlink_to(key)
+        with pytest.raises(ValueError, match="symlink"):
+            verifier._verify_fedora_key(link)
+
+
+def test_nr_l_h1_missing_key_fails_closed(tmp_path):
+    """NR-L-H1 / T-L-12 / SR-SUPPLY / V-SIGNATURE: Missing keys fail before RPM."""
+    manifest = tmp_path / "manifest"
+    manifest.write_text(f"nmap-4:7.92-11.fc44.x86_64\t{SRPM}\tMIT\n")
+    srpm = tmp_path / SRPM
+    srpm.write_bytes(b"fixture")
+    rpm = tmp_path / "rpm"
+    rpm.write_text("fixture")
+    rpm.chmod(0o700)
+    with patch.object(verifier, "RPM_BIN", rpm), patch.object(verifier.subprocess, "run") as run:
+        with pytest.raises(ValueError, match="Unable to open Fedora GPG key"):
+            verifier.verify_srpm_match(manifest, srpm_file=srpm, gpg_key=tmp_path / "missing")
+        run.assert_not_called()

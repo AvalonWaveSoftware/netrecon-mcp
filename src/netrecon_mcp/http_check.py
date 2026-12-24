@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import re
+import select
 import socket
 import ssl
 import threading
@@ -178,15 +180,29 @@ def _resolve(
         future.cancel()
 
 
-def _connect(ip: str, port: int, deadline: float) -> socket.socket:
+def _connect(
+    ip: str, port: int, deadline: float, cancel_event: threading.Event | None = None
+) -> socket.socket:
     address = ipaddress.ip_address(ip)
     sock = socket.socket(
         socket.AF_INET if address.version == 4 else socket.AF_INET6,
         socket.SOCK_STREAM,
     )
     try:
-        _set_io_timeout(sock, deadline)
-        sock.connect((ip, port) if address.version == 4 else (ip, port, 0, 0))
+        sock.setblocking(False)
+        result = sock.connect_ex((ip, port) if address.version == 4 else (ip, port, 0, 0))
+        if result not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, errno.EINTR):
+            raise OSError(result, "TCP connection failed")
+        connect_deadline = min(deadline, time.monotonic() + IDLE_IO_TIMEOUT)
+        while result != 0:
+            remaining = _remaining(connect_deadline, cancel_event)
+            _, writable, exceptional = select.select([], [sock], [sock], min(0.05, remaining))
+            if writable or exceptional:
+                result = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if result:
+                    raise OSError(result, "TCP connection failed")
+        _remaining(deadline, cancel_event)
+        _set_io_timeout(sock, deadline, cancel_event)
         return sock
     except BaseException:
         sock.close()
@@ -546,7 +562,8 @@ def run_http_check(
             )
             connect_port = port if connect_port is None else connect_port
             try:
-                with _connect(ip, connect_port, deadline) as plain:
+                with (_connect(ip, connect_port, deadline, _cancel_event) if _cancel_event is not None
+                      else _connect(ip, connect_port, deadline)) as plain:
                     with _deadline_watchdog(plain, deadline, _cancel_event):
                         sock: socket.socket = plain
                         if scheme == "https":
@@ -592,7 +609,8 @@ def run_http_check(
                     "truncated": False,
                 }
                 try:
-                    with _connect(ip, connect_port, deadline) as diagnostic:
+                    with (_connect(ip, connect_port, deadline, _cancel_event) if _cancel_event is not None
+                          else _connect(ip, connect_port, deadline)) as diagnostic:
                         with _deadline_watchdog(diagnostic, deadline, _cancel_event):
                             context = _context(False)
                             with _tls_handshake(

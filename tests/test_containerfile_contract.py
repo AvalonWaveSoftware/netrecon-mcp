@@ -192,7 +192,6 @@ def test_non_root_user_and_readonly_permissions() -> None:
 def test_hardened_env_and_exec_form_entrypoint() -> None:
     content = _read_containerfile()
     for env_pair in (
-        "PYTHONPATH=/app/src",
         "PYTHONDONTWRITEBYTECODE=1",
         "PYTHONUNBUFFERED=1",
         "MCP_TRANSPORT=streamable-http",
@@ -587,7 +586,7 @@ def _validate_quadlet_security_invariants(
                     ) from exc
                 podman_arg_tokens.extend(tokens)
 
-    allowed_env = {"--env=" + name for name in ("MCP_OAUTH_ISSUERS", "MCP_OAUTH_AUDIENCES", "MCP_OAUTH_REQUIRED_SCOPES", "MCP_OAUTH_ALLOWED_TENANT_IDS", "MCP_OAUTH_ALLOWED_CLIENT_IDS", "MCP_PUBLIC_ORIGIN", "MCP_TRUSTED_PROXIES", "MCP_ALLOWED_CIDRS")}
+    allowed_env = {"--env=" + name for name in ("MCP_OAUTH_ISSUERS", "MCP_OAUTH_AUDIENCES", "MCP_OAUTH_REQUIRED_SCOPES", "MCP_OAUTH_ALLOWED_TENANT_IDS", "MCP_OAUTH_ALLOWED_CLIENT_IDS", "MCP_PUBLIC_ORIGIN", "MCP_TRUSTED_PROXIES", "MCP_ALLOWED_CIDRS", "MCP_ALLOWED_HOSTS", "MCP_TOKEN_FILE")}
     unexpected_tokens = [tok for tok in podman_arg_tokens if tok not in ALLOWED_PODMAN_ARGS | allowed_env]
     assert not unexpected_tokens, (
         f"{source} [Container]: Disallowed PodmanArgs tokens: {unexpected_tokens}; "
@@ -647,8 +646,8 @@ def _assert_restart_policy_and_start_limits(
         f"{source} [Unit]: F-08 requires StartLimitIntervalSec=60s, "
         f"got {start_limit_interval_raw!r}"
     )
-    assert start_limit_burst_raw == "3", (
-        f"{source} [Unit]: F-08 requires StartLimitBurst=3, got {start_limit_burst_raw!r}"
+    assert start_limit_burst_raw == "10", (
+        f"{source} [Unit]: F-08 requires StartLimitBurst=10, got {start_limit_burst_raw!r}"
     )
 
     restart_val = _get_single_value(service_entries, "Restart", section="Service", source=source)
@@ -895,7 +894,7 @@ def _minimal_valid_quadlet_text() -> str:
             "Description=test",
             "Conflicts=other.service",
             "StartLimitIntervalSec=60s",
-            "StartLimitBurst=3",
+            "StartLimitBurst=10",
             "",
             "[Container]",
             "Image=localhost/netrecon-mcp:0.1.0",

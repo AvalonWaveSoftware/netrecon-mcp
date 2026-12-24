@@ -32,6 +32,27 @@ class RequestBudgetExceeded(ValueError):
     """Raised when remote HTTP fetches exceed MAX_REMOTE_REQUESTS."""
 
 
+class UniqueKeyLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate mapping keys."""
+
+
+def _construct_unique_mapping(loader, node, deep=False):
+    loader.flatten_mapping(node)
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in mapping
+        except TypeError as exc:
+            raise yaml.constructor.ConstructorError(None, None, 'unhashable mapping key', key_node.start_mark) from exc
+        if duplicate:
+            raise yaml.constructor.ConstructorError(None, None, 'duplicate mapping key', key_node.start_mark)
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping)
+
 def _has_dot_segment(path_str):
     return any(part in ('.', '..') for part in path_str.split('/'))
 
@@ -137,7 +158,7 @@ def parse_bounded_yaml(source, max_nodes=None, max_depth=None):
     depth_limit = MAX_YAML_DEPTH if max_depth is None else max_depth
     root = yaml.compose(source, Loader=yaml.SafeLoader)
     _check_yaml_node_budget(root, max_nodes=node_limit, max_depth=depth_limit)
-    data = yaml.safe_load(source)
+    data = yaml.load(source, Loader=UniqueKeyLoader)
     active = set()
     visited_count = 0
 
@@ -331,7 +352,10 @@ def _inspect_remote(
         errors.append(f'{kind} nesting exceeds {depth_limit}')
         return
     if key in visited:
-        return
+        if depth + visited[key] > depth_limit:
+            errors.append(f'nesting exceeds {depth_limit}')
+        return visited[key]
+    height = 0
     commit_key = (current_repo.lower(), current_sha.lower())
     if depth and commit_key not in verified_commits:
         try:
@@ -350,8 +374,8 @@ def _inspect_remote(
             errors.append('nested commit lookup failed: ' + current_action)
             return
 
+    active_workflows.add(key)
     if is_reusable:
-        active_workflows.add(key)
         url = (
             'https://raw.githubusercontent.com/'
             + current_repo
@@ -377,7 +401,7 @@ def _inspect_remote(
                 if value.startswith('./'):
                     if local_reusable_workflow(value):
                         nested_action = current_repo + '/' + value[2:]
-                        _inspect_remote(
+                        child_height = _inspect_remote(
                             nested_action,
                             current_sha,
                             depth + 1,
@@ -390,13 +414,14 @@ def _inspect_remote(
                             bounded_fetch,
                             depth_limit,
                         )
+                        height = max(height, 1 + (child_height or 0))
                     else:
                         try:
                             nested_action = resolve_local_action(current_repo, value)
                         except ValueError as exc:
                             errors.append(str(exc))
                             continue
-                        _inspect_remote(
+                        child_height = _inspect_remote(
                             nested_action,
                             current_sha,
                             depth + 1,
@@ -409,12 +434,13 @@ def _inspect_remote(
                             bounded_fetch,
                             depth_limit,
                         )
+                        height = max(height, 1 + (child_height or 0))
                     continue
                 if not PIN.fullmatch(value) or _has_dot_segment(value.rsplit('@', 1)[0]):
                     errors.append('mutable transitive ref: ' + value)
                     continue
                 nested_action, nested_sha = value.rsplit('@', 1)
-                _inspect_remote(
+                child_height = _inspect_remote(
                     nested_action,
                     nested_sha,
                     depth + 1,
@@ -427,6 +453,7 @@ def _inspect_remote(
                     bounded_fetch,
                     depth_limit,
                 )
+                height = max(height, 1 + (child_height or 0))
         except RequestBudgetExceeded as exc:
             errors.append(str(exc))
         except (
@@ -440,10 +467,10 @@ def _inspect_remote(
             errors.append(f'reusable workflow lookup or parsing failed: {current_action}: {exc}')
         finally:
             active_workflows.discard(key)
-            visited.add(key)
-        return
+            visited[key] = height
+        return height
 
-    visited.add(key)
+    # Composite actions also participate in cycle detection.
     base = 'https://raw.githubusercontent.com/' + current_repo + '/' + current_sha + '/'
     if subpath:
         base += subpath + '/'
@@ -480,7 +507,7 @@ def _inspect_remote(
                     except ValueError as exc:
                         errors.append(str(exc))
                         continue
-                    _inspect_remote(
+                    child_height = _inspect_remote(
                         nested_action,
                         current_sha,
                         depth + 1,
@@ -493,12 +520,13 @@ def _inspect_remote(
                         bounded_fetch,
                         depth_limit,
                     )
+                    height = max(height, 1 + (child_height or 0))
                     continue
                 if not PIN.fullmatch(value) or _has_dot_segment(value.rsplit('@', 1)[0]):
                     errors.append('mutable transitive ref: ' + value)
                     continue
                 nested_action, nested_sha = value.rsplit('@', 1)
-                _inspect_remote(
+                child_height = _inspect_remote(
                     nested_action,
                     nested_sha,
                     depth + 1,
@@ -511,10 +539,15 @@ def _inspect_remote(
                     bounded_fetch,
                     depth_limit,
                 )
+                height = max(height, 1 + (child_height or 0))
     except RequestBudgetExceeded as exc:
         errors.append(str(exc))
     except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
         errors.append(f'action metadata lookup or parsing failed: {current_action}: {exc}')
+    finally:
+        active_workflows.discard(key)
+        visited[key] = height
+    return height
 
 
 def verify_online(
@@ -535,6 +568,9 @@ def verify_online(
     budget = [0] if request_budget is None else request_budget
     bounded_fetch = _make_bounded_fetch(budget, request_limit)
     try:
+        if budget[0] >= request_limit:
+            raise RequestBudgetExceeded(f'remote request budget exceeded ({request_limit})')
+        budget[0] += 1
         result = subprocess.run(
             ['git', 'ls-remote', '--tags', 'https://github.com/' + repo + '.git', ref, ref + '^{}'],
             check=True,
@@ -546,6 +582,9 @@ def verify_online(
         peeled = refs.get(ref + '^{}', refs.get(ref, 'missing'))
         if peeled.lower() != sha.lower():
             errors.append('tag missing or peeled SHA mismatch')
+    except RequestBudgetExceeded as exc:
+        errors.append(str(exc))
+        return errors, peeled, status, transitive
     except (OSError, subprocess.SubprocessError, ValueError):
         errors.append('tag lookup failed')
     headers = _github_headers()
@@ -571,7 +610,7 @@ def verify_online(
     except (OSError, ValueError):
         errors.append('commit lookup failed')
 
-    visited = set()
+    visited = {}
     active_workflows = set()
     _inspect_remote(
         action,
@@ -607,11 +646,12 @@ def verify_local_reusable_workflow(
     bounded_fetch = _make_bounded_fetch(budget, request_limit)
     headers = _github_headers()
     commits = set() if verified_commits is None else verified_commits
-    remote_visited = set()
+    remote_visited = {}
     remote_active = set()
-    local_visited = set()
+    local_visited = {}
     local_active = {caller_rel} if caller_rel else set()
-    local_action_visited = set()
+    local_action_visited = {}
+    local_action_active = set()
     root_resolved = Path(repo_root).resolve()
 
     def inspect_local_action(local_ref, depth):
@@ -624,25 +664,34 @@ def verify_local_reusable_workflow(
         if depth > depth_limit:
             errors.append(f'composite action nesting exceeds {depth_limit}')
             return
+        if rel_dir in local_action_active:
+            errors.append('composite action cycle detected: ' + local_ref)
+            return 0
         if rel_dir in local_action_visited:
-            return
-        local_action_visited.add(rel_dir)
+            if depth + local_action_visited[rel_dir] > depth_limit:
+                errors.append(f'composite action nesting exceeds {depth_limit}')
+            return local_action_visited[rel_dir]
+        height = 0
+        local_action_active.add(rel_dir)
         meta_path = None
         for candidate_name in ('action.yml', 'action.yaml'):
             candidate = action_dir / candidate_name
             if candidate.is_symlink():
                 errors.append('symlink local action metadata not allowed: ' + local_ref)
+                local_action_active.discard(rel_dir)
                 return
             if candidate.exists():
                 resolved_meta = candidate.resolve(strict=True)
                 if not resolved_meta.is_relative_to(root_resolved) or not resolved_meta.is_file():
                     errors.append('local action metadata escapes repo root: ' + local_ref)
+                    local_action_active.discard(rel_dir)
                     return
                 meta_path = resolved_meta
                 break
         if meta_path is None:
             errors.append('local action metadata not found: ' + local_ref)
-            return
+            local_action_active.discard(rel_dir)
+            return 0
         try:
             metadata = bounded_yaml(meta_path.read_text(encoding='utf-8'))
             if not isinstance(metadata, dict) or not isinstance(metadata.get('runs'), dict):
@@ -661,14 +710,14 @@ def verify_local_reusable_workflow(
                         raise ValueError('invalid transitive reference')
                     transitive.append(value)
                     if value.startswith('./'):
-                        inspect_local_action(value, depth + 1)
+                        height = max(height, 1 + (inspect_local_action(value, depth + 1) or 0))
                         continue
                     if not PIN.fullmatch(value) or _has_dot_segment(value.rsplit('@', 1)[0]):
                         errors.append('mutable transitive ref: ' + value)
                         continue
                     if online:
                         nested_action, nested_sha = value.rsplit('@', 1)
-                        _inspect_remote(
+                        child_height = _inspect_remote(
                             nested_action,
                             nested_sha,
                             depth + 1,
@@ -681,10 +730,15 @@ def verify_local_reusable_workflow(
                             bounded_fetch,
                             depth_limit,
                         )
+                        height = max(height, 1 + (child_height or 0))
         except RequestBudgetExceeded as exc:
             errors.append(str(exc))
         except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
             errors.append(f'local action lookup or parsing failed: {local_ref}: {exc}')
+        finally:
+            local_action_active.discard(rel_dir)
+            local_action_visited[rel_dir] = height
+        return height
 
     def inspect_local_workflow(wf_ref, depth):
         if not local_reusable_workflow(wf_ref):
@@ -698,7 +752,10 @@ def verify_local_reusable_workflow(
             errors.append(f'reusable workflow nesting exceeds {depth_limit}')
             return
         if rel_key in local_visited:
-            return
+            if depth + local_visited[rel_key] > depth_limit:
+                errors.append(f'reusable workflow nesting exceeds {depth_limit}')
+            return local_visited[rel_key]
+        height = 0
         local_active.add(rel_key)
         try:
             resolved = resolve_local_workflow_file(root_resolved, wf_ref)
@@ -713,16 +770,16 @@ def verify_local_reusable_workflow(
                 transitive.append(value)
                 if value.startswith('./'):
                     if local_reusable_workflow(value):
-                        inspect_local_workflow(value, depth + 1)
+                        height = max(height, 1 + (inspect_local_workflow(value, depth + 1) or 0))
                     else:
-                        inspect_local_action(value, depth + 1)
+                        height = max(height, 1 + (inspect_local_action(value, depth + 1) or 0))
                     continue
                 if not PIN.fullmatch(value) or _has_dot_segment(value.rsplit('@', 1)[0]):
                     errors.append('mutable transitive ref: ' + value)
                     continue
                 if online:
                     nested_action, nested_sha = value.rsplit('@', 1)
-                    _inspect_remote(
+                    child_height = _inspect_remote(
                         nested_action,
                         nested_sha,
                         depth + 1,
@@ -735,6 +792,7 @@ def verify_local_reusable_workflow(
                         bounded_fetch,
                         depth_limit,
                     )
+                    height = max(height, 1 + (child_height or 0))
         except RequestBudgetExceeded as exc:
             errors.append(str(exc))
         except (
@@ -748,7 +806,8 @@ def verify_local_reusable_workflow(
             errors.append(f'local reusable workflow lookup or parsing failed: {wf_ref}: {exc}')
         finally:
             local_active.discard(rel_key)
-            local_visited.add(rel_key)
+            local_visited[rel_key] = height
+        return height
 
     inspect_local_workflow(ref, 1)
     return errors, transitive

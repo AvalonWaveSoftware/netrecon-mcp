@@ -6,7 +6,7 @@
 # Security notice (fail-closed):
 # - NO private key exists in this repository or in CI/CD secrets.
 # - Replace this file with the custodian-generated production Cosign ECDSA
-#   public key before deploying /etc/containers/keys/netrecon-mcp-cosign.pub
+#   public key before deploying /etc/pki/containers/netrecon-mcp-cosign.pub
 #   for Fedora CoreOS sigstoreSigned policy enforcement.
 -----BEGIN PUBLIC KEY-----
 PLACEHOLDER-TEST-PUBLIC-KEY-DO-NOT-USE-IN-PRODUCTION

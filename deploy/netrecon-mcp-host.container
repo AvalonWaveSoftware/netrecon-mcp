@@ -4,7 +4,9 @@ Description=netrecon-mcp (Hardened read-only network reconnaissance MCP server)
 Conflicts=netrecon-mcp.service
 Before=netrecon-mcp.service
 StartLimitIntervalSec=60s
-StartLimitBurst=3
+StartLimitBurst=10
+ConditionPathExists=|/var/lib/containers/storage/secrets
+ConditionPathExists=|/etc/systemd/system/netrecon-mcp.service.d/oauth.conf
 
 [Container]
 ContainerName=netrecon-mcp
@@ -46,6 +48,8 @@ Environment=MCP_TRANSPORT=streamable-http
 Environment=MCP_BIND_HOST=127.0.0.1
 Environment=MCP_BIND_PORT=8080
 Environment=MCP_ALLOWED_HOSTS=127.0.0.1:8080,localhost:8080
+PodmanArgs=--env=MCP_ALLOWED_HOSTS
+PodmanArgs=--env=MCP_TOKEN_FILE
 
 [Service]
 MemoryMax=256M

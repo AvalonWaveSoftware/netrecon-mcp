@@ -30,6 +30,15 @@ def test_load_config_defaults() -> None:
     assert cfg.allowed_origins == ()
     assert cfg.allowed_cidrs == ()
     assert cfg.whois_server is None
+    assert cfg.static_token is None
+    assert cfg.oauth_enabled is False
+    assert cfg.oauth_issuers == ()
+    assert cfg.oauth_audiences == ()
+    assert cfg.oauth_required_scopes == ()
+    assert cfg.oauth_allowed_tenant_ids == ()
+    assert cfg.oauth_allowed_client_ids == ()
+    assert cfg.public_origin is None
+    assert cfg.trusted_proxies == ()
 
 
 def test_load_config_valid_custom_values() -> None:
@@ -196,6 +205,7 @@ def test_load_config_never_accepts_env_var_token(ephemeral_token: str) -> None:
         "MCP_TOKEN": ephemeral_token,
         "MCP_BEARER_TOKEN": ephemeral_token,
         "BEARER_TOKEN": ephemeral_token,
+        "MCP_STATIC_TOKEN": ephemeral_token,
     }
     try:
         cfg = load_config(env)
@@ -204,6 +214,7 @@ def test_load_config_never_accepts_env_var_token(ephemeral_token: str) -> None:
 
     assert not hasattr(cfg, "token")
     assert not hasattr(cfg, "bearer_token")
+    assert cfg.static_token is None
     assert cfg.token_file == "/run/secrets/netrecon_token"
 
 

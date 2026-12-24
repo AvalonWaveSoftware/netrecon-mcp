@@ -65,7 +65,7 @@ def _make_srpm_fixture(tmp_path: Path, payload: bytes) -> tuple[Path, Path, Path
 def _fake_rpm_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
     if "-qp" in argv:
         return subprocess.CompletedProcess(argv, 0, f"1\t(none)\tnmap\t4\t{SRPM_NAME}\n", "")
-    return subprocess.CompletedProcess(argv, 0, "OK\n", "")
+    return subprocess.CompletedProcess(argv, 0, "RSA signature: OK\n", "")
 
 
 # ---------------------------------------------------------------------------
@@ -295,7 +295,7 @@ def test_srpm_copy_rejects_oversized_file_and_cleans_temp_dir(
         patch.object(verifier.subprocess, "run") as mock_run,
     ):
         with pytest.raises(ValueError, match=r"SRPM exceeds maximum allowed size of 1024 bytes"):
-            verifier.verify_srpm_match(manifest, srpm_file=srpm_path, skip_signature=True)
+            verifier.verify_srpm_match(manifest, srpm_file=srpm_path)
 
     mock_run.assert_not_called()
     assert len(created_dirs) == 1
@@ -335,7 +335,7 @@ def test_srpm_streaming_copy_enforces_byte_cap_even_if_fstat_size_grows(
         patch.object(verifier.subprocess, "run") as mock_run,
     ):
         with pytest.raises(ValueError, match=r"SRPM exceeds maximum allowed size of 1024 bytes"):
-            verifier.verify_srpm_match(manifest, srpm_file=srpm_path, skip_signature=True)
+            verifier.verify_srpm_match(manifest, srpm_file=srpm_path)
 
     mock_run.assert_not_called()
     assert len(created_dirs) == 1
@@ -359,11 +359,12 @@ def test_srpm_verification_no_fd_leaks_and_reads_manifest_once(
     with (
         patch.object(verifier, "RPM_BIN", rpm_bin),
         patch.object(verifier.subprocess, "run", side_effect=_fake_rpm_run),
+        patch.object(verifier, "_verify_fedora_key", return_value="test key"),
         patch.object(
             verifier, "parse_rpm_manifest", wraps=verifier.parse_rpm_manifest
         ) as parse_spy,
     ):
-        result = verifier.verify_srpm_match(manifest, srpm_file=srpm_path, skip_signature=True)
+        result = verifier.verify_srpm_match(manifest, srpm_file=srpm_path)
     after_normal = _count_open_fds()
     assert result["srpm_sha256"] == hashlib.sha256(payload).hexdigest()
     assert parse_spy.call_count == 1
@@ -377,7 +378,7 @@ def test_srpm_verification_no_fd_leaks_and_reads_manifest_once(
     before_oversized = _count_open_fds()
     with patch.object(verifier, "RPM_BIN", ov_rpm):
         with pytest.raises(ValueError, match=r"SRPM exceeds maximum allowed size of 1024 bytes"):
-            verifier.verify_srpm_match(ov_manifest, srpm_file=ov_srpm, skip_signature=True)
+            verifier.verify_srpm_match(ov_manifest, srpm_file=ov_srpm)
     after_oversized = _count_open_fds()
     assert after_oversized <= before_oversized
 
@@ -426,7 +427,7 @@ def test_srpm_verification_no_fd_leaks_and_reads_manifest_once(
         ):
             expected_msg = f"simulated os.fdopen failure on call {fail_on_call}"
             with pytest.raises(OSError, match=expected_msg):
-                verifier.verify_srpm_match(manifest, srpm_file=srpm_path, skip_signature=True)
+                verifier.verify_srpm_match(manifest, srpm_file=srpm_path)
         after_full = _count_open_fds()
         assert full_calls == fail_on_call
         assert after_full <= before_full

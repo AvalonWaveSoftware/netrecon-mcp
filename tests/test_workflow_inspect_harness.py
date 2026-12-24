@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -87,6 +88,8 @@ def inspect_labels():
 def test_workflow_label_check_executes_and_cleans_up(tmp_path, filename, step, image):
     text = (ROOT / ".github" / "workflows" / filename).read_text(encoding="utf-8")
     script = label_check(text, step)
+    assert "/usr/bin/python3 -I -S" in script
+    script = script.replace("/usr/bin/python3", shlex.quote(sys.executable))
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "python3").symlink_to(sys.executable)
@@ -113,7 +116,7 @@ def test_workflow_label_check_executes_and_cleans_up(tmp_path, filename, step, i
         "BUILD_DATE": "2026-01-02T03:04:05Z",
     }
     result = subprocess.run(
-        ["bash", "-eo", "pipefail", "-c", script],
+        ["/bin/bash", "-eo", "pipefail", "-c", script],
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -135,3 +138,30 @@ def test_workflow_run_blocks_avoid_unsafe_interpolation_and_piped_heredocs(
     for block in blocks:
         assert not re.search(r"\|\s*(?:[^\s|]*/)?python3\s+-\s*<<", block)
         assert not re.search(r"\$\{\{.*?\}\}", block, re.DOTALL)
+
+
+@pytest.mark.parametrize(("filename", "_step", "_image"), WORKFLOWS)
+def test_workflow_container_secret_permissions(tmp_path, filename, _step, _image):
+    text = (ROOT / ".github" / "workflows" / filename).read_text(encoding="utf-8")
+    lines = [
+        line.strip() for line in text.splitlines()
+        if "stat -c" in line and "/run/secrets" in line
+    ]
+    assert len(lines) == 2
+    stat_stub = tmp_path / "stat"
+    stat_stub.write_text(
+        '#!/bin/bash\n'
+        'case "$1:$2:$3" in\n'
+        '  -c:%u:%g:%a:/run/secrets) echo 0:0:555 ;;\n'
+        '  -c:%u:%g:%a:%s:/run/secrets/netrecon_mcp_bearer_token) echo 0:0:444:0 ;;\n'
+        '  *) exit 1 ;;\n'
+        'esac\n',
+        encoding="utf-8",
+    )
+    stat_stub.chmod(0o755)
+    env = os.environ | {"PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]}
+    result = subprocess.run(
+        ["/bin/bash", "-e", "-c", "\n".join(lines)], env=env,
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr

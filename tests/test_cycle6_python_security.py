@@ -36,27 +36,33 @@ def test_srpm_snapshot_survives_original_replacement_and_is_cleaned(tmp_path, fa
     paths = []
 
     def run(argv, **kwargs):
+        assert kwargs["shell"] is False
+        if "--import" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
         private = Path(argv[-1])
         paths.append(private)
         assert argv[-2] == "--" and private != source
         assert stat.S_IMODE(private.parent.stat().st_mode) == 0o700
         assert stat.S_IMODE(private.stat().st_mode) == 0o600
         assert private.read_bytes() == original
-        assert kwargs["shell"] is False
         if len(paths) == 1:
             source.unlink()
             source.write_bytes(b"tampered")
-        output = f"1\t(none)\tnmap\t4\t{name}\n" if "-qp" in argv else "OK\n"
+        output = f"1\t(none)\tnmap\t4\t{name}\n" if "-qp" in argv else "RSA signature: OK\n"
         return subprocess.CompletedProcess(argv, int(fail and "-K" in argv), output, "failure" if fail else "")
 
-    with patch.object(verifier, "RPM_BIN", rpm), patch.object(verifier.subprocess, "run", side_effect=run):
+    with (
+        patch.object(verifier, "RPM_BIN", rpm),
+        patch.object(verifier, "_verify_fedora_key", return_value="test key"),
+        patch.object(verifier.subprocess, "run", side_effect=run),
+    ):
         if fail:
             with pytest.raises(ValueError):
-                verifier.verify_srpm_match(manifest, srpm_file=source, skip_signature=True)
+                verifier.verify_srpm_match(manifest, srpm_file=source)
         else:
-            result = verifier.verify_srpm_match(manifest, srpm_file=source, skip_signature=True)
+            result = verifier.verify_srpm_match(manifest, srpm_file=source)
             assert result["srpm_sha256"] == hashlib.sha256(original).hexdigest()
-    assert len(paths) == 2 and paths[0] == paths[1]
+    assert len(paths) == 3 and len(set(paths)) == 1
     assert not paths[0].parent.exists()
 
 

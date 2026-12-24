@@ -136,7 +136,8 @@ def test_nested_local_composite_cycle_and_depth_bound(monkeypatch):
         sub_url: 'runs:\n  using: composite\n  steps:\n    - uses: ./\n',
     }
     setup_online(monkeypatch, metadata)
-    assert not pins.verify_online('owner/repo', SHA, 'v1.0.0')[0]
+    errors = pins.verify_online('owner/repo', SHA, 'v1.0.0')[0]
+    assert any('composite action cycle detected' in error for error in errors)
 
     deep = {root_url: 'runs:\n  using: composite\n  steps:\n    - uses: ./s1\n'}
     for i in range(1, 7):

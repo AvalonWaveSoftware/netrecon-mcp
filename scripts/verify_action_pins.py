@@ -345,7 +345,8 @@ def _inspect_remote(
     key = (current_repo.lower(), subpath, current_sha.lower())
     is_reusable = reusable_workflow(current_action)
     if key in active_workflows:
-        errors.append('reusable workflow cycle detected: ' + current_action)
+        kind = 'reusable workflow' if is_reusable else 'composite action'
+        errors.append(kind + ' cycle detected: ' + current_action)
         return
     if depth > depth_limit:
         kind = 'reusable workflow' if is_reusable else 'composite action'

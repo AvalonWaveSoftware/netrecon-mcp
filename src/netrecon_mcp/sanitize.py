@@ -65,9 +65,10 @@ def sanitize_url_for_audit(url: str) -> str:
                 host = str(ipaddress.IPv4Address(raw_host))
             except ValueError:
                 host = validate_hostname(raw_host)
-        if suffix:
-            if not re.fullmatch(r":[0-9]{1,5}", suffix) or not 1 <= int(suffix[1:]) <= 65535:
-                return ""
+        if suffix and (
+            not re.fullmatch(r":[0-9]{1,5}", suffix) or not 1 <= int(suffix[1:]) <= 65535
+        ):
+            return ""
         return f"{parts.scheme.lower()}://{host}{suffix}"
     except (ValueError, TypeError):
         return ""

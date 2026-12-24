@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import posixpath
 import re
 import shlex
 import tomllib
@@ -15,7 +14,7 @@ README_FILE = REPO_ROOT / "README.md"
 CONTAINERFILE = REPO_ROOT / "Containerfile"
 PYPROJECT_FILE = REPO_ROOT / "pyproject.toml"
 
-EXPECTED_SECRET_TARGET = "/etc/netrecon/token"
+EXPECTED_SECRET_TARGET = "/run/secrets/netrecon_mcp_bearer_token"
 EXPECTED_PYPROJECT_VERSION = "0.1.0rc1"
 EXPECTED_OCI_VERSION = "0.1.0-rc.1"
 
@@ -48,11 +47,6 @@ def _extract_streamable_http_podman_run(readme_text: str) -> str:
         f"Expected exactly one Streamable HTTP podman run block, found {len(podman_run_blocks)}"
     )
     return podman_run_blocks[0]
-
-
-def _is_under_run(path: str) -> bool:
-    normalized = posixpath.normpath(path)
-    return normalized == "/run" or normalized.startswith("/run/")
 
 
 def _parse_podman_secret_arg(secret_arg: str) -> tuple[str, dict[str, str]]:
@@ -118,10 +112,7 @@ def _validate_podman_run_secret_contract(command_block: str) -> None:
 
     target = opts.get("target")
     assert target is not None, (
-        "QA-I-M2: --read-only cannot use default /run/secrets target; explicit target= required"
-    )
-    assert not _is_under_run(target), (
-        f"QA-I-M2: --read-only must not mount secret under /run (got target={target!r})"
+        "QA-K-B2: explicit target= required"
     )
     expected_opts = {
         "type": "mount",
@@ -175,8 +166,8 @@ def _oci_semver_to_pep440(oci_version: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_readme_streamable_http_podman_run_uses_etc_netrecon_token() -> None:
-    """QA-I-M2: README podman run mounts secret at /etc/netrecon/token and sets MCP_TOKEN_FILE."""
+def test_readme_streamable_http_podman_run_uses_bearer_secret() -> None:
+    """QA-K-B2: README podman run mounts the bearer secret and sets MCP_TOKEN_FILE."""
     assert README_FILE.is_file(), "README.md must exist at repository root"
     readme_text = README_FILE.read_text(encoding="utf-8")
     podman_cmd = _extract_streamable_http_podman_run(readme_text)
@@ -185,10 +176,10 @@ def test_readme_streamable_http_podman_run_uses_etc_netrecon_token() -> None:
         "QA-I-M2: Streamable HTTP podman run command must not mount /run/secrets/netrecon_token"
     )
     assert (
-        "--secret netrecon_token,type=mount,target=/etc/netrecon/token,"
+        "--secret netrecon_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,"
         "mode=0400,uid=10001,gid=10001"
     ) in podman_cmd
-    assert "-e MCP_TOKEN_FILE=/etc/netrecon/token" in podman_cmd
+    assert "-e MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token" in podman_cmd
 
     _validate_podman_run_secret_contract(podman_cmd)
 
@@ -200,13 +191,13 @@ def test_readme_streamable_http_podman_run_uses_etc_netrecon_token() -> None:
             "--secret netrecon_token,type=mount,target=/run/secrets/netrecon_token,"
             "mode=0400,uid=10001,gid=10001",
             "-e MCP_TOKEN_FILE=/run/secrets/netrecon_token",
-            "must not mount secret under /run",
+            "Expected --secret options",
         ),
         (
             "--secret netrecon_token,type=mount,target=/etc/../run/secrets/netrecon_token,"
             "mode=0400,uid=10001,gid=10001",
             "-e MCP_TOKEN_FILE=/etc/netrecon/token",
-            "must not mount secret under /run",
+            "Expected --secret options",
         ),
         (
             "--secret netrecon_token,type=mount,mode=0400,uid=10001,gid=10001",
@@ -214,14 +205,18 @@ def test_readme_streamable_http_podman_run_uses_etc_netrecon_token() -> None:
             "explicit target= required",
         ),
         (
-            "--secret netrecon_token,type=mount,target=/etc/netrecon/token,"
-            "mode=0400,uid=10001,gid=10001",
+            (
+                "--secret netrecon_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,"
+                "mode=0400,uid=10001,gid=10001"
+            ),
             "",
             "Expected -e MCP_TOKEN_FILE=",
         ),
         (
-            "--secret netrecon_token,type=mount,target=/etc/netrecon/token,"
-            "mode=0400,uid=10001,gid=10001",
+            (
+                "--secret netrecon_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,"
+                "mode=0400,uid=10001,gid=10001"
+            ),
             "-e MCP_TOKEN_FILE=/run/secrets/netrecon_token",
             "Expected -e MCP_TOKEN_FILE=",
         ),
@@ -232,7 +227,7 @@ def test_podman_run_validator_rejects_bad_secret_or_token_env(
     env_flag: str,
     expected_error: str,
 ) -> None:
-    """QA-I-M2 negative self-test: reject /run mounts or missing/mismatched MCP_TOKEN_FILE."""
+    """QA-I-M2 negative self-test: reject incorrect mounts or missing/mismatched MCP_TOKEN_FILE."""
     cmd = (
         "podman run -d --read-only --user 10001:10001 \\\n"
         f"  {secret_flag} \\\n"

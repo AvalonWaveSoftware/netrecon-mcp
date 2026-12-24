@@ -6,7 +6,7 @@ Hardened, read-only network reconnaissance Model Context Protocol (MCP) server b
 
 Scanning requires authorization from the network owner.
 
-`netrecon-mcp` executes active network probes (`ping`, `nmap`, `tracepath`) and public registry/DNS queries (`dig`, `whois`). Operate this server **only** against domains, hosts, and IP ranges that you own or have explicit written authorization to assess. By default, non-self targets are allowed, including private, CGNAT and ULA addresses. Loopback, link-local, multicast, broadcast and unspecified addresses are blocked by fixed self-protection; set `MCP_ALLOWED_CIDRS` to restrict targets further.
+`netrecon-mcp` executes active network probes (`ping`, `nmap`, `tracepath`, `http_check`) and public registry/DNS queries (`dig`, `whois`). Operate this server **only** against domains, hosts, and IP ranges that you own or have explicit written authorization to assess. By default, non-self targets are allowed, including private, CGNAT and ULA addresses. Loopback, link-local, multicast, broadcast and unspecified addresses are blocked by fixed self-protection; set `MCP_ALLOWED_CIDRS` to restrict targets further.
 
 ## AI/LLM Client Indirect Prompt-Injection Notice
 
@@ -25,7 +25,7 @@ All six tools enforce strict JSON Schema input validation (`additionalProperties
 | `http_check` | HTTP(S) response check | Validated URL with bounded redirects, target validation and pinned DNS resolution. |
 | `tracepath` | Path MTU / hop discovery | Single validated IP or hostname (resolved once to numeric IP); numeric output (`-n`), bounded hops (`-m 12`) and timeout. |
 
-Every tool returns a common structured object (`ok`, `tool`, `exit_code`, `stdout`, `stderr`, `truncated`, `untrusted_output`, `error`) where `untrusted_output` is always `true` and `error` uses the closed error-code set (`INVALID_INPUT`, `TARGET_DENIED`, `RESOLUTION_FAILED`, `CAPABILITY_UNAVAILABLE`, `BUSY`, `TIMEOUT`, `TOOL_FAILED`, `INTERNAL_ERROR`).
+Every tool returns a common structured object (`ok`, `tool`, `exit_code`, `stdout`, `stderr`, `truncated`, `untrusted_output`, `error`) where `untrusted_output` is always `true` and `error` uses the closed error-code set (`INVALID_INPUT`, `TARGET_DENIED`, `CAPABILITY_UNAVAILABLE`, `BUSY`, `TIMEOUT`, `TOOL_FAILED`, `INTERNAL_ERROR`).
 
 ### `ping` Capability Profile
 

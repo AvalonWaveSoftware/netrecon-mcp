@@ -686,10 +686,18 @@ class OAuthValidator:
                     if not _DIGITS_RE.fullmatch(cl_clean) or int(cl_clean) > max_bytes:
                         raise _FetchError("Response exceeds size limit")
                 buf = bytearray()
-                async for chunk in response.aiter_raw():
-                    if len(buf) + len(chunk) > max_bytes:
+                if response.is_stream_consumed:
+                    # MockTransport can return a response constructed with buffered content.
+                    # Real streaming responses are consumed only through aiter_raw below.
+                    content = response.content
+                    if len(content) > max_bytes:
                         raise _FetchError("Response exceeds size limit")
-                    buf.extend(chunk)
+                    buf.extend(content)
+                else:
+                    async for chunk in response.aiter_raw():
+                        if len(buf) + len(chunk) > max_bytes:
+                            raise _FetchError("Response exceeds size limit")
+                        buf.extend(chunk)
         except _DiscoveryNotFoundError:
             raise
         except _FetchError:
@@ -741,10 +749,11 @@ class OAuthValidator:
 
         # Fast-fail before acquiring the per-issuer lock when cache is empty/expired
         # and the issuer is in its failure backoff cooldown window.
-        if entry is None or now >= entry.expires_at:
-            if now < self._issuer_failure_until.get(issuer, float("-inf")):
-                log_event("oauth_jwks_failure_backoff", issuer=issuer)
-                raise OAuthUnauthorizedError()
+        if (entry is None or now >= entry.expires_at) and now < self._issuer_failure_until.get(
+            issuer, float("-inf")
+        ):
+            log_event("oauth_jwks_failure_backoff", issuer=issuer)
+            raise OAuthUnauthorizedError()
 
         lock = self._locks.get(issuer)
         if lock is None:
@@ -919,14 +928,12 @@ class OAuthValidator:
                 raise OAuthUnauthorizedError()
             tid = tid_raw
 
-        if self._allowed_tenants:
-            if tid is None or tid not in self._allowed_tenants:
-                raise OAuthUnauthorizedError()
+        if self._allowed_tenants and (tid is None or tid not in self._allowed_tenants):
+            raise OAuthUnauthorizedError()
 
         expected_entra_tid = self._entra_issuer_tenants.get(verified_iss)
-        if expected_entra_tid is not None:
-            if tid is None or tid != expected_entra_tid:
-                raise OAuthUnauthorizedError()
+        if expected_entra_tid is not None and tid != expected_entra_tid:
+            raise OAuthUnauthorizedError()
 
         # Validate optional azp / appid client identity.
         azp_raw = claims.get("azp")

@@ -15,7 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -1077,9 +1077,9 @@ def test_nr_k_m4_http_audit_redacts_url_and_attributes_denied_hop(
                 b"HTTP/1.1 302 Found\r\n"
                 b"Location: http://blocked.example.test/reset/redirect-opaque?api_key=secret\r\n\r\n"
             )
-        def __enter__(self) -> RedirectSocket:
+        def __enter__(self) -> Self:
             return self
-        def __exit__(self, *args: Any) -> None:
+        def __exit__(self, *args: object) -> None:
             self.close()
         def settimeout(self, timeout: float) -> None:
             pass
@@ -1105,7 +1105,7 @@ def test_nr_k_m4_http_audit_redacts_url_and_attributes_denied_hop(
             "http_check", {"url": "http://entry.example.test/reset/initial-opaque?token=secret",
                            "method": "GET", "max_redirects": 1},
             config, ConcurrencyLimiter(),
-            resolver=lambda host: [denied_ip] if host == "blocked.example.test"
+            resolver=lambda host, denied_ip=denied_ip: [denied_ip] if host == "blocked.example.test"
             else ["198.51.100.10"],
         ))
         assert result["error"]["code"] == "TARGET_DENIED"
@@ -1282,7 +1282,7 @@ def test_nr_k_l7_resolution_and_denial_are_indistinguishable(
                            ("http_check", {"url": "http://example.test/", "method": "GET"})):
             errors = []
             for answer in ([], ["127.0.0.1"]):
-                result = await execute_tool(tool, args, cfg, limiter, resolver=lambda _: answer)
+                result = await execute_tool(tool, args, cfg, limiter, resolver=lambda _, answer=answer: answer)
                 errors.append(result["error"])
             assert errors == [{"code": "TARGET_DENIED", "message":
                                "Target is not permitted or could not be resolved"}] * 2
@@ -1295,8 +1295,8 @@ def test_nr_k_l7_resolution_and_denial_are_indistinguishable(
         ):
             errors = []
             for exception in (TargetResolutionError, TargetValidationError):
-                def fail(*args: Any, **kwargs: Any) -> Any:
-                    raise exception("private detail")
+                def fail(*args: Any, error_type: type[Exception] = exception, **kwargs: Any) -> Any:
+                    raise error_type("private detail")
                 async def async_fail(*args: Any, **kwargs: Any) -> Any:
                     return fail(*args, **kwargs)
                 with monkeypatch.context() as patch:

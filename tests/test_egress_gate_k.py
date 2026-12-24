@@ -1052,3 +1052,175 @@ def test_audit_event_zero_bearer_and_jwt_token_leakage(
     assert "token" not in log_rec
     assert "authorization" not in log_rec
     assert "[redacted]" in log_rec["detail"]
+
+
+def test_nr_k_m4_http_audit_redacts_url_and_attributes_denied_hop(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NR-K-M4 / SR-84 / T-85: Audit the denied hop and never URL credentials."""
+    from netrecon_mcp import tools
+    from netrecon_mcp.sanitize import sanitize_url_for_audit
+
+    assert sanitize_url_for_audit("https://user:pass@[2001:db8::1]:443/a?api_key=secret#frag") == (
+        "https://[2001:db8::1]:443/a"
+    )
+    assert sanitize_url_for_audit("https://user:pass@[broken?secret") == ""
+    class RedirectSocket:
+        def __init__(self) -> None:
+            self.data = bytearray(
+                b"HTTP/1.1 302 Found\r\n"
+                b"Location: http://blocked.example.test/private?api_key=secret\r\n\r\n"
+            )
+        def __enter__(self) -> RedirectSocket:
+            return self
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+        def settimeout(self, timeout: float) -> None:
+            pass
+        def sendall(self, data: bytes) -> None:
+            pass
+        def recv(self, size: int) -> bytes:
+            data = bytes(self.data[:size])
+            del self.data[:size]
+            return data
+        def close(self) -> None:
+            pass
+
+    def connect(ip: str, port: int, deadline: float) -> RedirectSocket:
+        assert ip == "198.51.100.10"
+        return RedirectSocket()
+
+    monkeypatch.setattr(http_check, "_connect", connect)
+    for denied_ip, config in (
+        ("127.0.0.1", load_config({})),
+        ("203.0.113.5", load_config({"MCP_ALLOWED_CIDRS": "198.51.100.0/24"})),
+    ):
+        result = asyncio.run(execute_tool(
+            "http_check", {"url": "http://entry.example.test/start?token=secret",
+                           "method": "GET", "max_redirects": 1},
+            config, ConcurrencyLimiter(),
+            resolver=lambda host: [denied_ip] if host == "blocked.example.test"
+            else ["198.51.100.10"],
+        ))
+        assert result["error"]["code"] == "TARGET_DENIED"
+        event = json.loads(capsys.readouterr().err)
+        assert event["target"] == "http://blocked.example.test/private"
+        assert event["resolved_ip"] == denied_ip
+        assert "secret" not in json.dumps(event)
+    assert tools._extract_audit_target("http_check", {"url": "https://u:p@example.test/x?q=s#f"}) == "https://example.test/x"
+
+
+def test_nr_k_m5_teredo_cidr_is_denied() -> None:
+    """NR-K-M5 / SR-79 / T-80: Teredo networks overlap fixed self-protection."""
+    for network in ("2001:0000:4136:e378:8000:63bf:80ff:fffe/128", "2001::/32"):
+        with pytest.raises(TargetDeniedError):
+            validate_cidr_target(network)
+
+
+def test_nr_k_m6_dns_saturation_and_http_cancellation() -> None:
+    """NR-K-M6 / SR-81 / T-82: DNS saturation is fail-fast and cancellation prompt."""
+    from netrecon_mcp import tools
+    from netrecon_mcp.runner import BusyError
+
+    release = threading.Event()
+    started = threading.Barrier(5)
+    def blocked(_host: str) -> list[str]:
+        started.wait(timeout=5)
+        release.wait(timeout=10)
+        return ["198.51.100.10"]
+
+    async def exercise() -> None:
+        tasks = [asyncio.create_task(tools._resolve_with_timeout(
+            f"host{i}.example.test", (), blocked, 10)) for i in range(4)]
+        try:
+            await asyncio.to_thread(started.wait, 5)
+            before = time.monotonic()
+            with pytest.raises(BusyError):
+                await tools._resolve_with_timeout("extra.example.test", (), blocked, 10)
+            assert time.monotonic() - before < 0.5
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            with pytest.raises(BusyError):
+                await tools._resolve_with_timeout("extra.example.test", (), blocked, 10)
+        finally:
+            release.set()
+
+    asyncio.run(exercise())
+    entered = threading.Event()
+    release_http = threading.Event()
+    def slow(_host: str) -> list[str]:
+        entered.set()
+        release_http.wait(10)
+        return ["198.51.100.10"]
+
+    async def cancel_http() -> None:
+        limiter = ConcurrencyLimiter(max_total=1, max_per_tool=1)
+        task = asyncio.create_task(execute_tool(
+            "http_check", {"url": "http://slow.example.test/", "method": "GET"},
+            load_config({}), limiter, resolver=slow))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            before = time.monotonic()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert time.monotonic() - before < 1.0
+            async with limiter.acquire("http_check"):
+                pass
+        finally:
+            release_http.set()
+    asyncio.run(cancel_http())
+
+
+def test_qa_k_m6_allowed_cidrs_do_not_restrict_dns_or_whois_servers(tmp_path: Path) -> None:
+    """QA-K-M6 / SR-81 / T-82: Resolver and WHOIS hops use fixed blocks only."""
+    cfg = load_config({"MCP_ALLOWED_CIDRS": "10.10.0.0/16"})
+    conf = tmp_path / "resolv.conf"
+    conf.write_text("nameserver 1.1.1.1\n", encoding="ascii")
+    calls: list[list[str]] = []
+    async def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        calls.append(argv)
+        referral = "refer: referral.example.test\n" if argv[0].endswith("whois") and sum(
+            item[0].endswith("whois") for item in calls) == 1 else ""
+        return CommandResult(exit_code=0, stdout=referral, stderr="", truncated=False)
+    async def exercise() -> None:
+        limiter = ConcurrencyLimiter()
+        for extra in ({"resolv_conf_path": str(conf)}, {"dig_server": "dns.example.test"}):
+            result = await execute_tool("dig_lookup", {"name": "example.com", "type": "A"},
+                                        cfg, limiter, runner=runner,
+                                        resolver=lambda _: ["9.9.9.9"], **extra)
+            assert result["ok"]
+        result = await execute_tool("whois_lookup", {"domain": "example.com"}, cfg, limiter,
+                                    runner=runner, resolver=lambda _: ["9.9.9.9"])
+        assert result["ok"]
+        result = await execute_tool("ping", {"target": "192.0.2.1"}, cfg, limiter, runner=runner)
+        assert result["error"]["code"] == "TARGET_DENIED"
+    asyncio.run(exercise())
+    assert len(calls) == 4
+    assert "@1.1.1.1" in calls[0] and "@9.9.9.9" in calls[1]
+    assert all("-h" in argv and "9.9.9.9" in argv for argv in calls[2:])
+
+
+def test_nr_k_l2_whois_explicit_no_recursion() -> None:
+    """NR-K-L2 / SR-81 / T-82: WHOIS pins its server and disables recursion."""
+    from netrecon_mcp.tools import build_whois_argv
+    argv = build_whois_argv("example.com", "192.0.2.43")
+    assert "--no-recursion" in argv
+    assert argv[argv.index("-h") + 1] == "192.0.2.43"
+
+
+def test_nr_k_l7_resolution_and_denial_are_indistinguishable() -> None:
+    """NR-K-L7 / SR-79 / T-80: DNS absence and policy denial share client error."""
+    cfg = load_config({})
+    async def exercise() -> None:
+        limiter = ConcurrencyLimiter()
+        for tool, args in (("ping", {"target": "example.test"}),
+                           ("http_check", {"url": "http://example.test/", "method": "GET"})):
+            errors = []
+            for answer in ([], ["127.0.0.1"]):
+                result = await execute_tool(tool, args, cfg, limiter, resolver=lambda _: answer)
+                errors.append(result["error"])
+            assert errors == [{"code": "TARGET_DENIED", "message":
+                               "Target is not permitted or could not be resolved"}] * 2
+    asyncio.run(exercise())

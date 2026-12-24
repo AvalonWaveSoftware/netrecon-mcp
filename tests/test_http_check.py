@@ -896,7 +896,7 @@ def test_http_check_dns_answer_cap_and_mixed_answer_rejection(
         )
         assert res_32["ok"] is True
 
-        # 33 answers fails with RESOLUTION_FAILED.
+        # 33 answers fails with TARGET_DENIED.
         res_33 = run_http_check(
             "http://many33.example.test/",
             "HEAD",
@@ -906,7 +906,7 @@ def test_http_check_dns_answer_cap_and_mixed_answer_rejection(
         )
         _assert_http_check_envelope_shape(res_33)
         assert res_33["ok"] is False
-        assert res_33["error"]["code"] == "RESOLUTION_FAILED"
+        assert res_33["error"]["code"] == "TARGET_DENIED"
 
     # Mixed allowed + self-protected answer sets must fail with TARGET_DENIED and zero sockets.
     monkeypatch.setattr(

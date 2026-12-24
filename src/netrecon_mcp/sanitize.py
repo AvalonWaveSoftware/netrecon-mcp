@@ -9,6 +9,7 @@ import sys
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 _ESCAPE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\|$)|[ -/]*[@-~]?)"
@@ -33,6 +34,22 @@ _DECISION_TO_EVENT = {
 _REQUEST_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar(
     "netrecon_request_context", default=None
 )
+
+
+def sanitize_url_for_audit(url: str) -> str:
+    """Remove URL credentials, query and fragment; fail closed on malformed URLs."""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            return ""
+        host = parts.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        port = parts.port
+        authority = host + (f":{port}" if port is not None else "")
+        return urlunsplit((parts.scheme.lower(), authority, parts.path, "", ""))
+    except (ValueError, TypeError):
+        return ""
 
 
 def sanitize_output(raw: bytes, max_bytes: int) -> tuple[str, bool]:

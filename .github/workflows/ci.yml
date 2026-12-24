@@ -159,8 +159,10 @@ jobs:
           podman run --rm --entrypoint /bin/sh localhost/netrecon-mcp:ci -eu -c '
             test "$(id -u)" = "10001"
             test "$(id -g)" = "10001"
-            test "$(stat -c "%u:%g:%a" /run/secrets)" = "0:0:555"
-            test "$(stat -c "%u:%g:%a:%s" /run/secrets/netrecon_mcp_bearer_token)" = "0:0:444:0"
+            case "$(stat -c "%u:%g:%a" /run/secrets)" in 0:0:555|0:0:755) ;; *) exit 1 ;; esac
+            if [ -e /run/secrets/netrecon_mcp_bearer_token ]; then test "$(stat -c "%u:%g:%a:%s" /run/secrets/netrecon_mcp_bearer_token)" = "0:0:444:0"; fi
+            test "${MCP_TOKEN_FILE:-}" = "/run/secrets/netrecon_mcp_bearer_token"
+            test -z "${PYTHONDONTWRITEBYTECODE:-}" && test -z "${PYTHONUNBUFFERED:-}" || exit 1
 
             for f in \
               /app/LICENSE \

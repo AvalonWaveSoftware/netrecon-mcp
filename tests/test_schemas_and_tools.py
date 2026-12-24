@@ -269,7 +269,7 @@ FLAG_INJECTION_PAYLOADS = [
 def test_execute_tool_rejects_command_and_flag_injection(
     tool_name: str, payload: str
 ) -> None:
-    """V-01, V-02: Command and flag injection payloads fail with INVALID_INPUT and never execute."""
+    """V-01, V-02: Command and flag injection payloads are denied and never execute."""
     cfg = load_config({})
     limiter = ConcurrencyLimiter()
     runner_called = False
@@ -297,7 +297,7 @@ def test_execute_tool_rejects_command_and_flag_injection(
     assert res["tool"] == tool_name
     assert res["untrusted_output"] is True
     assert res["error"] is not None
-    assert res["error"]["code"] == "INVALID_INPUT"
+    assert res["error"]["code"] == "TARGET_DENIED"
 
 
 def test_fixed_argv_templates() -> None:
@@ -484,7 +484,7 @@ def test_build_dig_argv_disambiguates_class_type_and_query_name(tricky_name: str
 def test_execute_tool_logs_security_events_without_raw_output(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """M-02: execute_tool emits tool_executed/tool_denied/tool_failed with safe metadata only."""
+    """M-02: execute_tool emits security events with safe metadata only."""
     cfg = load_config({})
     limiter = ConcurrencyLimiter()
     sample_stdout = "tool stdout line"
@@ -515,10 +515,10 @@ def test_execute_tool_logs_security_events_without_raw_output(
     assert sample_stdout not in captured.err
     assert sample_stderr not in captured.err
     events = [json.loads(line) for line in captured.err.splitlines() if line.strip()]
-    assert [ev["event"] for ev in events] == ["tool_executed", "tool_denied", "tool_failed"]
+    assert [ev["event"] for ev in events] == ["tool_executed", "tool_denied", "tool_denied"]
     assert events[0]["tool"] == "dig_lookup" and events[0]["decision"] == "allow"
     assert events[1]["error_code"] == "TARGET_DENIED"
-    assert events[2]["error_code"] == "INVALID_INPUT"
+    assert events[2]["error_code"] == "TARGET_DENIED"
 
 
 def test_whois_lookup_resolves_and_pins_configured_server() -> None:
@@ -712,7 +712,7 @@ def test_dig_lookup_accepts_underscore_labels_while_host_probes_reject(
         assert captured_argv == []
         assert res["ok"] is False
         assert res["error"] is not None
-        assert res["error"]["code"] == "INVALID_INPUT"
+        assert res["error"]["code"] == "TARGET_DENIED"
 
 
 def test_execute_tool_unknown_name_returns_unknown_without_echoing() -> None:
@@ -750,7 +750,7 @@ def test_execute_tool_unknown_name_logs_unknown_to_stderr(
 
 
 def test_invalid_hostname_fails_immediately_when_dns_executor_saturated() -> None:
-    """QA-C2-L2: Invalid hostnames fail immediately (<1s) with INVALID_INPUT without queueing on _DNS_EXECUTOR."""
+    """QA-C2-L2: Invalid hostnames fail immediately without queueing on _DNS_EXECUTOR."""
     from netrecon_mcp.targets import TargetValidationError
     from netrecon_mcp.tools import _DNS_EXECUTOR, _resolve_with_timeout
 
@@ -796,7 +796,7 @@ def test_invalid_hostname_fails_immediately_when_dns_executor_saturated() -> Non
         assert runner_called is False
         assert res["ok"] is False
         assert res["error"] is not None
-        assert res["error"]["code"] == "INVALID_INPUT"
+        assert res["error"]["code"] == "TARGET_DENIED"
     finally:
         release.set()
         for fut in futures:
@@ -804,7 +804,7 @@ def test_invalid_hostname_fails_immediately_when_dns_executor_saturated() -> Non
 
 
 def test_whois_lookup_invalid_domain_fails_before_resolving_whois_server() -> None:
-    """QA-C2-L2: Invalid whois domain fails with INVALID_INPUT before resolving config.whois_server."""
+    """QA-C2-L2: Invalid whois domain fails before resolving config.whois_server."""
     cfg = load_config({"MCP_WHOIS_SERVER": "whois.iana.org"})
     limiter = ConcurrencyLimiter()
     resolver_called = False
@@ -833,6 +833,6 @@ def test_whois_lookup_invalid_domain_fails_before_resolving_whois_server() -> No
     assert res["ok"] is False
     assert res["tool"] == "whois_lookup"
     assert res["error"] is not None
-    assert res["error"]["code"] == "INVALID_INPUT"
+    assert res["error"]["code"] == "TARGET_DENIED"
     assert resolver_called is False
     assert runner_called is False

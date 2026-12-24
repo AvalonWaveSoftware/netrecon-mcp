@@ -329,6 +329,7 @@ async def execute_tool(
         }
     audit_target: str | None = None
     audit_info: dict[str, Any] = {"resolved_ip": None}
+    audit_decision: str | None = None
     cancelled = False
     try:
         args = validate_tool_input(tool_name, arguments)
@@ -380,9 +381,10 @@ async def execute_tool(
             extra_error_code="CANCELLED",
         )
         raise
-    except (InputValidationError, TargetValidationError):
+    except InputValidationError:
         result["error"] = {"code": "INVALID_INPUT", "message": "Invalid tool input"}
-    except (TargetDeniedError, TargetResolutionError):
+    except (TargetValidationError, TargetDeniedError, TargetResolutionError) as exc:
+        audit_decision = "error" if isinstance(exc, TargetResolutionError) else "deny"
         result["error"] = {
             "code": "TARGET_DENIED", "message": "Target is not permitted or could not be resolved"
         }
@@ -400,8 +402,8 @@ async def execute_tool(
         error_code = result["error"]["code"] if result["error"] else None
         if result["ok"]:
             decision = "allow"
-        elif error_code == "TARGET_DENIED":
-            decision = "deny"
+        elif audit_decision or audit_info.get("decision"):
+            decision = audit_decision or audit_info["decision"]
         else:
             decision = "error"
         emit_audit_event(

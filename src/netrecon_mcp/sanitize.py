@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
@@ -9,7 +10,9 @@ import sys
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
+
+from .targets import validate_hostname
 
 _ESCAPE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\|$)|[ -/]*[@-~]?)"
@@ -28,7 +31,7 @@ _ALLOWED_DECISIONS = frozenset({"allow", "deny", "error"})
 _DECISION_TO_EVENT = {
     "allow": "tool_executed",
     "deny": "tool_denied",
-    "error": "tool_failed",
+    "error": "tool_error",
 }
 
 _REQUEST_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar(
@@ -37,17 +40,35 @@ _REQUEST_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar(
 
 
 def sanitize_url_for_audit(url: str) -> str:
-    """Remove URL credentials, query and fragment; fail closed on malformed URLs."""
+    """Return only a validated URL origin, or an empty string on malformed input."""
     try:
-        parts = urlsplit(url)
-        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        if (not isinstance(url, str) or not 1 <= len(url) <= 2048
+                or any(c == "\\" or c.isspace() or ord(c) < 32
+                       or 127 <= ord(c) <= 159 for c in url)):
             return ""
-        host = parts.hostname
-        if ":" in host:
-            host = f"[{host}]"
-        port = parts.port
-        authority = host + (f":{port}" if port is not None else "")
-        return urlunsplit((parts.scheme.lower(), authority, parts.path, "", ""))
+        parts = urlsplit(url)
+        if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+            return ""
+        if parts.netloc.count("@") > 1:
+            return ""
+        authority = parts.netloc.rsplit("@", 1)[-1]
+        if authority.startswith("["):
+            end = authority.find("]")
+            if end < 0 or "%" in authority[1:end]:
+                return ""
+            host = f"[{ipaddress.IPv6Address(authority[1:end])}]"
+            suffix = authority[end + 1:]
+        else:
+            raw_host, sep, port_text = authority.partition(":")
+            suffix = sep + port_text
+            try:
+                host = str(ipaddress.IPv4Address(raw_host))
+            except ValueError:
+                host = validate_hostname(raw_host)
+        if suffix:
+            if not re.fullmatch(r":[0-9]{1,5}", suffix) or not 1 <= int(suffix[1:]) <= 65535:
+                return ""
+        return f"{parts.scheme.lower()}://{host}{suffix}"
     except (ValueError, TypeError):
         return ""
 

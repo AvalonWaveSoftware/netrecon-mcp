@@ -12,6 +12,7 @@ import socket
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -838,7 +839,7 @@ def test_execute_tool_cancellation_emits_audit_event_and_releases_limiter(
     lines = [ln for ln in captured.err.splitlines() if ln.strip()]
     assert len(lines) == 1
     ev = json.loads(lines[0])
-    assert ev["event"] == "tool_failed"
+    assert ev["event"] == "tool_error"
     assert ev["decision"] == "error"
     assert ev["error_code"] == "CANCELLED"
     assert ev["tool"] == "ping"
@@ -889,7 +890,7 @@ def test_audit_event_single_line_json_and_utc_timestamp() -> None:
     )
     bad_record = json.loads(bad_line)
     assert bad_record["decision"] == "error"
-    assert bad_record["event"] == "tool_failed"
+    assert bad_record["event"] == "tool_error"
     assert bad_record["duration_ms"] == 0.0
 
 
@@ -1057,19 +1058,24 @@ def test_audit_event_zero_bearer_and_jwt_token_leakage(
 def test_nr_k_m4_http_audit_redacts_url_and_attributes_denied_hop(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """NR-K-M4 / SR-84 / T-85 / V-AUDIT: Audit the denied hop and never URL credentials."""
+    """NR-K-M4 / SR-84 / T-85 / V-AUDIT: Audit only validated origins on every hop."""
     from netrecon_mcp import tools
     from netrecon_mcp.sanitize import sanitize_url_for_audit
 
     assert sanitize_url_for_audit("https://user:pass@[2001:db8::1]:443/a?api_key=secret#frag") == (
-        "https://[2001:db8::1]:443/a"
+        "https://[2001:db8::1]:443"
     )
     assert sanitize_url_for_audit("https://user:pass@[broken?secret") == ""
+    for invalid in ("https://example.test\\bad/path", "https://example.test:",
+                    "https://example.test:0", "https://example.test:65536",
+                    "https://bad_host.test/path", "https://[v1.test]/path",
+                    "https://example.test/a\nsecret", "https://example.test/a b"):
+        assert sanitize_url_for_audit(invalid) == ""
     class RedirectSocket:
         def __init__(self) -> None:
             self.data = bytearray(
                 b"HTTP/1.1 302 Found\r\n"
-                b"Location: http://blocked.example.test/private?api_key=secret\r\n\r\n"
+                b"Location: http://blocked.example.test/reset/redirect-opaque?api_key=secret\r\n\r\n"
             )
         def __enter__(self) -> RedirectSocket:
             return self
@@ -1096,7 +1102,7 @@ def test_nr_k_m4_http_audit_redacts_url_and_attributes_denied_hop(
         ("203.0.113.5", load_config({"MCP_ALLOWED_CIDRS": "198.51.100.0/24"})),
     ):
         result = asyncio.run(execute_tool(
-            "http_check", {"url": "http://entry.example.test/start?token=secret",
+            "http_check", {"url": "http://entry.example.test/reset/initial-opaque?token=secret",
                            "method": "GET", "max_redirects": 1},
             config, ConcurrencyLimiter(),
             resolver=lambda host: [denied_ip] if host == "blocked.example.test"
@@ -1104,10 +1110,18 @@ def test_nr_k_m4_http_audit_redacts_url_and_attributes_denied_hop(
         ))
         assert result["error"]["code"] == "TARGET_DENIED"
         event = json.loads(capsys.readouterr().err)
-        assert event["target"] == "http://blocked.example.test/private"
+        assert event["target"] == "http://blocked.example.test"
         assert event["resolved_ip"] == denied_ip
-        assert "secret" not in json.dumps(event)
-    assert tools._extract_audit_target("http_check", {"url": "https://u:p@example.test/x?q=s#f"}) == "https://example.test/x"
+        assert all(value not in json.dumps(event) for value in ("secret", "initial-opaque", "redirect-opaque"))
+    result = asyncio.run(execute_tool(
+        "http_check", {"url": "http://entry.example.test/reset/initial-opaque", "method": "GET"},
+        load_config({}), ConcurrencyLimiter(), resolver=lambda _: ["127.0.0.1"],
+    ))
+    assert result["error"]["code"] == "TARGET_DENIED"
+    event = json.loads(capsys.readouterr().err)
+    assert event["target"] == "http://entry.example.test"
+    assert "initial-opaque" not in json.dumps(event)
+    assert tools._extract_audit_target("http_check", {"url": "https://u:p@example.test/x?q=s#f"}) == "https://example.test"
 
 
 def test_nr_k_m5_teredo_cidr_is_denied() -> None:
@@ -1173,6 +1187,50 @@ def test_nr_k_m6_dns_saturation_and_http_cancellation() -> None:
     asyncio.run(cancel_http())
 
 
+def test_nr_k_m6_http_dns_slots_recover_after_workers_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NR-K-M6 / SR-81 / T-82 / V-64: HTTP DNS slots remain held until workers finish."""
+    from netrecon_mcp.runner import BusyError, CommandTimeoutError
+
+    release = threading.Event()
+    started = threading.Barrier(5)
+    cancel = threading.Event()
+
+    def blocked(_host: str) -> list[str]:
+        started.wait(timeout=5)
+        release.wait(timeout=10)
+        return ["198.51.100.10"]
+
+    with ThreadPoolExecutor(max_workers=4) as dns, ThreadPoolExecutor(max_workers=4) as callers:
+        monkeypatch.setattr(http_check, "_DNS", dns)
+        monkeypatch.setattr(http_check, "_DNS_SLOTS", threading.BoundedSemaphore(4))
+        futures = [callers.submit(http_check._resolve, f"host{i}.example.test", (), blocked,
+                                  time.monotonic() + 10, cancel) for i in range(4)]
+        try:
+            started.wait(timeout=5)
+            with pytest.raises(BusyError):
+                http_check._resolve("extra.example.test", (), blocked, time.monotonic() + 2)
+            cancel.set()
+            for future in futures:
+                with pytest.raises(CommandTimeoutError):
+                    future.result(timeout=3)
+            with pytest.raises(BusyError):
+                http_check._resolve("extra.example.test", (), blocked, time.monotonic() + 2)
+        finally:
+            release.set()
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                assert http_check._resolve("recovered.example.test", (), lambda _: ["198.51.100.10"],
+                                           time.monotonic() + 2) == "198.51.100.10"
+                break
+            except BusyError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+
 def test_qa_k_m6_allowed_cidrs_do_not_restrict_dns_or_whois_servers(tmp_path: Path) -> None:
     """QA-K-M6 / SR-81 / T-82 / V-EGRESS: Resolver and WHOIS hops use fixed blocks only."""
     cfg = load_config({"MCP_ALLOWED_CIDRS": "10.10.0.0/16"})
@@ -1210,9 +1268,14 @@ def test_nr_k_l2_whois_explicit_no_recursion() -> None:
     assert argv[argv.index("-h") + 1] == "192.0.2.43"
 
 
-def test_nr_k_l7_resolution_and_denial_are_indistinguishable() -> None:
+def test_nr_k_l7_resolution_and_denial_are_indistinguishable(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     """NR-K-L7 / SR-79 / T-80 / V-06: DNS absence and policy denial share client error."""
     cfg = load_config({})
+    from netrecon_mcp import tools
+    from netrecon_mcp.targets import TargetResolutionError, TargetValidationError
+
     async def exercise() -> None:
         limiter = ConcurrencyLimiter()
         for tool, args in (("ping", {"target": "example.test"}),
@@ -1223,4 +1286,26 @@ def test_nr_k_l7_resolution_and_denial_are_indistinguishable() -> None:
                 errors.append(result["error"])
             assert errors == [{"code": "TARGET_DENIED", "message":
                                "Target is not permitted or could not be resolved"}] * 2
+            events = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+            assert [(event["decision"], event["event"]) for event in events] == [
+                ("error", "tool_error"), ("deny", "tool_denied")]
+        for tool, args, module, attr in (
+            ("ping", {"target": "example.test"}, tools, "_resolve_with_timeout"),
+            ("http_check", {"url": "http://example.test/", "method": "GET"}, http_check, "_resolve"),
+        ):
+            errors = []
+            for exception in (TargetResolutionError, TargetValidationError):
+                def fail(*args: Any, **kwargs: Any) -> Any:
+                    raise exception("private detail")
+                async def async_fail(*args: Any, **kwargs: Any) -> Any:
+                    return fail(*args, **kwargs)
+                with monkeypatch.context() as patch:
+                    patch.setattr(module, attr, async_fail if tool == "ping" else fail)
+                    result = await execute_tool(tool, args, cfg, limiter)
+                errors.append(result["error"])
+            assert errors == [{"code": "TARGET_DENIED", "message":
+                               "Target is not permitted or could not be resolved"}] * 2
+            events = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+            assert [(event["decision"], event["event"]) for event in events] == [
+                ("error", "tool_error"), ("deny", "tool_denied")]
     asyncio.run(exercise())

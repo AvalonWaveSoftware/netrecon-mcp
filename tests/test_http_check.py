@@ -501,7 +501,7 @@ def test_http_check_schema_bounds_and_existing_five_tools_unchanged() -> None:
     direct_2049 = run_http_check(url_2049, "GET")
     _assert_http_check_envelope_shape(direct_2049)
     assert direct_2049["ok"] is False
-    assert direct_2049["error"]["code"] == "INVALID_INPUT"
+    assert direct_2049["error"]["code"] == "TARGET_DENIED"
 
 
 @pytest.mark.parametrize(
@@ -562,7 +562,7 @@ def test_run_http_check_direct_rejects_invalid_params(
     res = run_http_check("http://127.0.0.1/", method, timeout_s=timeout_s, max_redirects=max_redirects)
     _assert_http_check_envelope_shape(res)
     assert res["ok"] is False
-    assert res["error"]["code"] == "INVALID_INPUT"
+    assert res["error"]["code"] == "TARGET_DENIED"
 
 
 # ---------------------------------------------------------------------------
@@ -644,7 +644,7 @@ def test_http_check_rejects_malformed_urls_and_non_standard_ports(bad_url: str) 
     res = run_http_check(bad_url, "GET", allowed_cidrs=BROAD_ALLOWED_CIDRS)
     _assert_http_check_envelope_shape(res)
     assert res["ok"] is False
-    assert res["error"]["code"] == "INVALID_INPUT"
+    assert res["error"]["code"] == "TARGET_DENIED"
 
 
 def test_http_check_accepts_ascii_alabel_and_canonical_bracketed_ipv6() -> None:

@@ -190,16 +190,18 @@ def test_non_root_user_and_readonly_permissions() -> None:
 
 
 def test_hardened_env_and_exec_form_entrypoint() -> None:
+    """NR-L-L2 / NR-K-I2 / MCP_TOKEN_FILE default / T-M-CF-01 / SR-HARDEN-01 / V-27: Verify Containerfile ENV defaults and isolated Python flags."""
     content = _read_containerfile()
     for env_pair in (
-        "PYTHONDONTWRITEBYTECODE=1",
-        "PYTHONUNBUFFERED=1",
+        "MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token",
         "MCP_TRANSPORT=streamable-http",
         "MCP_BIND_HOST=127.0.0.1",
         "MCP_BIND_PORT=8080",
     ):
         assert env_pair in content
     assert "MCP_BIND_HOST=0.0.0.0" not in content
+    assert "PYTHONDONTWRITEBYTECODE" not in content
+    assert "PYTHONUNBUFFERED" not in content
 
     entrypoint_lines = [
         line.strip()
@@ -209,7 +211,7 @@ def test_hardened_env_and_exec_form_entrypoint() -> None:
     assert len(entrypoint_lines) == 1
     raw_json = entrypoint_lines[0][len("ENTRYPOINT ") :].strip()
     parsed = json.loads(raw_json)
-    assert parsed == ["/usr/bin/python3", "-I", "-m", "netrecon_mcp"]
+    assert parsed == ["/usr/bin/python3", "-I", "-u", "-B", "-m", "netrecon_mcp"]
     assert """/usr/bin/python3 -I -c 'import sysconfig; print(sysconfig.get_path("purelib", "rpm_prefix"))'""" in content
     assert 'cp -a /app/src/netrecon_mcp "${PURELIB}/netrecon_mcp"' in content
     assert 'chown -R 0:0 "${PURELIB}/netrecon_mcp"' in content
@@ -520,27 +522,15 @@ def _assert_secret_directive(
     *,
     source: str,
 ) -> None:
-    secret_vals = [val for key, val in container_entries if key == "Secret"]
-    assert len(secret_vals) == 1, (
-        f"{source} [Container]: Expected exactly one Secret directive, got {secret_vals}"
-    )
-    secret_name, opts = _parse_secret_options(secret_vals[0], source=source)
-    assert secret_name == "netrecon_mcp_bearer_token", (
-        f"{source} [Container]: Secret must reference netrecon_token, got {secret_vals[0]!r}"
-    )
-    expected_opts = {
-        "type": "mount",
-        "target": "/run/secrets/netrecon_mcp_bearer_token",
-        "uid": "10001",
-        "gid": "10001",
-        "mode": "0400",
-    }
-    assert opts == expected_opts, (
-        f"{source} [Container]: Secret options {opts} must equal {expected_opts}"
+    """QA-K-M3 / NR-K-M9 / NR-L-L1: Base Quadlets omit hardcoded Secret= (supplied via 10-static-token.conf drop-in)."""
+    secret_vals = [val for key, val in container_entries if key.lower() == "secret"]
+    assert secret_vals == [], (
+        f"{source} [Container]: QA-K-M3/NR-K-M9 forbids hardcoded Secret= in base Quadlet, "
+        f"got {secret_vals}"
     )
     assert env_map.get("MCP_TOKEN_FILE") == "/run/secrets/netrecon_mcp_bearer_token", (
-        f"{source} [Container]: DEP-B-01 requires Environment=MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token "
-        f"matching Secret target=/run/secrets/netrecon_mcp_bearer_token, got {env_map.get('MCP_TOKEN_FILE')!r}"
+        f"{source} [Container]: DEP-B-01 requires Environment=MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token, "
+        f"got {env_map.get('MCP_TOKEN_FILE')!r}"
     )
     _assert_secret_and_token_file_match(container_entries, env_map, source=source)
 
@@ -707,6 +697,15 @@ def test_bridged_quadlet_unit_enforces_hardening_guardrails() -> None:
     assert "netrecon-mcp-host.service" in conflict_tokens, (
         "DEP-A-01: Bridged Quadlet [Unit] must declare Conflicts=netrecon-mcp-host.service"
     )
+    assert (
+        "ConditionPathExists",
+        "|/etc/containers/systemd/netrecon-mcp.container.d/10-static-token.conf",
+    ) in unit_entries
+    assert (
+        "ConditionPathExists",
+        "|/etc/systemd/system/netrecon-mcp.service.d/oauth.conf",
+    ) in unit_entries
+    assert "/var/lib/containers/storage/secrets" not in raw_text
     _assert_single_unit_operator_comment(raw_text, source=source)
     _assert_restart_policy_and_start_limits(sections, source=source)
 
@@ -811,6 +810,15 @@ def test_quadlet_unit_enforces_hardening_guardrails() -> None:
     assert "netrecon-mcp.service" in conflict_tokens, (
         "DEP-A-01: Host-network Quadlet [Unit] must declare Conflicts=netrecon-mcp.service"
     )
+    assert (
+        "ConditionPathExists",
+        "|/etc/containers/systemd/netrecon-mcp-host.container.d/10-static-token.conf",
+    ) in unit_entries
+    assert (
+        "ConditionPathExists",
+        "|/etc/systemd/system/netrecon-mcp-host.service.d/oauth.conf",
+    ) in unit_entries
+    assert "/var/lib/containers/storage/secrets" not in raw_text
     _assert_single_unit_operator_comment(raw_text, source=source)
     _assert_restart_policy_and_start_limits(sections, source=source)
 
@@ -885,6 +893,29 @@ def test_quadlet_unit_forbids_dangerous_capabilities_and_wildcard_binds() -> Non
         assert not re.search(pattern, active_text, flags=re.IGNORECASE), (
             f"Forbidden active directive matched in Quadlet unit: {pattern}"
         )
+
+
+def test_qa_k_m3_nr_k_m9_nr_l_l1_quadlets_dropin_conditions_and_no_hardcoded_secret() -> None:
+    """QA-K-M3 / NR-K-M9 / NR-L-L1 / T-M-QUAD-01 / SR-AUTH-01 / V-27: Base Quadlets omit Secret= and gate on exact per-service drop-ins."""
+    expected_conditions = (
+        (
+            QUADLET_BRIDGED_FILE,
+            "|/etc/containers/systemd/netrecon-mcp.container.d/10-static-token.conf",
+            "|/etc/systemd/system/netrecon-mcp.service.d/oauth.conf",
+        ),
+        (
+            QUADLET_FILE,
+            "|/etc/containers/systemd/netrecon-mcp-host.container.d/10-static-token.conf",
+            "|/etc/systemd/system/netrecon-mcp-host.service.d/oauth.conf",
+        ),
+    )
+    for path, static_cond, oauth_cond in expected_conditions:
+        raw_text = path.read_text(encoding="utf-8")
+        sections = _parse_quadlet_sections(path)
+        conds = [val for key, val in sections["Unit"] if key == "ConditionPathExists"]
+        assert conds == [static_cond, oauth_cond], f"{path}: unexpected ConditionPathExists {conds}"
+        assert "/var/lib/containers/storage/secrets" not in raw_text
+        assert not any(key.lower() == "secret" for key, _ in sections["Container"])
 
 
 def _minimal_valid_quadlet_text() -> str:

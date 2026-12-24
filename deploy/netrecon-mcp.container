@@ -5,7 +5,7 @@ Conflicts=netrecon-mcp-host.service
 After=netrecon-mcp-host.service
 StartLimitIntervalSec=60s
 StartLimitBurst=10
-ConditionPathExists=|/var/lib/containers/storage/secrets
+ConditionPathExists=|/etc/containers/systemd/netrecon-mcp.container.d/10-static-token.conf
 ConditionPathExists=|/etc/systemd/system/netrecon-mcp.service.d/oauth.conf
 
 [Container]
@@ -36,7 +36,6 @@ PodmanArgs=--env=MCP_OAUTH_ALLOWED_CLIENT_IDS
 PodmanArgs=--env=MCP_PUBLIC_ORIGIN
 PodmanArgs=--env=MCP_TRUSTED_PROXIES
 PodmanArgs=--env=MCP_ALLOWED_CIDRS
-Secret=netrecon_mcp_bearer_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,uid=10001,gid=10001,mode=0400
 Environment=MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token
 Environment=MCP_TRANSPORT=streamable-http
 Environment=MCP_BIND_HOST=0.0.0.0

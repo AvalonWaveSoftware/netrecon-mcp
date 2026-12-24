@@ -14,6 +14,7 @@ import pytest
 from netrecon_mcp import config as config_mod
 from netrecon_mcp.config import (
     DEFAULT_CONTAINER_TOKEN_FILE,
+    DEFAULT_TOKEN_FILE,
     Config,
     ConfigError,
     _authority,
@@ -29,7 +30,7 @@ def test_load_config_defaults() -> None:
     assert cfg.transport == "streamable-http"
     assert cfg.bind_host == "127.0.0.1"
     assert cfg.bind_port == 8080
-    assert cfg.token_file == "/run/secrets/netrecon_token"
+    assert cfg.token_file == "/run/secrets/netrecon_mcp_bearer_token"
     assert cfg.allowed_hosts == ("127.0.0.1:8080", "localhost:8080")
     assert cfg.allowed_origins == ()
     assert cfg.allowed_cidrs == ()
@@ -219,7 +220,7 @@ def test_load_config_never_accepts_env_var_token(ephemeral_token: str) -> None:
     assert not hasattr(cfg, "token")
     assert not hasattr(cfg, "bearer_token")
     assert cfg.static_token is None
-    assert cfg.token_file == "/run/secrets/netrecon_token"
+    assert cfg.token_file == "/run/secrets/netrecon_mcp_bearer_token"
 
 
 def test_load_bearer_token_digest_valid_and_single_newline(
@@ -590,3 +591,23 @@ def test_qa_k_m3_nr_k_m9_mcp_allowed_hosts_configurable_via_env() -> None:
         load_config({"MCP_ALLOWED_HOSTS": ""})
     with pytest.raises(ConfigError):
         load_config({"MCP_ALLOWED_HOSTS": "MCP.Corp.Example,mcp.corp.example"})
+
+
+def test_mcp_token_file_default_matches_container_and_quadlet() -> None:
+    """MCP_TOKEN_FILE default / T-M-CFG-01 / SR-AUTH-01 / V-14: Default token path aligns with Containerfile and Quadlets."""
+    expected = "/run/secrets/netrecon_mcp_bearer_token"
+    assert DEFAULT_TOKEN_FILE == expected
+    assert DEFAULT_CONTAINER_TOKEN_FILE == expected
+    assert Config().token_file == expected
+    assert load_config({}).token_file == expected
+    assert (
+        load_config(
+            {
+                "MCP_OAUTH_ISSUERS": "https://idp.example.com/realms/main",
+                "MCP_OAUTH_AUDIENCES": "https://mcp.example.com/mcp",
+                "MCP_OAUTH_REQUIRED_SCOPES": "netrecon.execute",
+                "MCP_PUBLIC_ORIGIN": "https://mcp.example.com",
+            }
+        ).token_file
+        is None
+    )

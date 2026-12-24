@@ -19,9 +19,24 @@ def load_script(name):
 
 
 def test_deployment_mount_and_boot_contract():
-    """T-L-01 / SR-DEPLOY / V-BOOT: QA-K-B1, QA-K-B2, QA-K-M1, QA-K-M7, DS-0026."""
-    bu = (ROOT / 'deploy/fcos/netrecon-mcp.bu').read_text()
-    assert '- wheel\n        - sudo' in bu
+    """T-L-01 / SR-DEPLOY / V-BOOT: QA-K-B1, QA-K-B2, QA-K-M1, QA-K-M3, QA-K-M7, NR-K-M9, NR-L-L1, NR-L-L4, DS-0026."""
+    bu_text = (ROOT / 'deploy/fcos/netrecon-mcp.bu').read_text()
+    bu = yaml.safe_load(bu_text)
+    admin = next(u for u in bu['passwd']['users'] if u['name'] == 'admin')
+    assert admin['groups'] == ['sudo']
+    assert 'password_hash' not in admin
+    audit_dropin = next(
+        f for f in bu['storage']['files'] if f['path'] == '/etc/sudoers.d/99-netrecon-audit'
+    )
+    assert audit_dropin['mode'] == 0o440
+    assert audit_dropin['overwrite'] is True
+    assert audit_dropin['user'] == {'name': 'root'}
+    assert audit_dropin['group'] == {'name': 'root'}
+    assert audit_dropin['contents']['inline'] == (
+        'Defaults use_pty\n'
+        'Defaults log_output\n'
+        'Defaults logfile="/var/log/sudo.log"\n'
+    )
     container = (ROOT / 'Containerfile').read_text()
     for item in ('mkdir -p /run/secrets && chmod 0555 /run/secrets',
                  'touch /run/secrets/netrecon_mcp_bearer_token && chmod 0444',
@@ -31,7 +46,9 @@ def test_deployment_mount_and_boot_contract():
     for unit in ('netrecon-mcp.container', 'netrecon-mcp-host.container'):
         text = (ROOT / 'deploy' / unit).read_text()
         assert 'StartLimitBurst=10' in text
-        assert 'ConditionPathExists=|/var/lib/containers/storage/secrets' in text
+        assert '/var/lib/containers/storage/secrets' not in text
+        assert not any(line.startswith('Secret=') for line in text.splitlines())
+        assert f'ConditionPathExists=|/etc/containers/systemd/{unit}.d/10-static-token.conf' in text
         service = unit.removesuffix('.container')
         assert f'ConditionPathExists=|/etc/systemd/system/{service}.service.d/oauth.conf' in text
 
@@ -109,3 +126,46 @@ def test_shared_remote_subtree_depth():
     pins._inspect_remote('owner/repo/actions/root', sha, 0, {}, {('owner/repo', sha)},
                          {}, set(), errors, [], fetch, 3)
     assert any('nesting exceeds' in error for error in errors)
+
+
+def test_nr_l_l2_nr_k_i2_containerfile_token_default_and_python_flags():
+    """T-M-01 / SR-HARDEN-01 / V-27: NR-L-L2, NR-K-I2, and MCP_TOKEN_FILE default in Containerfile."""
+    container = (ROOT / 'Containerfile').read_text()
+    assert 'MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token' in container
+    assert 'PYTHONDONTWRITEBYTECODE' not in container
+    assert 'PYTHONUNBUFFERED' not in container
+    assert 'ENTRYPOINT ["/usr/bin/python3", "-I", "-u", "-B", "-m", "netrecon_mcp"]' in container
+
+
+def test_qa_k_m3_nr_k_m9_nr_l_l1_static_bearer_dropin_and_oauth_zero_edit():
+    """T-M-02 / SR-AUTH-01 / V-BOOT: QA-K-M3, NR-K-M9, NR-L-L1 static-Bearer drop-in provisioning and zero-edit OAuth."""
+    readme = (ROOT / 'README.md').read_text()
+    assert 'no edits to the base Quadlet are required' in readme
+    assert 'remove the `Secret=` line' not in readme
+    for snippet in (
+        'sudo podman secret create netrecon_mcp_bearer_token -',
+        '/etc/containers/systemd/netrecon-mcp.container.d/10-static-token.conf',
+        'sudo install -o root -g root -m 0600 /dev/null /etc/containers/systemd/netrecon-mcp.container.d/10-static-token.conf',
+        '"[Container]"',
+        '"Secret=netrecon_mcp_bearer_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,uid=10001,gid=10001,mode=0400"',
+        'sudo systemctl daemon-reload',
+        'sudo systemctl start netrecon-mcp.service',
+    ):
+        assert snippet in readme
+    bu_text = (ROOT / 'deploy/fcos/netrecon-mcp.bu').read_text()
+    assert '/var/lib/containers/storage/secrets' not in bu_text
+    assert 'Secret=netrecon_mcp_bearer_token' not in bu_text
+    assert 'ConditionPathExists=|/etc/containers/systemd/netrecon-mcp.container.d/10-static-token.conf' in bu_text
+
+
+def test_nr_l_l3_readme_rpms_error_codes_and_secret_standardization():
+    """T-M-03 / SR-DOC-01 / V-DOC: NR-L-L3, QA-K-M4, NR-K-L3, J9-I1 README accuracy and secret naming."""
+    readme = (ROOT / 'README.md').read_text()
+    lines = readme.splitlines()
+    for rpm in ('python3-cryptography', 'python3-jwt+crypto', 'python3-httpx'):
+        assert rpm in lines[2]
+    assert 'RESOLUTION_FAILED' in readme
+    assert 'NR-K-L7' in readme
+    assert 'TARGET_DENIED' in readme
+    assert 'netrecon_token' not in readme
+    assert '| `MCP_TOKEN_FILE` | `/run/secrets/netrecon_mcp_bearer_token` |' in readme

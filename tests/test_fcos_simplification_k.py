@@ -31,7 +31,7 @@ def embedded(destination):
 
 
 def test_quadlets_and_environment():
-    """T-FCOS-K / SR-DEPLOY / V-CONTRACT: verify deployment contract."""
+    """QA-K-L4 / T-FCOS-K / SR-DEPLOY / V-CONTRACT: verify deployment contract."""
     for name in ("netrecon-mcp.container", "netrecon-mcp-host.container"):
         unit = read("deploy/" + name)
         for line in (
@@ -50,10 +50,12 @@ def test_quadlets_and_environment():
         assert "image-pinned" not in unit
     assert "PublishPort=127.0.0.1:8080:8080" in read("deploy/netrecon-mcp.container")
     assert "Network=host" in read("deploy/netrecon-mcp-host.container")
+    assert "ConditionPathExists=|/etc/systemd/system/netrecon-mcp-host.service.d/oauth.conf" in read("deploy/netrecon-mcp-host.container")
+    assert "ConditionPathExists=|/etc/systemd/system/netrecon-mcp.service.d/oauth.conf" in read("deploy/netrecon-mcp.container")
 
 
 def test_signed_registry_only_and_exact_parity():
-    """T-FCOS-K / SR-DEPLOY / V-CONTRACT: verify deployment contract."""
+    """QA-K-L4 / T-FCOS-K / SR-DEPLOY / V-CONTRACT: verify deployment contract."""
     policy = json.loads(read("deploy/fcos/policy.json"))
     assert policy == {"default": [{"type": "reject"}], "transports": {"docker": {
         REPO: [{"type": "sigstoreSigned", "keyPath": "/etc/pki/containers/netrecon-mcp-cosign.pub",
@@ -70,7 +72,7 @@ def test_signed_registry_only_and_exact_parity():
 
 
 def test_stock_fcos_accounts_and_no_helpers():
-    """T-FCOS-K / SR-DEPLOY / V-CONTRACT: verify deployment contract."""
+    """QA-K-L4 / T-FCOS-K / SR-DEPLOY / V-CONTRACT: verify deployment contract."""
     bu = read("deploy/fcos/netrecon-mcp.bu")
     assert "variant: fcos\nversion: 1.5.0" in bu
     assert bu.count('inline: "containers:1000000:65536\\n"') == 2
@@ -88,7 +90,7 @@ def test_stock_fcos_accounts_and_no_helpers():
 
 
 def test_readme_operation_and_notice():
-    """T-FCOS-K / SR-DEPLOY / V-CONTRACT: verify deployment contract."""
+    """QA-K-L4 / T-FCOS-K / SR-DEPLOY / V-CONTRACT: verify deployment contract."""
     text = read("README.md")
     for required in ("sudo journalctl -u netrecon-mcp.service", "sudo podman logs netrecon-mcp",
                      "Scanning requires authorization from the network owner.",
@@ -99,7 +101,7 @@ def test_readme_operation_and_notice():
 
 
 def test_workflow_inline_python_and_action_pins():
-    """T-FCOS-K / SR-DEPLOY / V-CONTRACT: verify deployment contract."""
+    """QA-K-L4 / T-FCOS-K / SR-DEPLOY / V-CONTRACT: verify deployment contract."""
     for name in ("ci.yml", "release.yml"):
         text = read(".github/workflows/" + name)
         assert not re.search(r"(?m)^\s*assert\s", text)

@@ -1057,7 +1057,7 @@ def test_audit_event_zero_bearer_and_jwt_token_leakage(
 def test_nr_k_m4_http_audit_redacts_url_and_attributes_denied_hop(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """NR-K-M4 / SR-84 / T-85: Audit the denied hop and never URL credentials."""
+    """NR-K-M4 / SR-84 / T-85 / V-AUDIT: Audit the denied hop and never URL credentials."""
     from netrecon_mcp import tools
     from netrecon_mcp.sanitize import sanitize_url_for_audit
 
@@ -1111,14 +1111,14 @@ def test_nr_k_m4_http_audit_redacts_url_and_attributes_denied_hop(
 
 
 def test_nr_k_m5_teredo_cidr_is_denied() -> None:
-    """NR-K-M5 / SR-79 / T-80: Teredo networks overlap fixed self-protection."""
+    """NR-K-M5 / SR-79 / T-80 / V-06: Teredo networks overlap fixed self-protection."""
     for network in ("2001:0000:4136:e378:8000:63bf:80ff:fffe/128", "2001::/32"):
         with pytest.raises(TargetDeniedError):
             validate_cidr_target(network)
 
 
 def test_nr_k_m6_dns_saturation_and_http_cancellation() -> None:
-    """NR-K-M6 / SR-81 / T-82: DNS saturation is fail-fast and cancellation prompt."""
+    """NR-K-M6 / SR-81 / T-82 / V-64: DNS saturation is fail-fast and cancellation prompt."""
     from netrecon_mcp import tools
     from netrecon_mcp.runner import BusyError
 
@@ -1174,7 +1174,7 @@ def test_nr_k_m6_dns_saturation_and_http_cancellation() -> None:
 
 
 def test_qa_k_m6_allowed_cidrs_do_not_restrict_dns_or_whois_servers(tmp_path: Path) -> None:
-    """QA-K-M6 / SR-81 / T-82: Resolver and WHOIS hops use fixed blocks only."""
+    """QA-K-M6 / SR-81 / T-82 / V-EGRESS: Resolver and WHOIS hops use fixed blocks only."""
     cfg = load_config({"MCP_ALLOWED_CIDRS": "10.10.0.0/16"})
     conf = tmp_path / "resolv.conf"
     conf.write_text("nameserver 1.1.1.1\n", encoding="ascii")
@@ -1203,7 +1203,7 @@ def test_qa_k_m6_allowed_cidrs_do_not_restrict_dns_or_whois_servers(tmp_path: Pa
 
 
 def test_nr_k_l2_whois_explicit_no_recursion() -> None:
-    """NR-K-L2 / SR-81 / T-82: WHOIS pins its server and disables recursion."""
+    """NR-K-L2 / SR-81 / T-82 / V-EGRESS: WHOIS pins its server and disables recursion."""
     from netrecon_mcp.tools import build_whois_argv
     argv = build_whois_argv("example.com", "192.0.2.43")
     assert "--no-recursion" in argv
@@ -1211,7 +1211,7 @@ def test_nr_k_l2_whois_explicit_no_recursion() -> None:
 
 
 def test_nr_k_l7_resolution_and_denial_are_indistinguishable() -> None:
-    """NR-K-L7 / SR-79 / T-80: DNS absence and policy denial share client error."""
+    """NR-K-L7 / SR-79 / T-80 / V-06: DNS absence and policy denial share client error."""
     cfg = load_config({})
     async def exercise() -> None:
         limiter = ConcurrencyLimiter()

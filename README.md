@@ -14,7 +14,7 @@ Every tool response sets `untrusted_output: true`. Network reconnaissance output
 
 ## Tool Catalog
 
-All five tools enforce strict JSON Schema input validation (`additionalProperties: false`), fixed argument templates with zero shell invocation, resolve-once IP pinning (for IP-targeted tools), bounded execution timeouts with process-group termination, concurrency caps (max 2 total, max 1 per tool), and output sanitization.
+All six tools enforce strict JSON Schema input validation (`additionalProperties: false`), bounded execution timeouts, concurrency caps (max 2 total, max 1 per tool), and output sanitization. Command-based tools use fixed argument templates with zero shell invocation and process-group termination. Network targets are validated and resolved addresses are pinned where applicable.
 
 | Tool | Purpose | Strict Bounds |
 | --- | --- | --- |
@@ -95,10 +95,10 @@ bash -c 'read -r -s -p "Bearer token: " token && printf "\n" >&2 && printf "%s" 
 
 Store the client credential in an approved secret manager. Start with `sudo systemctl start netrecon-mcp.service` after provisioning. Check it with `sudo systemctl status netrecon-mcp.service`. The optional `deploy/netrecon-mcp-host.container` shares the host network and is mutually exclusive with the bridged unit.
 
-For redeploy, set `DIGEST` to the reviewed 64-character lowercase digest in the command below. It validates the digest, pulls under the host signature policy, updates the installed Quadlet, reloads systemd, and restarts the service. Use the **same command with the previous reviewed digest** for rollback. Ensure the prior signed image and its signature remain available, or are already present locally.
+For redeploy, set `DIGEST` to the reviewed 64-character lowercase digest in the command below. It validates the digest, uses the locally cached image if present or pulls under the host signature policy, updates the installed Quadlet, reloads systemd, and restarts the service. Use the **same command with the previous reviewed digest** for rollback. Ensure the prior signed image is cached locally or that it and its signature remain available for a pull.
 
 ```bash
-DIGEST='<RELEASE_DIGEST>'; [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] && sudo podman pull "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST" && sudo sed -i "s|^Image=ghcr\.io/avalonwavesoftware/netrecon-mcp@sha256:.*$|Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST|" /etc/containers/systemd/netrecon-mcp.container && sudo grep -Fxq "Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST" /etc/containers/systemd/netrecon-mcp.container && sudo systemctl daemon-reload && sudo systemctl reset-failed netrecon-mcp.service && sudo systemctl restart netrecon-mcp.service
+DIGEST='<RELEASE_DIGEST>'; [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] && OLD_IMG="ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST" && { sudo podman image exists "$OLD_IMG" || sudo podman pull "$OLD_IMG"; } && sudo sed -i "s|^Image=ghcr\.io/avalonwavesoftware/netrecon-mcp@sha256:.*$|Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST|" /etc/containers/systemd/netrecon-mcp.container && sudo grep -Fxq "Image=ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:$DIGEST" /etc/containers/systemd/netrecon-mcp.container && sudo systemctl daemon-reload && sudo systemctl reset-failed netrecon-mcp.service && sudo systemctl restart netrecon-mcp.service
 ```
 
 For OAuth-only operation, remove the `Secret=` line from the installed Quadlet (otherwise Podman still requires the static secret), and create a service drop-in. The drop-in must be owned by root and mode `0600`. Do not put a client secret in it. Set `MCP_ALLOWED_HOSTS` for the public proxy host and set `MCP_TOKEN_FILE` to an empty value to disable static bearer authentication.
@@ -241,10 +241,10 @@ All configuration fails closed on startup (`ConfigError`) if any setting is malf
 
 ## Security Controls
 
-- **Supply Chain & Image Hardening**: Pinned Fedora 44 base digest, `gpgcheck=1`, `install_weak_deps=False`, zero PyPI downloads, zero compilers, root-owned read-only code (`0555`/`0444`), non-root UID/GID `10001` with `/sbin/nologin`, exec-form `ENTRYPOINT`, `PYTHONDONTWRITEBYTECODE=1`.
+- **Supply Chain & Image Hardening**: Pinned Fedora 44 base digest, `gpgcheck=1`, `install_weak_deps=False`, zero PyPI downloads, zero compilers, root-owned read-only code (`0555`/`0444`), non-root UID/GID `10001` with `/sbin/nologin`, exec-form `ENTRYPOINT`, and a read-only root filesystem that prevents bytecode writes there.
 - **Command & Argument Injection Defense**: Zero shell execution (`create_subprocess_exec`), sanitized minimal child environment (`PATH=/usr/bin:/bin`, `LC_ALL=C.UTF-8`), strict input schemas, leading-hyphen/metacharacter rejection, fixed argv templates.
 - **SSRF & DNS-Rebinding Defense**: Strict canonical IP parsing (rejecting octal/hex/zone IDs), IPv4-mapped/6to4/Teredo unwrapping, resolve-once IP pinning (all DNS answers checked; numeric IP passed to child), exact `Host` and `Origin` allowlists, no CORS wildcards.
-- **HTTP Transport Hardening**: Fail-closed token loading before bind, SHA-256 + `hmac.compare_digest` bearer auth, query-string token rejection, `POST /mcp` routing and OAuth protected-resource discovery at `GET /.well-known/oauth-protected-resource`, `Content-Encoding` rejection (`415`), strict `Content-Type` (`415`) and `Accept` (`406`), 64 KiB body cap (`413`), 16 KiB header cap (`431`), JSON depth <= 16 and no batching (`400`), slow-body (`408`) and request (`504`) timeouts, concurrency/global/failed-auth rate limits (`429` + `Retry-After`), `Server` header stripping, and sanitized `500` responses with zero secret or traceback leakage.
+- **HTTP Transport Hardening**: Fail-closed token loading before bind, SHA-256 + `hmac.compare_digest` bearer auth, query-string token rejection, `POST /mcp` routing and RFC 9728 OAuth protected-resource discovery at `GET /.well-known/oauth-protected-resource`, `Content-Encoding` rejection (`415`), strict `Content-Type` (`415`) and `Accept` (`406`), 64 KiB body cap (`413`), 16 KiB header cap (`431`), JSON depth <= 16 and no batching (`400`), slow-body (`408`) and request (`504`) timeouts, concurrency/global/failed-auth rate limits (`429` + `Retry-After`), `Server` header stripping, and sanitized `500` responses with zero secret or traceback leakage.
 - **Output & Resource Safety**: Bounded streaming stdout/stderr reads with truncation flags, ANSI/CSI/OSC/C0/C1/bidi-override stripping, UTF-8 replacement decoding, JSON logs to `stderr` only, process-group (`SIGTERM` -> `SIGKILL`) timeout reaping.
 
 ## Retirement & Removal
@@ -272,4 +272,4 @@ If deployed behind an HTTPS reverse proxy or Copilot Studio:
 
 See /app/licenses/NMAP-LICENSE.txt for the bundled Nmap license text (LicenseRef-Nmap / Nmap Public Source License Version 0.93) and /app/licenses/SOURCE-POINTERS.txt for upstream source pointers.
 
-SRPM verification checks the signature against available Fedora primary GPG keys in an isolated RPM database. If no such key exists on the runner, the result reports signature verification unavailable; `--skip-srpm-signature` is an explicit opt-out for offline or synthetic fixtures.
+SRPM verification checks the signature against available Fedora primary GPG keys in an isolated RPM database. If no such key exists on the runner, verification fails closed; `--skip-srpm-signature` is an explicit opt-out for offline or synthetic fixtures.

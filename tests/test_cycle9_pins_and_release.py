@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import os
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -619,6 +620,8 @@ def test_release_gh_verification_executes_and_enforces_checksum_and_version(tmp_
     real_run = _step_run(
         workflow, 'push-sign-attest-verify', 'Verify key-based and keyless Cosign signatures'
     )
+    assert '/usr/bin/python3 -I -S' in real_run
+    real_run = real_run.replace('/usr/bin/python3', shlex.quote(sys.executable))
     bin_dir = _install_gh_test_shims(tmp_path)
     work_tmp = tmp_path / 'tmp'
     work_tmp.mkdir()
@@ -640,7 +643,7 @@ def test_release_gh_verification_executes_and_enforces_checksum_and_version(tmp_
             'GH_TOKEN': 'dummy-token',
         }
         return subprocess.run(
-            ['bash', '-eo', 'pipefail', '-c', script],
+            ['/bin/bash', '-eo', 'pipefail', '-c', script],
             cwd=ROOT,
             env=env,
             capture_output=True,
@@ -692,6 +695,8 @@ def test_release_gh_verification_executes_and_enforces_checksum_and_version(tmp_
 def _run_release_tag_meta_step(tmp_path, ref_name, pyproject_version, ref_type='tag'):
     workflow = _release_workflow()
     script = _step_run(workflow, 'build', 'Validate protected release tag and version match')
+    assert '/usr/bin/python3 -I -S' in script
+    script = script.replace('/usr/bin/python3', shlex.quote(sys.executable))
     work_dir = tmp_path / 'repo'
     work_dir.mkdir(exist_ok=True)
     (work_dir / 'pyproject.toml').write_text(
@@ -713,7 +718,7 @@ def _run_release_tag_meta_step(tmp_path, ref_name, pyproject_version, ref_type='
         'GITHUB_OUTPUT': str(gh_output),
     }
     res = subprocess.run(
-        ['bash', '-eo', 'pipefail', '-c', script],
+        ['/bin/bash', '-eo', 'pipefail', '-c', script],
         cwd=work_dir,
         env=env,
         capture_output=True,

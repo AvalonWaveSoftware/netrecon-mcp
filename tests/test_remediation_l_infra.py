@@ -104,12 +104,17 @@ def test_remote_budget_counts_git(monkeypatch):
     assert any('request budget exceeded' in error for error in errors)
 
 
-def test_srpm_signature_opt_out_is_explicit():
-    """T-L-06 / SR-SUPPLY / V-SIGNATURE: NR-K-L5 offers explicit fixture opt-out."""
+def test_srpm_signature_cannot_be_skipped():
+    """NR-L-H1: SRPM signature verification has no command-line or API opt-out."""
+    import inspect
+
     verifier = load_script('verify_srpm_and_licenses')
-    args = verifier.build_arg_parser().parse_args(['--skip-srpm-signature'])
-    assert args.skip_srpm_signature
-    assert not verifier.build_arg_parser().parse_args([]).skip_srpm_signature
+    parser = verifier.build_arg_parser()
+    assert '--skip-srpm-signature' not in parser.format_help()
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(['--skip-srpm-signature'])
+    assert exc.value.code == 2
+    assert 'skip_signature' not in inspect.signature(verifier.verify_srpm_match).parameters
 
 
 def test_shared_remote_subtree_depth():

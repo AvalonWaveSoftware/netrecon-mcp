@@ -27,6 +27,10 @@ HEADER = f"1\t(none)\tnmap\t4\t{SRPM}"
 
 def _rpm_response(header: str = HEADER, digest_rc: int = 0):
     def _run(argv, **kwargs):
+        if "--import" in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "--checksig" in argv:
+            return subprocess.CompletedProcess(argv, 0, "RSA signature: OK\n", "")
         if "-K" in argv:
             stderr = "bad digest" if digest_rc else ""
             return subprocess.CompletedProcess(argv, digest_rc, "", stderr)
@@ -70,6 +74,7 @@ def test_main_parses_rpm_manifest_exactly_once(compliance_bundle, capsys):
         ) as parse_spy,
         patch.object(verifier, "RPM_BIN", rpm),
         patch.object(verifier.subprocess, "run", side_effect=_rpm_response()),
+        patch.object(verifier, "_verify_fedora_key", return_value="test key"),
     ):
         rc = verifier.main(
             [
@@ -81,7 +86,6 @@ def test_main_parses_rpm_manifest_exactly_once(compliance_bundle, capsys):
                 str(notice),
                 "--srpm-file",
                 str(srpm),
-                "--skip-srpm-signature",
                 "--image-nmap-srpm",
                 SRPM,
             ]
@@ -135,6 +139,7 @@ def test_helpers_use_preparsed_rows_and_preserve_default_parsing(compliance_bund
         ) as parse_spy,
         patch.object(verifier, "RPM_BIN", rpm),
         patch.object(verifier.subprocess, "run", side_effect=_rpm_response()),
+        patch.object(verifier, "_verify_fedora_key", return_value="test key"),
     ):
         assert (
             verifier.verify_third_party_licenses(
@@ -143,14 +148,14 @@ def test_helpers_use_preparsed_rows_and_preserve_default_parsing(compliance_bund
             == []
         )
         result = verifier.verify_srpm_match(
-            manifest, srpm_file=srpm, image_nmap_srpm=SRPM, skip_signature=True, manifest_rows=rows
+            manifest, srpm_file=srpm, image_nmap_srpm=SRPM, manifest_rows=rows
         )
         assert result["digest_check_ok"] is True
         parse_spy.assert_not_called()
 
         # Backward compatibility: omitting manifest_rows parses manifest_path.
         assert verifier.verify_third_party_licenses(manifest, third_party, notice) == []
-        verifier.verify_srpm_match(manifest, srpm_file=srpm, image_nmap_srpm=SRPM, skip_signature=True)
+        verifier.verify_srpm_match(manifest, srpm_file=srpm, image_nmap_srpm=SRPM)
         assert parse_spy.call_count == 2
 
 

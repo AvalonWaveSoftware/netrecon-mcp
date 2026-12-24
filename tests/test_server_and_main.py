@@ -52,6 +52,26 @@ def _clear_mcp_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(var, raising=False)
 
 
+def test_main_starts_oauth_without_a_static_token_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_mcp_env(monkeypatch)
+    for name, value in {
+        "MCP_OAUTH_ISSUERS": "https://issuer.example",
+        "MCP_OAUTH_AUDIENCES": "netrecon",
+        "MCP_OAUTH_REQUIRED_SCOPES": "scan",
+        "MCP_PUBLIC_ORIGIN": "https://mcp.example",
+    }.items():
+        monkeypatch.setenv(name, value)
+    captured: list[tuple[Any, Any]] = []
+    fake_server = types.ModuleType("netrecon_mcp.server")
+    fake_server.run_http = lambda config, digest: captured.append((config, digest))
+    fake_server.run_stdio = lambda config: None
+    monkeypatch.setitem(sys.modules, "netrecon_mcp.server", fake_server)
+    cli_main.main()
+    assert len(captured) == 1
+    assert captured[0][0].oauth_enabled and captured[0][0].token_file is None
+    assert captured[0][1] is None
+
+
 def _install_fake_mcp(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Install lightweight stub mcp.* modules into sys.modules and return a capture dict."""
     captured: dict[str, Any] = {}

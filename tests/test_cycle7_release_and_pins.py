@@ -33,11 +33,12 @@ def test_release_and_ci_contracts():
     assert 'push-sign-attest-verify' in release['jobs']['tag-and-release']['needs']
     assert 'actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0' in release_text
     project = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']
-    assert project['dependencies'] == ['mcp>=1.26.0,<2', 'uvicorn>=0.30', 'cryptography>=42.0']
+    assert project['dependencies'] == ['mcp>=1.26.0,<2', 'uvicorn>=0.30', 'cryptography>=42.0',
+                                       'PyJWT[crypto]>=2.8,<3', 'httpx>=0.27']
     assert 'PyYAML==6.0.3' in project['optional-dependencies']['dev']
     ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
     steps = ci['jobs']['test-and-lint']['steps']
-    assert any('python3 -m pip install -e ".[dev]"' in s.get('run', '') for s in steps)
+    assert any('python3 -I -m pip install -e ".[dev]"' in s.get('run', '') for s in steps)
     verify = next(s for s in steps if 'verify_action_pins.py --online' in s.get('run', ''))
     assert verify['env']['GITHUB_TOKEN'] == '${{ secrets.GITHUB_TOKEN }}'
 

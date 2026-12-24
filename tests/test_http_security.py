@@ -11,9 +11,35 @@ from typing import Any
 
 import pytest
 
-from netrecon_mcp import http_security
+from netrecon_mcp import http_security, sanitize
 from netrecon_mcp.config import Config, load_config
 from netrecon_mcp.http_security import HttpSecurityMiddleware
+from netrecon_mcp.oauth import AuthPrincipal
+
+
+def test_request_context_propagates_identity_and_restores_nested_context():
+    outer = http_security.set_request_context(
+        AuthPrincipal(auth_mode="bearer"), "outer", "192.0.2.1"
+    )
+    try:
+        principal = AuthPrincipal(
+            auth_mode="oauth", iss="https://issuer.example", sub="subject", tid="tenant"
+        )
+        inner = http_security.set_request_context(principal, "inner", "192.0.2.2")
+        try:
+            assert http_security.get_request_context().principal is principal
+            audit = sanitize.get_request_context()
+            assert audit["request_id"] == "inner"
+            assert audit["auth_mode"] == "oauth"
+            assert audit["sub"] == "subject" and audit["tid"] == "tenant"
+        finally:
+            http_security.reset_request_context(inner)
+        assert sanitize.get_request_context()["request_id"] == "outer"
+        assert sanitize.get_request_context()["sub"] is None
+    finally:
+        http_security.reset_request_context(outer)
+    assert http_security.get_request_context() is None
+    assert sanitize.get_request_context() is None
 
 
 async def send_asgi_request(

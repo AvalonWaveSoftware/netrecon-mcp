@@ -9,7 +9,11 @@ from .sanitize import log_event
 def main() -> None:
     try:
         config = load_config()
-        digest = load_bearer_token_digest(config.token_file) if config.transport == "streamable-http" else None
+        digest = (
+            load_bearer_token_digest(config.token_file)
+            if config.transport == "streamable-http" and config.token_file is not None
+            else None
+        )
     except ConfigError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1) from None
@@ -20,7 +24,7 @@ def main() -> None:
     if config.transport == "stdio":
         asyncio.run(run_stdio(config))
     else:
-        if digest is None:
+        if digest is None and config.static_token is None and not config.oauth_enabled:
             raise SystemExit(1)
         run_http(config, digest)
 

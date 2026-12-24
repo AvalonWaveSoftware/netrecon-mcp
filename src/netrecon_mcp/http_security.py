@@ -49,22 +49,25 @@ def set_request_context(
 ) -> tuple[Token[RequestContext | None], Any]:
     ctx = RequestContext(principal=principal, request_id=request_id, client_ip=client_ip)
     token = REQUEST_CONTEXT.set(ctx)
-    sanitize_token: Any = None
-    hook = getattr(sanitize, "set_request_context", None)
-    if callable(hook):
-        try:
-            sanitize_token = hook(principal=principal, request_id=request_id, client_ip=client_ip)
-        except TypeError:
-            sanitize_token = hook(ctx)
+    try:
+        sanitize_token = sanitize.set_request_context(
+            request_id=request_id,
+            auth_mode=principal.auth_mode,
+            client_ip=client_ip,
+            principal={
+                key: getattr(principal, key) for key in ("iss", "sub", "oid", "tid", "client_id")
+            },
+        )
+    except BaseException:
+        REQUEST_CONTEXT.reset(token)
+        raise
     return token, sanitize_token
 
 
 def reset_request_context(tokens: tuple[Token[RequestContext | None], Any]) -> None:
     token, sanitize_token = tokens
     REQUEST_CONTEXT.reset(token)
-    reset_hook = getattr(sanitize, "reset_request_context", None)
-    if callable(reset_hook) and sanitize_token is not None:
-        reset_hook(sanitize_token)
+    sanitize.reset_request_context(sanitize_token)
 
 
 class _BadForwardedHeaderError(ValueError):

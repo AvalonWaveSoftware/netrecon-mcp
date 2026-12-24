@@ -40,13 +40,14 @@ jobs:
 
       - name: Install project and test/lint dependencies
         run: |
-          python3 -I -m pip install --upgrade pip
-          python3 -I -m pip install -e ".[dev]"
+          "${pythonLocation}/bin/python3" -I -m pip install --upgrade pip
+          "${pythonLocation}/bin/python3" -I -m pip install -e ".[dev]"
 
       - name: Verify action pins online
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 -I scripts/verify_action_pins.py --online
+        run: |
+          "${pythonLocation}/bin/python3" -I scripts/verify_action_pins.py --online
 
       - name: Run ruff lint check
         run: ruff check src tests

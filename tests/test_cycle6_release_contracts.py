@@ -21,6 +21,19 @@ def named(job, name):
     return next(step for step in job['steps'] if step.get('name') == name)
 
 
+def test_release_retains_internal_oci_archive_without_offline_asset():
+    text = WORKFLOW.read_text(encoding='utf-8')
+    for removed in ('netrecon-mcp-offline.ociarchive', 'offline-sha256',
+                    'offline_sha256', 'OFFLINE_SHA256', 'netrecon-mcp-offline-archive'):
+        assert removed not in text
+    jobs = workflow()['jobs']
+    build = jobs['build']
+    push = jobs['push-sign-attest-verify']
+    assert 'dist/netrecon-mcp-oci.tar' in named(build, 'Save OCI archive')['run']
+    assert named(build, 'Generate SPDX SBOM from OCI archive')['with']['image'] == 'oci-archive:dist/netrecon-mcp-oci.tar'
+    assert 'oci-archive:dist/netrecon-mcp-oci.tar' in named(push, 'Push verified image by digest')['run']
+
+
 def test_workflow_action_pins():
     assert pins.check(ROOT / '.github/workflows', allow_unverified=True)
     assert 'actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0' in WORKFLOW.read_text()
@@ -51,9 +64,9 @@ def test_release_order_permissions_and_secrets():
         assert job['if'] == "startsWith(github.ref, 'refs/tags/v')"
     steps = push['steps']
     names = [step.get('name') for step in steps]
-    assert names.index('Validate release public key') < names.index('Push verified image by digest and export offline archive')
-    assert names.index('Push verified image by digest and export offline archive') < names.index('Sign container image with Cosign release key') < names.index('Attest SLSA build provenance') < names.index('Verify key-based and keyless Cosign signatures')
-    push_run = named(push, 'Push verified image by digest and export offline archive')['run']
+    assert names.index('Validate release public key') < names.index('Push verified image by digest')
+    assert names.index('Push verified image by digest') < names.index('Sign container image with Cosign release key') < names.index('Attest SLSA build provenance') < names.index('Verify key-based and keyless Cosign signatures')
+    push_run = named(push, 'Push verified image by digest')['run']
     assert '"docker://${IMAGE_REPO}@${OCI_DIGEST}"' in push_run
     assert '"docker://${IMAGE_REPO}:${VERSION}"' not in '\n'.join(s.get('run', '') for s in steps)
     verify = named(push, 'Verify key-based and keyless Cosign signatures')

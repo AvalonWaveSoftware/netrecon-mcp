@@ -1,5 +1,6 @@
 """Cycle 7 release and action pin verification contracts."""
 import importlib.util
+import re
 import subprocess
 import sys
 import tomllib
@@ -38,9 +39,19 @@ def test_release_and_ci_contracts():
     assert 'PyYAML==6.0.3' in project['optional-dependencies']['dev']
     ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
     steps = ci['jobs']['test-and-lint']['steps']
-    assert any('python3 -I -m pip install -e ".[dev]"' in s.get('run', '') for s in steps)
+    assert any('"${pythonLocation}/bin/python3" -I -m pip install -e ".[dev]"' in s.get('run', '') for s in steps)
     verify = next(s for s in steps if 'verify_action_pins.py --online' in s.get('run', ''))
     assert verify['env']['GITHUB_TOKEN'] == '${{ secrets.GITHUB_TOKEN }}'
+
+
+def test_ci_python_interpreters_are_absolute():
+    text = (ROOT / '.github/workflows/ci.yml').read_text()
+    assert not re.search(r'(?<![/\w])python3\s', text)
+    steps = yaml.safe_load(text)['jobs']['test-and-lint']['steps']
+    runs = '\n'.join(step.get('run', '') for step in steps)
+    assert '"${pythonLocation}/bin/python3" -I -m pip install --upgrade pip' in runs
+    assert '"${pythonLocation}/bin/python3" -I -m pip install -e ".[dev]"' in runs
+    assert '"${pythonLocation}/bin/python3" -I scripts/verify_action_pins.py --online' in runs
 
 
 @pytest.mark.parametrize('args,code', [([], 2), (['--offline'], 2), (['--allow-unverified'], 0)])

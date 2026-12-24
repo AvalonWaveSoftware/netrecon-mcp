@@ -80,7 +80,12 @@ COPY --chown=0:0 --chmod=0444 NOTICE /app/licenses/NOTICE
 COPY --chown=0:0 --chmod=0444 SOURCE-POINTERS.txt /app/licenses/SOURCE-POINTERS.txt
 COPY --chown=0:0 --chmod=0444 THIRD-PARTY-LICENSES /app/licenses/THIRD-PARTY-LICENSES
 
-RUN chown -R 0:0 /app \
+RUN PURELIB="$(/usr/bin/python3 -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && cp -a /app/src/netrecon_mcp "${PURELIB}/netrecon_mcp" \
+    && chown -R 0:0 "${PURELIB}/netrecon_mcp" \
+    && find "${PURELIB}/netrecon_mcp" -type d -exec chmod 0555 {} + \
+    && find "${PURELIB}/netrecon_mcp" -type f -exec chmod 0444 {} + \
+    && chown -R 0:0 /app \
     && find /app -type d -exec chmod 0555 {} + \
     && find /app -type f -exec chmod 0444 {} +
 
@@ -96,4 +101,4 @@ EXPOSE 8080
 USER 10001:10001
 WORKDIR /app
 
-ENTRYPOINT ["/usr/bin/python3", "-m", "netrecon_mcp"]
+ENTRYPOINT ["/usr/bin/python3", "-I", "-m", "netrecon_mcp"]

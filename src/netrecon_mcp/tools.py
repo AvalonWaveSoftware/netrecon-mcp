@@ -10,13 +10,12 @@ import threading
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from typing import Any
 
 from .config import Config
 from .http_check import run_http_check
 from .runner import BusyError, CommandTimeoutError, ConcurrencyLimiter, run_command
-from .sanitize import emit_audit_event
+from .sanitize import emit_audit_event, sanitize_url_for_audit
 from .schemas import TOOL_NAMES, InputValidationError, validate_tool_input
 from .targets import (
     PinnedTarget,
@@ -40,6 +39,7 @@ TOOL_LIMITS: dict[str, tuple[float, int, int]] = {
 }
 
 _DNS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="netrecon-dns")
+_DNS_SLOTS = threading.BoundedSemaphore(4)
 _RESOLV_CONF_PATH = "/etc/resolv.conf"
 _MAX_RESOLV_CONF_BYTES = 16384
 _WHOIS_MAX_HOPS = 2
@@ -86,15 +86,16 @@ async def _resolve_with_timeout(
     else:
         check_ip_allowed(ip, allowed_cidrs)
         return resolve_and_pin_target(target, allowed_cidrs, resolver)
-    loop = asyncio.get_running_loop()
+    if not _DNS_SLOTS.acquire(blocking=False):
+        raise BusyError("DNS busy")
     try:
-        return await asyncio.wait_for(
-            loop.run_in_executor(
-                _DNS_EXECUTOR,
-                partial(resolve_and_pin_target, target, allowed_cidrs, resolver),
-            ),
-            timeout=min(5.0, timeout_s),
-        )
+        future = _DNS_EXECUTOR.submit(resolve_and_pin_target, target, allowed_cidrs, resolver)
+    except BaseException:
+        _DNS_SLOTS.release()
+        raise
+    future.add_done_callback(lambda _: _DNS_SLOTS.release())
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(future), timeout=min(2.0, timeout_s))
     except asyncio.TimeoutError as exc:
         raise CommandTimeoutError("Resolution timed out") from exc
 
@@ -271,6 +272,7 @@ def build_whois_argv(domain: str, whois_server: str | None = None) -> list[str]:
     return [
         "/usr/bin/whois",
         "-H",
+        "--no-recursion",
         *(["-h", whois_server] if whois_server else []),
         "--",
         domain,
@@ -289,7 +291,7 @@ def _extract_audit_target(tool_name: str, args: dict[str, Any]) -> str | None:
     if tool_name == "whois_lookup":
         return str(args["domain"])
     if tool_name == "http_check":
-        return str(args["url"])
+        return sanitize_url_for_audit(str(args["url"]))
     return None
 
 
@@ -371,7 +373,7 @@ async def execute_tool(
         duration_ms = (time.monotonic() - started) * 1000.0
         emit_audit_event(
             tool=safe_tool,
-            target=audit_target,
+            target=audit_info.get("target", audit_target),
             resolved_ip=audit_info.get("resolved_ip"),
             decision="error",
             duration_ms=duration_ms,
@@ -380,10 +382,10 @@ async def execute_tool(
         raise
     except (InputValidationError, TargetValidationError):
         result["error"] = {"code": "INVALID_INPUT", "message": "Invalid tool input"}
-    except TargetDeniedError:
-        result["error"] = {"code": "TARGET_DENIED", "message": "Target denied"}
-    except TargetResolutionError:
-        result["error"] = {"code": "RESOLUTION_FAILED", "message": "Target resolution failed"}
+    except (TargetDeniedError, TargetResolutionError):
+        result["error"] = {
+            "code": "TARGET_DENIED", "message": "Target is not permitted or could not be resolved"
+        }
     except BusyError:
         result["error"] = {"code": "BUSY", "message": "Server busy"}
     except CommandTimeoutError:
@@ -404,7 +406,7 @@ async def execute_tool(
             decision = "error"
         emit_audit_event(
             tool=safe_tool,
-            target=audit_target,
+            target=audit_info.get("target", audit_target),
             resolved_ip=audit_info.get("resolved_ip"),
             decision=decision,
             duration_ms=duration_ms,
@@ -436,7 +438,7 @@ async def _execute_whois_tool(
 
         try:
             pinned = await _resolve_with_timeout(
-                current_host, config.allowed_cidrs, resolver, remaining
+                current_host, (), resolver, remaining
             )
         except TargetValidationError as exc:
             if hop > 0:
@@ -544,13 +546,13 @@ async def _execute_command_tool(
             if not candidate:
                 raise TargetValidationError("Invalid DNS server")
             pinned_ns = await _resolve_with_timeout(
-                candidate, config.allowed_cidrs, resolver, timeout_s
+                candidate, (), resolver, timeout_s
             )
             pinned_server_ip = pinned_ns.pinned_ip
         else:
             pinned_server_ip = resolve_dig_server(
                 server=None,
-                allowed_cidrs=config.allowed_cidrs,
+                allowed_cidrs=(),
                 resolver=resolver,
                 resolv_conf_path=resolv_conf_path,
             )

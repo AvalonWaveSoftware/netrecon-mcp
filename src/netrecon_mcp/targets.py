@@ -17,7 +17,7 @@ class TargetValidationError(ValueError):
 
 
 class TargetDeniedError(ValueError):
-    pass
+    resolved_ip: str | None = None
 
 
 class TargetResolutionError(ValueError):
@@ -68,6 +68,7 @@ SELF_PROTECTION_V6: tuple[ipaddress.IPv6Network, ...] = (
     ipaddress.IPv6Network("fe80::/10"),
     ipaddress.IPv6Network("fd00:ec2::254/128"),
     ipaddress.IPv6Network("ff00::/8"),
+    ipaddress.IPv6Network("2001::/32"),
     _NAT64_LOCAL,
     _IPV4_COMPAT_PREFIX,
 )
@@ -345,9 +346,13 @@ def resolve_and_pin_target(
             raise TargetResolutionError("Target resolution failed") from None
 
         for resolved_ip in addresses:
-            check_ip_allowed(resolved_ip, allowed_cidrs)
-            if extra_policy is not None:
-                extra_policy(resolved_ip)
+            try:
+                check_ip_allowed(resolved_ip, allowed_cidrs)
+                if extra_policy is not None:
+                    extra_policy(resolved_ip)
+            except TargetDeniedError as exc:
+                exc.resolved_ip = str(resolved_ip)
+                raise
 
         deduped = tuple(dict.fromkeys(str(addr) for addr in addresses))
         first = addresses[0]
@@ -359,9 +364,13 @@ def resolve_and_pin_target(
             family=family,
         )
 
-    check_ip_allowed(ip, allowed_cidrs)
-    if extra_policy is not None:
-        extra_policy(ip)
+    try:
+        check_ip_allowed(ip, allowed_cidrs)
+        if extra_policy is not None:
+            extra_policy(ip)
+    except TargetDeniedError as exc:
+        exc.resolved_ip = str(ip)
+        raise
     canonical = str(ip)
     family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
     return PinnedTarget(

@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from .runner import BusyError, CommandTimeoutError
-from .sanitize import sanitize_single_line
+from .sanitize import sanitize_single_line, sanitize_url_for_audit
 from .targets import (
     TargetDeniedError,
     TargetResolutionError,
@@ -166,10 +166,16 @@ def _resolve(
         raise
     future.add_done_callback(lambda _: _DNS_SLOTS.release())
     try:
-        pinned = future.result(timeout=_remaining(deadline, cancel_event))
-        return pinned.pinned_ip
-    except FutureTimeout as exc:
-        raise CommandTimeoutError("HTTP check timed out") from exc
+        resolve_deadline = min(deadline, time.monotonic() + 2.0)
+        while True:
+            remaining = _remaining(resolve_deadline, cancel_event)
+            try:
+                pinned = future.result(timeout=min(0.1, remaining))
+                return pinned.pinned_ip
+            except FutureTimeout:
+                continue
+    finally:
+        future.cancel()
 
 
 def _connect(ip: str, port: int, deadline: float) -> socket.socket:
@@ -523,7 +529,14 @@ def run_http_check(
                 raise ValueError("Redirect loop")
             seen.add(full)
             data.update(final_url=final, status_code=None, headers=[], tls=None)
-            ip = _resolve(host, allowed_cidrs, resolver, deadline, _cancel_event)
+            if _audit_info is not None:
+                _audit_info.update(target=sanitize_url_for_audit(current), resolved_ip=None)
+            try:
+                ip = _resolve(host, allowed_cidrs, resolver, deadline, _cancel_event)
+            except TargetDeniedError as exc:
+                if _audit_info is not None:
+                    _audit_info["resolved_ip"] = exc.resolved_ip
+                raise
             if _audit_info is not None:
                 _audit_info["resolved_ip"] = ip
             connect_port = (
@@ -633,10 +646,10 @@ def run_http_check(
             current = next_url
     except TargetValidationError:
         result["error"] = {"code": "INVALID_INPUT", "message": "Invalid tool input"}
-    except TargetDeniedError:
-        result["error"] = {"code": "TARGET_DENIED", "message": "Target denied"}
-    except TargetResolutionError:
-        result["error"] = {"code": "RESOLUTION_FAILED", "message": "Target resolution failed"}
+    except (TargetDeniedError, TargetResolutionError):
+        result["error"] = {
+            "code": "TARGET_DENIED", "message": "Target is not permitted or could not be resolved"
+        }
     except BusyError:
         result["error"] = {"code": "BUSY", "message": "Server busy"}
     except (CommandTimeoutError, socket.timeout, TimeoutError):

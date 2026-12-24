@@ -87,6 +87,8 @@ def test_online_evidence_and_failures(tmp_path, monkeypatch, capsys, case):
         if 'api.github.com' in url:
             assert headers['Authorization'] == 'Bearer test-token'
             return (403 if case == 'api' else 200), ('{"sha": "' + SHA + '"}').encode()
+        if '/other/action/' in url:
+            return 200, b'runs:\n  using: composite\n  steps:\n    - run: echo ok\n      shell: bash\n'
         ref = 'other/action@main' if case == 'mutable' else 'other/action@' + 'd' * 40
         return 200, f'runs:\n  using: composite\n  steps:\n    - uses: {ref}\n'.encode()
     monkeypatch.setattr(pins, 'fetch', fetch)

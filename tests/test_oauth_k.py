@@ -33,6 +33,7 @@ import importlib.util
 import inspect
 import json
 import secrets
+import socket
 import ssl
 import sys
 import time
@@ -2110,3 +2111,57 @@ def test_qa_k_l2_oauth_validator_uses_ssl_create_default_context_honoring_env(
         )
     finally:
         asyncio.run(validator.aclose())
+
+
+def test_injected_client_keeps_endpoint_and_response_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A mock client needs no DNS, but must still enforce endpoint and body limits."""
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        response = httpx.Response(200, content=b'{"value":1}')
+        del response.headers["content-length"]
+        return response
+
+    def unexpected_dns(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("mock requests must not resolve DNS")
+
+    monkeypatch.setattr(socket, "getaddrinfo", unexpected_dns)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    validator = OAuthValidator(_make_oauth_config(), http_client=client)
+
+    async def exercise() -> None:
+        assert await validator._fetch_json_bounded("https://idp.example.com/test", 11) == {"value": 1}
+        with pytest.raises(oauth_mod._FetchError, match="size limit"):
+            await validator._fetch_json_bounded("https://idp.example.com/test", 10)
+        for url in ("http://idp.example.com", "https://localhost", "https://127.0.0.1"):
+            with pytest.raises(oauth_mod._FetchError, match="Invalid URL"):
+                await validator._fetch_json_bounded(url, 100)
+        await client.aclose()
+
+    asyncio.run(exercise())
+    assert len(requests) == 2
+    assert all(request.headers["accept-encoding"] == "identity" for request in requests)
+
+
+def test_injected_client_honors_explicit_dns_resolver() -> None:
+    """Explicit resolver results are checked before an injected client is called."""
+    calls: list[str] = []
+
+    def resolver(host: str) -> list[str]:
+        calls.append(host)
+        return ["127.0.0.1"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("self-protected DNS answer must stop the request")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    validator = OAuthValidator(_make_oauth_config(), http_client=client, resolver=resolver)
+
+    async def exercise() -> None:
+        with pytest.raises(oauth_mod._FetchError, match="denied or unresolved"):
+            await validator._fetch_json_bounded("https://idp.example.com/test", 100)
+        await client.aclose()
+
+    asyncio.run(exercise())
+    assert calls == ["idp.example.com"]

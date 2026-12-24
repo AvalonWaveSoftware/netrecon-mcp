@@ -241,6 +241,8 @@ def _load_server_module(
         mcp_captured = _install_fake_mcp(monkeypatch)
 
     uvicorn_captured = _install_fake_uvicorn(monkeypatch)
+    # Record an absent entry too, so the fake-backed import is removed at teardown.
+    monkeypatch.setitem(sys.modules, "netrecon_mcp.server", sys.modules.get("netrecon_mcp.server"))
     monkeypatch.delitem(sys.modules, "netrecon_mcp.server", raising=False)
     server_mod = importlib.import_module("netrecon_mcp.server")
     return server_mod, mcp_captured, uvicorn_captured

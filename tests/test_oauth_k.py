@@ -1153,6 +1153,8 @@ def test_server_create_http_app_fails_closed_without_auth_and_enforces_scope_pri
             ("mcp.types", mcp_types_mod),
         ):
             monkeypatch.setitem(sys.modules, mod_name, mod)
+        # Record an absent entry too, so the fake-backed import is removed at teardown.
+        monkeypatch.setitem(sys.modules, "netrecon_mcp.server", sys.modules.get("netrecon_mcp.server"))
         monkeypatch.delitem(sys.modules, "netrecon_mcp.server", raising=False)
 
     server_mod = importlib.import_module("netrecon_mcp.server")

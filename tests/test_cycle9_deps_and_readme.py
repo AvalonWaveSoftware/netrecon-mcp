@@ -292,7 +292,10 @@ def test_pyproject_declares_cryptography_and_preserves_mcp_cap() -> None:
     assert "uvicorn>=0.30" in deps, (
         f"pyproject.toml must preserve uvicorn>=0.30: {deps!r}"
     )
-    assert set(deps) == {"mcp>=1.26.0,<2", "uvicorn>=0.30", "cryptography>=42.0"}, (
+    assert set(deps) == {
+        "mcp>=1.26.0,<2", "uvicorn>=0.30", "cryptography>=42.0",
+        "PyJWT[crypto]>=2.8,<3", "httpx>=0.27",
+    }, (
         f"Unexpected runtime dependencies in pyproject.toml: {deps!r}"
     )
 

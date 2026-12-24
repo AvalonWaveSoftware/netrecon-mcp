@@ -1545,6 +1545,8 @@ def test_mcp_server_list_tools_and_execute_tool_http_check_integration(
             setattr(m, k, v)
         monkeypatch.setitem(sys.modules, mod_name, m)
 
+    # Record an absent entry too, so the fake-backed import is removed at teardown.
+    monkeypatch.setitem(sys.modules, "netrecon_mcp.server", sys.modules.get("netrecon_mcp.server"))
     monkeypatch.delitem(sys.modules, "netrecon_mcp.server", raising=False)
     server_mod = importlib.import_module("netrecon_mcp.server")
 

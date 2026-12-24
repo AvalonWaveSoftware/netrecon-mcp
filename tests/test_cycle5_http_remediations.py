@@ -46,7 +46,7 @@ class ResponseSocket:
 class Cycle5HttpRemediationTests(unittest.TestCase):
     def test_embedded_ipv4_targets_and_public_policy(self):
         denied = (
-            "::ffff:0:169.254.1.1", "::ffff:0:127.0.0.1", "::ffff:0:10.0.0.1",
+            "::ffff:0:169.254.1.1", "::ffff:0:127.0.0.1",
             "64:ff9b::169.254.169.254", "64:ff9b::127.0.0.1",
             "64:ff9b:1::10.0.0.1", "64:ff9b:1:cafe::169.254.169.254",
             "::ffff:169.254.169.254", "::127.0.0.1", "2002:a9fe:a9fe::1",
@@ -59,8 +59,23 @@ class Cycle5HttpRemediationTests(unittest.TestCase):
                        for ip in denied}
             public = http_check.run_http_check("http://[::ffff:0:8.8.8.8]/", "GET",
                                                allowed_cidrs=BROAD_CIDRS)
+            default_cidrs = load_config({}).allowed_cidrs
+            protected = {ip: http_check.run_http_check(f"http://[{ip}]/", "GET",
+                                                       allowed_cidrs=default_cidrs)
+                         for ip in ("::ffff:127.0.0.1", "::ffff:169.254.169.254",
+                                    "::ffff:0.0.0.0")}
+            private = http_check.run_http_check("http://[::ffff:0:10.0.0.1]/", "GET",
+                                                allowed_cidrs=default_cidrs)
+            restricted = http_check.run_http_check(
+                "http://[::ffff:0:10.0.0.1]/", "GET",
+                allowed_cidrs=load_config({"MCP_ALLOWED_CIDRS": "192.168.0.0/16"}).allowed_cidrs,
+            )
             local_prefix = http_check.run_http_check("http://[64:ff9b:1::808:808]/", "GET",
                                                      allowed_cidrs=BROAD_CIDRS)
+        for ip, result in protected.items():
+            self.assertEqual(result["error"]["code"], "TARGET_DENIED", (ip, result))
+        self.assertTrue(private["ok"], private)
+        self.assertEqual(restricted["error"]["code"], "TARGET_DENIED", restricted)
         self.assertTrue(public["ok"], public)
         self.assertEqual(local_prefix["error"]["code"], "TARGET_DENIED")
         failures = {ip: result for ip, result in results.items()

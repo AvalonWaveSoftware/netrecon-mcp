@@ -12,10 +12,11 @@ def test_mcp_runtime_dependency_cap():
     dependencies = project["dependencies"]
     mcp_requirements = [dependency for dependency in dependencies if dependency.startswith("mcp")]
     assert len(mcp_requirements) == 1
-    assert len(dependencies) == 3
-    assert "mcp>=1.26.0,<2" in dependencies
-    assert "uvicorn>=0.30" in dependencies
-    assert "cryptography>=42.0" in dependencies
+    assert len(dependencies) == 5
+    assert set(dependencies) == {
+        "mcp>=1.26.0,<2", "uvicorn>=0.30", "cryptography>=42.0",
+        "PyJWT[crypto]>=2.8,<3", "httpx>=0.27",
+    }
 
     specifiers = set(mcp_requirements[0][len("mcp"):].split(","))
     assert {">=1.26.0", "<2"} <= specifiers

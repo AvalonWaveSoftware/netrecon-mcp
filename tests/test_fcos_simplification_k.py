@@ -133,5 +133,5 @@ def test_workflow_inline_python_and_action_pins():
         for line in text.splitlines():
             if re.search(r"\buses:\s*[^#\s]+", line):
                 assert re.search(r"uses:\s*[^\s@]+@[0-9a-f]{40}(?:\s|$)", line)
-        for block in re.findall(r"<<['\"]?PY['\"]?\n(.*?)\n\s*PY\s*$", text, re.M | re.S):
+        for block in re.findall(r"<<['\"]?PY['\"]?\n(.*?)\n\s*PY\s*$", text, re.MULTILINE | re.DOTALL):
             ast.parse(textwrap.dedent(block))

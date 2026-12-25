@@ -175,9 +175,8 @@ def _validate_https_endpoint_url(url: str) -> str:
         or parsed.fragment
     ):
         raise ValueError("Invalid HTTPS endpoint URL")
-    if parsed.path:
-        if any(seg in (".", "..") for seg in parsed.path.split("/")):
-            raise ValueError("Dot segment not allowed in URL path")
+    if parsed.path and any(seg in (".", "..") for seg in parsed.path.split("/")):
+        raise ValueError("Dot segment not allowed in URL path")
     hostname = (parsed.hostname or "").lower()
     if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
         raise ValueError("Localhost endpoint is not allowed")
@@ -514,9 +513,8 @@ def _parse_jwks_keys(jwks_doc: dict[str, Any]) -> dict[str, RSAPublicKey]:
         if use is not None and use != "sig":
             continue
         key_ops = entry.get("key_ops")
-        if key_ops is not None:
-            if not isinstance(key_ops, list) or "verify" not in key_ops:
-                continue
+        if key_ops is not None and (not isinstance(key_ops, list) or "verify" not in key_ops):
+            continue
         alg = entry.get("alg")
         if alg is not None and alg not in ALLOWED_ALGS:
             continue
@@ -856,9 +854,8 @@ class OAuthValidator:
             raise OAuthUnauthorizedError()
 
         typ = header.get("typ")
-        if typ is not None:
-            if not isinstance(typ, str) or typ.lower() == "id+jwt":
-                raise OAuthUnauthorizedError()
+        if typ is not None and (not isinstance(typ, str) or typ.lower() == "id+jwt"):
+            raise OAuthUnauthorizedError()
 
         iss = raw_payload.get("iss")
         if not isinstance(iss, str) or iss not in self._allowed_issuers:
@@ -966,13 +963,14 @@ class OAuthValidator:
             roles=roles,
         )
 
-        if self._allowed_client_ids:
-            if client_id is None or client_id not in self._allowed_client_ids:
-                raise OAuthForbiddenError(
-                    code="insufficient_scope",
-                    message="Forbidden",
-                    principal=principal,
-                )
+        if self._allowed_client_ids and (
+            client_id is None or client_id not in self._allowed_client_ids
+        ):
+            raise OAuthForbiddenError(
+                code="insufficient_scope",
+                message="Forbidden",
+                principal=principal,
+            )
 
         # Enforce exact scope / role membership (never substring or mutable identity claims).
         granted = set(scopes) | set(roles)

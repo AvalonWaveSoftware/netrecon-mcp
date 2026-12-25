@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import json
-import sys
 import posixpath
 import re
 import shlex
+import sys
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-from verify_srpm_and_licenses import format_oci_licenses_label  # noqa: E402
+from verify_srpm_and_licenses import format_oci_licenses_label
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTAINERFILE = REPO_ROOT / "Containerfile"
@@ -95,8 +95,10 @@ def test_oci_labels_present() -> None:
         'org.opencontainers.image.url="https://github.com/AvalonWaveSoftware/netrecon-mcp"',
         'org.opencontainers.image.vendor="AvalonWave Software"',
         'org.opencontainers.image.source="https://github.com/AvalonWaveSoftware/netrecon-mcp"',
-        'org.opencontainers.image.documentation="https://github.com/'
-        'AvalonWaveSoftware/netrecon-mcp#readme"',
+        (
+            'org.opencontainers.image.documentation="https://github.com/'
+            'AvalonWaveSoftware/netrecon-mcp#readme"'
+        ),
         'org.opencontainers.image.revision="${VCS_REF}"',
         'org.opencontainers.image.created="${BUILD_DATE}"',
         f'org.opencontainers.image.licenses="{EXPECTED_SPDX_LICENSES}"',
@@ -370,7 +372,7 @@ def _parse_quadlet_text(
     current: str | None = None
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith(";"):
+        if not line or line.startswith(("#", ";")):
             continue
         if line.startswith("[") and line.endswith("]"):
             section_name = line[1:-1].strip()
@@ -919,31 +921,29 @@ def test_qa_k_m3_nr_k_m9_nr_l_l1_quadlets_dropin_conditions_and_no_hardcoded_sec
 
 
 def _minimal_valid_quadlet_text() -> str:
-    return "\n".join(
-        [
-            "[Unit]",
-            "Description=test",
-            "Conflicts=other.service",
-            "StartLimitIntervalSec=60s",
-            "StartLimitBurst=10",
-            "",
-            "[Container]",
-            "Image=localhost/netrecon-mcp:0.1.0",
-            "User=10001",
-            "Group=10001",
-            "ReadOnly=true",
-            "ReadOnlyTmpfs=false",
-            "NoNewPrivileges=true",
-            "DropCapability=ALL",
-            "PidsLimit=64",
-            "Memory=256m",
-            "PodmanArgs=--memory-swap=256m --cpus=1 --init",
-            "",
-            "[Service]",
-            "Restart=on-failure",
-            "RestartSec=5s",
-            "SuccessExitStatus=143",
-        ]
+    return (
+        "[Unit]\n"
+        "Description=test\n"
+        "Conflicts=other.service\n"
+        "StartLimitIntervalSec=60s\n"
+        "StartLimitBurst=10\n"
+        "\n"
+        "[Container]\n"
+        "Image=localhost/netrecon-mcp:0.1.0\n"
+        "User=10001\n"
+        "Group=10001\n"
+        "ReadOnly=true\n"
+        "ReadOnlyTmpfs=false\n"
+        "NoNewPrivileges=true\n"
+        "DropCapability=ALL\n"
+        "PidsLimit=64\n"
+        "Memory=256m\n"
+        "PodmanArgs=--memory-swap=256m --cpus=1 --init\n"
+        "\n"
+        "[Service]\n"
+        "Restart=on-failure\n"
+        "RestartSec=5s\n"
+        "SuccessExitStatus=143"
     )
 
 
@@ -1088,12 +1088,16 @@ def test_single_unit_operator_comment_check() -> None:
 @pytest.mark.parametrize(
     "bad_secret_line",
     [
-        "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,"
-        "uid=10001,gid=10001,mode=0400",
+        (
+            "Secret=netrecon_token,type=mount,target=/run/secrets/netrecon_token,"
+            "uid=10001,gid=10001,mode=0400"
+        ),
         "Secret=netrecon_token,type=mount,target=/run/netrecon/token,uid=10001,gid=10001,mode=0400",
         "Secret=netrecon_token,type=mount,target=/run,uid=10001,gid=10001,mode=0400",
-        "Secret=netrecon_token,type=mount,target=/etc/../run/secrets/netrecon_token,"
-        "uid=10001,gid=10001,mode=0400",
+        (
+            "Secret=netrecon_token,type=mount,target=/etc/../run/secrets/netrecon_token,"
+            "uid=10001,gid=10001,mode=0400"
+        ),
         "Secret=netrecon_token,type=mount,uid=10001,gid=10001,mode=0400",
     ],
 )

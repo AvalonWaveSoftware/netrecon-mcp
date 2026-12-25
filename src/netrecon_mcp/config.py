@@ -271,17 +271,17 @@ def _validate_config(config: Config) -> None:
     validate_ip_literal(config.bind_host)
     if isinstance(config.bind_port, bool) or not isinstance(config.bind_port, int) or not 1 <= config.bind_port <= 65535:
         raise ValueError("Invalid bind port")
-    if config.token_file is not None:
-        if not isinstance(config.token_file, str) or not config.token_file or "\x00" in config.token_file:
-            raise ValueError("Invalid token file path")
-    if config.static_token is not None:
-        if (
-            not isinstance(config.static_token, str)
-            or not config.static_token
-            or len(config.static_token) > 8192
-            or any(ord(c) <= 32 or ord(c) >= 127 for c in config.static_token)
-        ):
-            raise ValueError("Invalid static token")
+    if config.token_file is not None and (
+        not isinstance(config.token_file, str) or not config.token_file or "\x00" in config.token_file
+    ):
+        raise ValueError("Invalid token file path")
+    if config.static_token is not None and (
+        not isinstance(config.static_token, str)
+        or not config.static_token
+        or len(config.static_token) > 8192
+        or any(ord(c) <= 32 or ord(c) >= 127 for c in config.static_token)
+    ):
+        raise ValueError("Invalid static token")
     if not config.allowed_hosts or len(set(config.allowed_hosts)) != len(config.allowed_hosts):
         raise ValueError("Invalid allowed hosts")
     if not all(isinstance(h, str) and _authority(h) for h in config.allowed_hosts):
@@ -313,7 +313,7 @@ def _validate_config(config: Config) -> None:
             raise ValueError("Duplicate network entry")
         for net in net_list:
             if not isinstance(net, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
-                raise ValueError("Invalid network type")
+                raise TypeError("Invalid network type")
     if config.whois_server is not None:
         validate_hostname(config.whois_server)
     if config.public_origin is not None:

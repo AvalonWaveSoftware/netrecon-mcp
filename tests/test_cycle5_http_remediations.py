@@ -14,7 +14,6 @@ from netrecon_mcp.config import load_config
 from netrecon_mcp.http_security import HttpSecurityMiddleware
 from netrecon_mcp.runner import CommandTimeoutError
 
-
 BROAD_CIDRS = tuple(map(ipaddress.ip_network, ("0.0.0.0/0", "::/0")))
 
 
@@ -131,10 +130,12 @@ class Cycle5HttpRemediationTests(unittest.TestCase):
         x509.load_der_x509_certificate = parse
         cryptography = types.ModuleType("cryptography")
         cryptography.x509 = x509
-        with patch.dict(sys.modules, {"cryptography": cryptography, "cryptography.x509": x509}), \
-             patch.object(http_check.time, "monotonic", side_effect=lambda: clock[0]):
-            with self.assertRaises(CommandTimeoutError):
-                http_check._tls_details(sock, "verified_connection", 10.0)
+        with (
+            patch.dict(sys.modules, {"cryptography": cryptography, "cryptography.x509": x509}),
+            patch.object(http_check.time, "monotonic", side_effect=lambda: clock[0]),
+            self.assertRaises(CommandTimeoutError),
+        ):
+            http_check._tls_details(sock, "verified_connection", 10.0)
         self.assertEqual(clock[0], 11.0)
 
     def test_duplicate_json_keys_rejected_and_valid_json_replayed(self):

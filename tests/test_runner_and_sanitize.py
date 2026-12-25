@@ -215,7 +215,7 @@ def test_sanitize_output_truncation_and_control_stripping() -> None:
     c0_text, _ = sanitize_output(b"a\x00b\x07c\x08d\x1fe\tf\ng", max_bytes=256)
     assert c0_text == "abcde\tf\ng"
 
-    c1_raw = "x\x80y\x85z\x9bw\x9fq".encode("utf-8")
+    c1_raw = "x\x80y\x85z\x9bw\x9fq".encode()
     c1_text, _ = sanitize_output(c1_raw, max_bytes=256)
     assert all(not (0x80 <= ord(ch) <= 0x9F) for ch in c1_text)
     assert "x" in c1_text and "q" in c1_text
@@ -225,7 +225,7 @@ def test_sanitize_output_truncation_and_control_stripping() -> None:
         "\u2066\u2067\u2068\u2069"
         "\u200e\u200f\u061c"
     )
-    bidi_text, _ = sanitize_output(f"safe{bidi_chars}text".encode("utf-8"), max_bytes=256)
+    bidi_text, _ = sanitize_output(f"safe{bidi_chars}text".encode(), max_bytes=256)
     assert bidi_text == "safetext"
 
     invalid_utf8_text, _ = sanitize_output(b"ok\xff\xfeend", max_bytes=256)
@@ -274,9 +274,8 @@ def test_concurrency_limiter_enforces_per_tool_and_total_caps() -> None:
             async with limiter.acquire("ping"):
                 raise RuntimeError("simulated failure")
 
-        async with limiter.acquire("ping"):
-            async with limiter.acquire("whois_lookup"):
-                pass
+        async with limiter.acquire("ping"), limiter.acquire("whois_lookup"):
+            pass
 
     asyncio.run(exercise())
 

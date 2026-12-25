@@ -18,9 +18,9 @@ import time
 import types
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -128,7 +128,7 @@ class _LocalTestServer:
 
             self._ssl_context.sni_callback = _record_sni
 
-    def __enter__(self) -> _LocalTestServer:
+    def __enter__(self) -> Self:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", 0))
@@ -142,7 +142,7 @@ class _LocalTestServer:
         self._thread.start()
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self._stop.set()
         with _TEST_SERVER_PORTS_LOCK:
             _TEST_SERVER_PORTS.discard(self.port)
@@ -234,7 +234,7 @@ def _generate_self_signed_cert(
 
         key = ec.generate_private_key(ec.SECP256R1())
         subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         san_entries: list[x509.GeneralName] = [x509.DNSName(name) for name in dns_sans]
         san_entries.extend(x509.IPAddress(ipaddress.ip_address(ip)) for ip in ip_sans)
         cert = (
@@ -336,7 +336,7 @@ def _ensure_x509_parser(monkeypatch: pytest.MonkeyPatch) -> None:
         not_valid_after_utc: datetime
 
     def _parse_openssl_time(raw: str) -> datetime:
-        return datetime.strptime(raw.strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+        return datetime.strptime(raw.strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=UTC)
 
     def _load_der_x509_certificate(der: bytes) -> _Cert:
         proc = subprocess.run(
@@ -361,8 +361,8 @@ def _ensure_x509_parser(monkeypatch: pytest.MonkeyPatch) -> None:
         lines = proc.stdout.decode("utf-8", errors="replace").splitlines()
         subject = ""
         issuer = ""
-        not_before = datetime.now(timezone.utc)
-        not_after = datetime.now(timezone.utc)
+        not_before = datetime.now(UTC)
+        not_after = datetime.now(UTC)
         sans: list[str] = []
         in_san = False
         for line in lines:

@@ -943,8 +943,10 @@ def test_oauth_negative_missing_scope_returns_403_insufficient_scope(
         assert st == 403
         assert json.loads(resp_body) == {"error": "forbidden"}
         assert _header_values(resp_hdrs, b"www-authenticate") == [
-            f'Bearer error="insufficient_scope", '
-            f'resource_metadata="{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource"'
+            (
+                f'Bearer error="insufficient_scope", '
+                f'resource_metadata="{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource"'
+            )
         ]
 
     # Exact membership across scp + roles succeeds

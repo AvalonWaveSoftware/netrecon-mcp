@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import secrets
 import time
 from collections import deque
@@ -23,6 +24,8 @@ from .oauth import (
 )
 from .sanitize import log_event
 from .targets import TargetValidationError, validate_ip_literal
+
+logger = logging.getLogger(__name__)
 
 MAX_FORWARDED_HOPS = 16
 METADATA_PATH = "/.well-known/oauth-protected-resource"
@@ -744,6 +747,7 @@ class HttpSecurityMiddleware:
                 if not started:
                     await reject(504, "Request timeout")
             except Exception:
+                logger.debug("downstream request failed", exc_info=True)
                 log_event(
                     "internal_error", client=client_ip, status=500, reason="downstream_exception"
                 )

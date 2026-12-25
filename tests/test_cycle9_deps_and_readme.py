@@ -190,20 +190,26 @@ def test_readme_streamable_http_podman_run_uses_bearer_secret() -> None:
     ("secret_flag", "env_flag", "expected_error"),
     [
         (
-            "--secret netrecon_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,"
-            "mode=0400,uid=10001,gid=10001",
+            (
+                "--secret netrecon_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,"
+                "mode=0400,uid=10001,gid=10001"
+            ),
             "-e MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token",
             "Expected secret name 'netrecon_mcp_bearer_token'",
         ),
         (
-            "--secret netrecon_mcp_bearer_token,type=mount,target=/run/secrets/netrecon_token,"
-            "mode=0400,uid=10001,gid=10001",
+            (
+                "--secret netrecon_mcp_bearer_token,type=mount,target=/run/secrets/netrecon_token,"
+                "mode=0400,uid=10001,gid=10001"
+            ),
             "-e MCP_TOKEN_FILE=/run/secrets/netrecon_token",
             "Expected --secret options",
         ),
         (
-            "--secret netrecon_mcp_bearer_token,type=mount,target=/etc/../run/secrets/netrecon_token,"
-            "mode=0400,uid=10001,gid=10001",
+            (
+                "--secret netrecon_mcp_bearer_token,type=mount,target=/etc/../run/secrets/netrecon_token,"
+                "mode=0400,uid=10001,gid=10001"
+            ),
             "-e MCP_TOKEN_FILE=/etc/netrecon/token",
             "Expected --secret options",
         ),

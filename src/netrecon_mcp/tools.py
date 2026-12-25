@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import stat
@@ -28,6 +29,8 @@ from .targets import (
     validate_hostname,
     validate_ip_literal,
 )
+
+logger = logging.getLogger(__name__)
 
 TOOL_LIMITS: dict[str, tuple[float, int, int]] = {
     "http_check": (20.0, 0, 0),
@@ -96,7 +99,7 @@ async def _resolve_with_timeout(
     future.add_done_callback(lambda _: _DNS_SLOTS.release())
     try:
         return await asyncio.wait_for(asyncio.wrap_future(future), timeout=min(2.0, timeout_s))
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         raise CommandTimeoutError("Resolution timed out") from exc
 
 
@@ -151,7 +154,7 @@ def resolve_dig_server(
     if server is not None:
         if not isinstance(server, str) or not server:
             raise TargetValidationError("Invalid DNS server")
-        candidate = server[1:] if server.startswith("@") else server
+        candidate = server.removeprefix("@")
         if not candidate:
             raise TargetValidationError("Invalid DNS server")
         pinned = resolve_and_pin_target(candidate, allowed_cidrs, resolver)
@@ -395,6 +398,7 @@ async def execute_tool(
     except OSError:
         result["error"] = {"code": "TOOL_FAILED", "message": "Command unavailable"}
     except Exception:
+        logger.debug("tool dispatch: unexpected error", exc_info=True)
         result["error"] = {"code": "INTERNAL_ERROR", "message": "Internal error"}
 
     if not cancelled:
@@ -544,7 +548,7 @@ async def _execute_command_tool(
     elif tool_name == "dig_lookup":
         query_name = validate_hostname(args["name"], allow_underscores=True)
         if dig_server is not None:
-            candidate = dig_server[1:] if dig_server.startswith("@") else dig_server
+            candidate = dig_server.removeprefix("@")
             if not candidate:
                 raise TargetValidationError("Invalid DNS server")
             pinned_ns = await _resolve_with_timeout(

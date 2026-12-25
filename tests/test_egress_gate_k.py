@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
@@ -41,7 +41,6 @@ from netrecon_mcp.targets import (
     validate_ip_policy,
 )
 from netrecon_mcp.tools import execute_tool, resolve_dig_server
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -113,7 +112,7 @@ class _RedirectServer:
         self.port = 0
         self.connections = 0
 
-    def __enter__(self) -> _RedirectServer:
+    def __enter__(self) -> Self:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", 0))
@@ -125,7 +124,7 @@ class _RedirectServer:
         self._thread.start()
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self._stop.set()
         if self._sock is not None:
             try:
@@ -852,7 +851,7 @@ def test_execute_tool_cancellation_emits_audit_event_and_releases_limiter(
 
 def test_audit_event_single_line_json_and_utc_timestamp() -> None:
     """SR-84 / T-85: Audit event is single-line JSON with UTC timestamp and bounded duration."""
-    before = datetime.now(timezone.utc)
+    before = datetime.now(UTC)
     line = format_audit_event(
         tool="ping",
         target="93.184.216.34",
@@ -861,7 +860,7 @@ def test_audit_event_single_line_json_and_utc_timestamp() -> None:
         duration_ms=12.3456,
         extra_error_code=None,
     )
-    after = datetime.now(timezone.utc)
+    after = datetime.now(UTC)
 
     assert "\n" not in line
     assert "\r" not in line
@@ -876,7 +875,7 @@ def test_audit_event_single_line_json_and_utc_timestamp() -> None:
 
     ts_raw = record["timestamp"]
     assert UTC_TIMESTAMP_RE.fullmatch(ts_raw) is not None
-    ts = datetime.strptime(ts_raw, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+    ts = datetime.strptime(ts_raw, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
     assert before <= ts <= after
 
     # Non-finite or negative durations clamp safely to 0.0 and unknown decisions clamp to error

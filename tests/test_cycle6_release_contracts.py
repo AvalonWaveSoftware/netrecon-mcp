@@ -108,7 +108,7 @@ def test_public_key_validation(tmp_path):
     key = tmp_path / 'deploy/cosign.pub'
     key.parent.mkdir()
     def accepts():
-        return subprocess.run(['/bin/bash', '-e', '-c', script], cwd=tmp_path, capture_output=True).returncode == 0
+        return subprocess.run(['/bin/bash', '-e', '-c', script], cwd=tmp_path, capture_output=True, check=False).returncode == 0
     key.write_text('-----BEGIN PUBLIC KEY-----\nPLACEHOLDER-TEST-PUBLIC-KEY-DO-NOT-USE-IN-PRODUCTION\nREPLACE-WITH-APPROVED-CUSTODIAN-COSIGN-PUBLIC-KEY\n-----END PUBLIC KEY-----\n')
     assert not accepts()
     key.write_text('-----BEGIN PUBLIC KEY-----\ninvalid\n-----END PUBLIC KEY-----\n')

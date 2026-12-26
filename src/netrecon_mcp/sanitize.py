@@ -8,7 +8,7 @@ import math
 import re
 import sys
 from contextvars import ContextVar, Token
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -178,7 +178,7 @@ def format_audit_event(
     target: str | None,
     resolved_ip: str | None,
     decision: str,
-    duration_ms: float | int,
+    duration_ms: float,
     extra_error_code: str | None = None,
 ) -> str:
     """Format a single-line, bounded, sanitized JSON audit event."""
@@ -195,7 +195,7 @@ def format_audit_event(
         numeric_duration = 0.0
     bounded_duration = round(numeric_duration, 3)
 
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
     record: dict[str, Any] = {
         "timestamp": timestamp,
@@ -226,7 +226,7 @@ def emit_audit_event(
     target: str | None,
     resolved_ip: str | None,
     decision: str,
-    duration_ms: float | int,
+    duration_ms: float,
     extra_error_code: str | None = None,
 ) -> None:
     """Emit a structured single-line JSON audit event to stderr."""

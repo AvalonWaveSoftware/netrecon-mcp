@@ -57,7 +57,7 @@ def test_ci_python_interpreters_are_absolute():
 @pytest.mark.parametrize('args,code', [([], 2), (['--offline'], 2), (['--allow-unverified'], 0)])
 def test_offline(args, code):
     result = subprocess.run([sys.executable, str(ROOT / 'scripts/verify_action_pins.py'), *args],
-                            text=True, capture_output=True)
+                            text=True, capture_output=True, check=False)
     assert result.returncode == code
     assert 'UNVERIFIED ' in result.stdout
     assert 'OK ' not in result.stdout

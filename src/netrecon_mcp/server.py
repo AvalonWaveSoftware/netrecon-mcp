@@ -1,4 +1,5 @@
 """MCP server and transport lifecycle."""
+
 import json
 from typing import Any
 
@@ -22,6 +23,39 @@ from .sanitize import log_event
 from .schemas import HTTP_CHECK_OUTPUT_SCHEMA, TOOL_INPUT_SCHEMAS, TOOL_NAMES, TOOL_OUTPUT_SCHEMA
 from .tools import execute_tool
 
+TOOL_DESCRIPTIONS: dict[str, str] = {
+    "ping": (
+        "Check host reachability with 4 ICMP echo requests to a single validated IP address or "
+        "hostname (resolved once and IP-pinned, numeric output, 12s timeout). Blocked against "
+        "self-protected addresses; requires unprivileged ICMP socket support."
+    ),
+    "nmap_scan": (
+        "Run an unprivileged TCP connect port scan (-sT -Pn -n) against a single validated IP, "
+        "hostname, or CIDR target for 1 to 20 unique ports (1-65535), with no scripts, OS "
+        "detection, or file I/O (30s timeout). Blocked against self-protected addresses."
+    ),
+    "dig_lookup": (
+        "Query DNS records for a validated ASCII domain name (including underscore labels) using "
+        "an allowlisted record type (A, AAAA, CNAME, MX, NS, PTR, SOA, TXT, CAA, SRV). Zone "
+        "transfers (AXFR/IXFR) are disallowed; 8s timeout."
+    ),
+    "whois_lookup": (
+        "Query domain registration WHOIS data for a validated domain name (at least two labels, "
+        "non-IP). Resolves and pins the WHOIS server IP, follows at most one validated referral "
+        "hop, and enforces a 15s timeout."
+    ),
+    "tracepath": (
+        "Discover the network path and MTU to a single validated IP address or hostname "
+        "(resolved once and IP-pinned) with numeric output, a maximum of 12 hops, and a 30s "
+        "timeout. Blocked against self-protected addresses."
+    ),
+    "http_check": (
+        "Send an HTTP or HTTPS GET or HEAD request to a validated URL and return status, headers, "
+        "final URL, elapsed time, redirect count, and TLS info. Supports 0 to 3 redirects and "
+        "1s to 20s timeout; pins resolved IPs and blocks self-protected addresses."
+    ),
+}
+
 
 def create_server(config: Config) -> Server:
     server = Server("netrecon-mcp")
@@ -32,7 +66,7 @@ def create_server(config: Config) -> Server:
         return [
             Tool(
                 name=name,
-                description=f"Run {name} network lookup",
+                description=TOOL_DESCRIPTIONS[name],
                 inputSchema=TOOL_INPUT_SCHEMAS[name],
                 outputSchema=(
                     HTTP_CHECK_OUTPUT_SCHEMA if name == "http_check" else TOOL_OUTPUT_SCHEMA
@@ -72,12 +106,11 @@ async def run_stdio(config: Config) -> None:
 
 def create_http_app(
     config: Config,
-    token_digest: bytes | None = None,
     *,
     oauth_validator: OAuthValidator | None = None,
 ) -> HttpSecurityMiddleware:
-    if token_digest is None and config.static_token is None and not config.oauth_enabled:
-        raise ConfigError("Authentication must be configured")
+    if not config.oauth_enabled:
+        raise ConfigError("OAuth 2.0 authentication must be configured for HTTP transport")
 
     server = create_server(config)
     manager = StreamableHTTPSessionManager(
@@ -141,17 +174,16 @@ def create_http_app(
                 reset_request_context(ctx_tokens)
 
     return HttpSecurityMiddleware(
-        app, config, token_digest, oauth_validator=oauth_validator
+        app, config, oauth_validator=oauth_validator
     )
 
 
 def run_http(
     config: Config,
-    token_digest: bytes | None = None,
     *,
     oauth_validator: OAuthValidator | None = None,
 ) -> None:
-    app = create_http_app(config, token_digest, oauth_validator=oauth_validator)
+    app = create_http_app(config, oauth_validator=oauth_validator)
     settings = uvicorn.Config(
         app,
         host=config.bind_host,

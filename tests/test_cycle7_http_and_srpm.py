@@ -15,6 +15,7 @@ import threading
 import time
 import types
 from pathlib import Path
+from typing import Self
 from unittest.mock import patch
 
 import pytest
@@ -41,7 +42,7 @@ def _count_open_fds() -> int:
         if os.path.isdir(fd_dir):
             return len(os.listdir(fd_dir))
     count = 0
-    for fd in range(0, 1024):
+    for fd in range(1024):
         try:
             os.fstat(fd)
         except OSError as exc:
@@ -156,7 +157,7 @@ def test_http_stalled_write_interrupted_by_watchdog_within_deadline() -> None:
             self.closed = False
             self.timeouts: list[float] = []
 
-        def __enter__(self) -> _StalledWriteSocket:
+        def __enter__(self) -> Self:
             return self
 
         def __exit__(self, *_args: object) -> None:
@@ -253,13 +254,12 @@ def test_deadline_watchdog_interrupts_real_socketpair_and_leaks_zero_fds() -> No
     try:
         deadline = time.monotonic() + 0.3
         start = time.monotonic()
-        with pytest.raises(CommandTimeoutError):
-            with http_check._deadline_watchdog(client, deadline):
-                # Deliberately set socket timeout much larger than deadline so only watchdog fires.
-                client.settimeout(5.0)
-                data = client.recv(1)
-                if not data:
-                    raise ValueError("Incomplete headers")
+        with pytest.raises(CommandTimeoutError), http_check._deadline_watchdog(client, deadline):
+            # Deliberately set socket timeout much larger than deadline so only watchdog fires.
+            client.settimeout(5.0)
+            data = client.recv(1)
+            if not data:
+                raise ValueError("Incomplete headers")
         elapsed = time.monotonic() - start
         assert elapsed < 1.2
     finally:
@@ -293,9 +293,9 @@ def test_srpm_copy_rejects_oversized_file_and_cleans_temp_dir(
         patch.object(verifier, "RPM_BIN", rpm_bin),
         patch.object(verifier.tempfile, "TemporaryDirectory", _TrackingTempDir),
         patch.object(verifier.subprocess, "run") as mock_run,
+        pytest.raises(ValueError, match=r"SRPM exceeds maximum allowed size of 1024 bytes"),
     ):
-        with pytest.raises(ValueError, match=r"SRPM exceeds maximum allowed size of 1024 bytes"):
-            verifier.verify_srpm_match(manifest, srpm_file=srpm_path)
+        verifier.verify_srpm_match(manifest, srpm_file=srpm_path)
 
     mock_run.assert_not_called()
     assert len(created_dirs) == 1
@@ -333,9 +333,9 @@ def test_srpm_streaming_copy_enforces_byte_cap_even_if_fstat_size_grows(
         patch.object(verifier.os, "fstat", side_effect=fake_fstat),
         patch.object(verifier.tempfile, "TemporaryDirectory", _TrackingTempDir),
         patch.object(verifier.subprocess, "run") as mock_run,
+        pytest.raises(ValueError, match=r"SRPM exceeds maximum allowed size of 1024 bytes"),
     ):
-        with pytest.raises(ValueError, match=r"SRPM exceeds maximum allowed size of 1024 bytes"):
-            verifier.verify_srpm_match(manifest, srpm_file=srpm_path)
+        verifier.verify_srpm_match(manifest, srpm_file=srpm_path)
 
     mock_run.assert_not_called()
     assert len(created_dirs) == 1
@@ -376,9 +376,11 @@ def test_srpm_verification_no_fd_leaks_and_reads_manifest_once(
     ov_manifest, ov_srpm, ov_rpm = _make_srpm_fixture(oversized_dir, b"Z" * 2048)
     monkeypatch.setattr(verifier, "MAX_SRPM_BYTES", 1024)
     before_oversized = _count_open_fds()
-    with patch.object(verifier, "RPM_BIN", ov_rpm):
-        with pytest.raises(ValueError, match=r"SRPM exceeds maximum allowed size of 1024 bytes"):
-            verifier.verify_srpm_match(ov_manifest, srpm_file=ov_srpm)
+    with (
+        patch.object(verifier, "RPM_BIN", ov_rpm),
+        pytest.raises(ValueError, match=r"SRPM exceeds maximum allowed size of 1024 bytes"),
+    ):
+        verifier.verify_srpm_match(ov_manifest, srpm_file=ov_srpm)
     after_oversized = _count_open_fds()
     assert after_oversized <= before_oversized
 
@@ -396,9 +398,11 @@ def test_srpm_verification_no_fd_leaks_and_reads_manifest_once(
 
     dest_file = tmp_path / "private_dest.src.rpm"
     before_fdopen_direct = _count_open_fds()
-    with patch.object(verifier.os, "fdopen", side_effect=fail_on_second_fdopen):
-        with pytest.raises(OSError, match="simulated os.fdopen failure on dest_fd"):
-            verifier._snapshot_srpm_to_private(srpm_path, dest_file)
+    with (
+        patch.object(verifier.os, "fdopen", side_effect=fail_on_second_fdopen),
+        pytest.raises(OSError, match="simulated os.fdopen failure on dest_fd"),
+    ):
+        verifier._snapshot_srpm_to_private(srpm_path, dest_file)
     after_fdopen_direct = _count_open_fds()
     assert snapshot_calls == 2
     assert after_fdopen_direct <= before_fdopen_direct

@@ -66,8 +66,7 @@ RUN dnf install -y \
     && useradd --uid 10001 --gid 10001 --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin netrecon \
     && mkdir -p /etc/netrecon && chmod 0555 /etc/netrecon \
     && mkdir -p /run/secrets && chmod 0555 /run/secrets \
-    && touch /run/secrets/netrecon_mcp_bearer_token && chmod 0444 /run/secrets/netrecon_mcp_bearer_token \
-    && chown 0:0 /run/secrets /run/secrets/netrecon_mcp_bearer_token \
+    && chown 0:0 /run/secrets \
     && mkdir -p /app/src /app/licenses \
     && test -s /usr/share/licenses/nmap/LICENSE \
     && test -s /usr/share/licenses/nmap-ncat/LICENSE \
@@ -93,14 +92,13 @@ RUN PURELIB="$(/usr/bin/python3 -I -c 'import sysconfig; print(sysconfig.get_pat
     && find /app -type d -exec chmod 0555 {} + \
     && find /app -type f -exec chmod 0444 {} +
 
-ENV MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token \
-    MCP_TRANSPORT=streamable-http \
+ENV MCP_TRANSPORT=streamable-http \
     MCP_BIND_HOST=127.0.0.1 \
     MCP_BIND_PORT=8080
 
 # Docker HEALTHCHECK is intentionally omitted: Podman OCI images do not support it natively,
 # and /mcp has no anonymous health endpoint under the no-anonymous directive.
-# systemd/Quadlet supervises liveness.
+# The container runtime or host supervisor manages liveness.
 EXPOSE 8080
 
 USER 10001:10001

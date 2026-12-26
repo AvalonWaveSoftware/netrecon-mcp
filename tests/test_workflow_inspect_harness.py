@@ -142,60 +142,43 @@ def test_workflow_run_blocks_avoid_unsafe_interpolation_and_piped_heredocs(
 
 @pytest.mark.parametrize(("filename", "_step", "_image"), WORKFLOWS)
 @pytest.mark.parametrize(
-    ("directory_mode", "placeholder", "token_file", "bytecode", "unbuffered", "passes"),
+    ("directory_mode", "bytecode", "unbuffered", "passes"),
     [
-        ("0:0:755", None, "correct", None, None, True),
-        ("0:0:777", None, "correct", None, None, False),
-        ("0:0:755", "0:0:444:5", "correct", None, None, False),
-        ("0:0:555", "0:0:444:0", "correct", None, None, True),
-        ("0:0:755", None, "wrong", None, None, False),
-        ("0:0:755", None, None, None, None, False),
-        ("0:0:755", None, "correct", "1", None, False),
-        ("0:0:755", None, "correct", None, "1", False),
+        ("0:0:755", None, None, True),
+        ("0:0:555", None, None, True),
+        ("0:0:777", None, None, False),
+        ("0:0:755", "1", None, False),
+        ("0:0:755", None, "1", False),
     ],
 )
 def test_workflow_container_secret_permissions(
-    tmp_path, filename, _step, _image, directory_mode, placeholder, token_file,
-    bytecode, unbuffered, passes,
+    tmp_path, filename, _step, _image, directory_mode, bytecode, unbuffered, passes
 ):
     text = (ROOT / ".github" / "workflows" / filename).read_text(encoding="utf-8")
+    assert "netrecon_mcp_bearer_token" not in text
     lines = [
         line.strip() for line in text.splitlines()
         if ("stat -c" in line and "/run/secrets" in line)
-        or "${MCP_TOKEN_FILE:-}" in line
         or "${PYTHONDONTWRITEBYTECODE:-}" in line
     ]
-    assert len(lines) == 4
-    placeholder_path = tmp_path / "placeholder"
-    if placeholder is not None:
-        placeholder_path.touch()
-    lines[1] = lines[1].replace(
-        "[ -e /run/secrets/netrecon_mcp_bearer_token ]",
-        f"[ -e {shlex.quote(str(placeholder_path))} ]",
-    )
+    assert len(lines) == 2
     stat_stub = tmp_path / "stat"
     stat_stub.write_text(
         '#!/bin/sh\n'
         'case "$1:$2:$3" in\n'
         '  -c:%u:%g:%a:/run/secrets) echo "$DIRECTORY_MODE" ;;\n'
-        '  -c:%u:%g:%a:%s:/run/secrets/netrecon_mcp_bearer_token) echo "$PLACEHOLDER" ;;\n'
         '  *) exit 1 ;;\n'
         'esac\n',
         encoding="utf-8",
     )
     stat_stub.chmod(0o755)
     env = os.environ.copy()
-    for name in ("MCP_TOKEN_FILE", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED"):
+    for name in ("PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED"):
         env.pop(name, None)
     env.update({
         "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
         "DIRECTORY_MODE": directory_mode,
-        "PLACEHOLDER": placeholder or "",
     })
-    if token_file is not None:
-        env["MCP_TOKEN_FILE"] = (
-            "/run/secrets/netrecon_mcp_bearer_token" if token_file == "correct" else token_file
-        )
     if bytecode is not None:
         env["PYTHONDONTWRITEBYTECODE"] = bytecode
     if unbuffered is not None:

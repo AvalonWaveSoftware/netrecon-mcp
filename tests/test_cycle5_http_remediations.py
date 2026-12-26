@@ -1,7 +1,6 @@
 """Cycle 5 HTTP security regressions; all networking and clocks are simulated."""
 
 import asyncio
-import hashlib
 import ipaddress
 import json
 import sys
@@ -9,11 +8,12 @@ import types
 import unittest
 from unittest.mock import patch
 
+from oauth_helpers import cached_rsa_keypair, make_oauth_config, make_oauth_validator, mint_jwt
+
 from netrecon_mcp import http_check
 from netrecon_mcp.config import load_config
 from netrecon_mcp.http_security import HttpSecurityMiddleware
 from netrecon_mcp.runner import CommandTimeoutError
-
 
 BROAD_CIDRS = tuple(map(ipaddress.ip_network, ("0.0.0.0/0", "::/0")))
 
@@ -131,10 +131,12 @@ class Cycle5HttpRemediationTests(unittest.TestCase):
         x509.load_der_x509_certificate = parse
         cryptography = types.ModuleType("cryptography")
         cryptography.x509 = x509
-        with patch.dict(sys.modules, {"cryptography": cryptography, "cryptography.x509": x509}), \
-             patch.object(http_check.time, "monotonic", side_effect=lambda: clock[0]):
-            with self.assertRaises(CommandTimeoutError):
-                http_check._tls_details(sock, "verified_connection", 10.0)
+        with (
+            patch.dict(sys.modules, {"cryptography": cryptography, "cryptography.x509": x509}),
+            patch.object(http_check.time, "monotonic", side_effect=lambda: clock[0]),
+            self.assertRaises(CommandTimeoutError),
+        ):
+            http_check._tls_details(sock, "verified_connection", 10.0)
         self.assertEqual(clock[0], 11.0)
 
     def test_duplicate_json_keys_rejected_and_valid_json_replayed(self):
@@ -153,12 +155,15 @@ class Cycle5HttpRemediationTests(unittest.TestCase):
             async def send(message):
                 messages.append(message)
 
-            token = b"cycle-five-test-token"
-            middleware = HttpSecurityMiddleware(app, load_config({}), hashlib.sha256(token).digest())
+            priv, jwk = cached_rsa_keypair("key-1")
+            cfg = make_oauth_config()
+            validator = make_oauth_validator(cfg, [jwk])
+            token = mint_jwt(priv)
+            middleware = HttpSecurityMiddleware(app, cfg, oauth_validator=validator)
             scope = {"type": "http", "path": "/mcp", "method": "POST", "query_string": b"",
                      "client": ("127.0.0.1", 1234),
                      "headers": [(b"host", b"127.0.0.1:8080"),
-                                 (b"authorization", b"Bearer " + token),
+                                 (b"authorization", b"Bearer " + token.encode("ascii")),
                                  (b"content-type", b"application/json")]}
             await middleware(scope, receive, send)
             return messages[0]["status"], delivered

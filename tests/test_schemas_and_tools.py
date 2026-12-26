@@ -836,3 +836,190 @@ def test_whois_lookup_invalid_domain_fails_before_resolving_whois_server() -> No
     assert res["error"]["code"] == "TARGET_DENIED"
     assert resolver_called is False
     assert runner_called is False
+
+
+_PINNED_A3_TOOL_NAMES: list[str] = [
+    "ping",
+    "nmap_scan",
+    "dig_lookup",
+    "whois_lookup",
+    "tracepath",
+    "http_check",
+]
+
+_PINNED_A3_TOOL_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "dig_lookup": {
+        "additionalProperties": False,
+        "properties": {
+            "name": {
+                "maxLength": 253,
+                "minLength": 1,
+                "type": "string",
+            },
+            "type": {
+                "enum": [
+                    "A",
+                    "AAAA",
+                    "CNAME",
+                    "MX",
+                    "NS",
+                    "PTR",
+                    "SOA",
+                    "TXT",
+                    "CAA",
+                    "SRV",
+                ],
+                "type": "string",
+            },
+        },
+        "required": [
+            "name",
+            "type",
+        ],
+        "type": "object",
+    },
+    "http_check": {
+        "additionalProperties": False,
+        "properties": {
+            "max_redirects": {
+                "default": 0,
+                "maximum": 3,
+                "minimum": 0,
+                "type": "integer",
+            },
+            "method": {
+                "enum": [
+                    "GET",
+                    "HEAD",
+                ],
+                "type": "string",
+            },
+            "timeout_s": {
+                "default": 10,
+                "maximum": 20,
+                "minimum": 1,
+                "type": "integer",
+            },
+            "url": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string",
+            },
+        },
+        "required": [
+            "url",
+            "method",
+        ],
+        "type": "object",
+    },
+    "nmap_scan": {
+        "additionalProperties": False,
+        "properties": {
+            "ports": {
+                "items": {
+                    "maximum": 65535,
+                    "minimum": 1,
+                    "type": "integer",
+                },
+                "maxItems": 20,
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": True,
+            },
+            "target": {
+                "maxLength": 253,
+                "minLength": 1,
+                "type": "string",
+            },
+        },
+        "required": [
+            "target",
+            "ports",
+        ],
+        "type": "object",
+    },
+    "ping": {
+        "additionalProperties": False,
+        "properties": {
+            "target": {
+                "maxLength": 253,
+                "minLength": 1,
+                "type": "string",
+            },
+        },
+        "required": [
+            "target",
+        ],
+        "type": "object",
+    },
+    "tracepath": {
+        "additionalProperties": False,
+        "properties": {
+            "target": {
+                "maxLength": 253,
+                "minLength": 1,
+                "type": "string",
+            },
+        },
+        "required": [
+            "target",
+        ],
+        "type": "object",
+    },
+    "whois_lookup": {
+        "additionalProperties": False,
+        "properties": {
+            "domain": {
+                "maxLength": 253,
+                "minLength": 1,
+                "type": "string",
+            },
+        },
+        "required": [
+            "domain",
+        ],
+        "type": "object",
+    },
+}
+
+_FORBIDDEN_DESCRIPTION_TERMS: tuple[str, ...] = (
+    "copilot",
+    "microsoft",
+    "m365",
+    "claude",
+    "cursor",
+    "grok",
+    "openai",
+    "anthropic",
+    "gemini",
+)
+
+
+def test_tool_names_input_schemas_and_descriptions_pinned_to_a3_base() -> None:
+    """Pin tool names, input schemas, and neutral bounded descriptions against A3 base."""
+    from mcp.types import ListToolsRequest
+
+    from netrecon_mcp.config import Config
+    from netrecon_mcp.server import create_server
+
+    assert list(TOOL_NAMES) == _PINNED_A3_TOOL_NAMES
+    assert set(TOOL_INPUT_SCHEMAS.keys()) == set(_PINNED_A3_TOOL_INPUT_SCHEMAS.keys())
+    for tool_name, pinned_schema in _PINNED_A3_TOOL_INPUT_SCHEMAS.items():
+        assert TOOL_INPUT_SCHEMAS[tool_name] == pinned_schema
+
+    server = create_server(Config(transport="stdio"))
+    list_tools_handler = server.request_handlers[ListToolsRequest]
+    result = asyncio.run(list_tools_handler(ListToolsRequest()))
+    tools = result.root.tools
+
+    assert [tool.name for tool in tools] == _PINNED_A3_TOOL_NAMES
+    for tool in tools:
+        assert tool.inputSchema == _PINNED_A3_TOOL_INPUT_SCHEMAS[tool.name]
+        assert isinstance(tool.description, str)
+        assert len(tool.description.strip()) > 0
+        assert len(tool.description) <= 300
+        desc_lower = tool.description.lower()
+        for forbidden in _FORBIDDEN_DESCRIPTION_TERMS:
+            assert forbidden not in desc_lower, (
+                f"Tool {tool.name!r} description contains forbidden term {forbidden!r}"
+            )

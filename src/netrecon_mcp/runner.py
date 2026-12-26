@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import signal
 from collections import defaultdict
@@ -11,6 +12,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from .sanitize import sanitize_output
+
+logger = logging.getLogger(__name__)
 
 
 class BusyError(RuntimeError):
@@ -68,7 +71,7 @@ async def _reap_process_group(
     try:
         await asyncio.wait_for(asyncio.shield(task), 0.5)
     except (TimeoutError, asyncio.CancelledError, Exception):
-        pass
+        logger.debug("process-group cleanup: drain wait failed", exc_info=True)
 
     if proc.returncode is None or not task.done():
         try:
@@ -80,6 +83,7 @@ async def _reap_process_group(
         try:
             await asyncio.wait_for(asyncio.shield(proc.wait()), 2.0)
         except (TimeoutError, asyncio.CancelledError, Exception):
+            logger.debug("process-group cleanup: reap wait failed", exc_info=True)
             try:
                 proc.kill()
             except (ProcessLookupError, OSError):
@@ -87,17 +91,18 @@ async def _reap_process_group(
             try:
                 await proc.wait()
             except BaseException:
-                pass
+                logger.debug("process-group cleanup: final wait failed", exc_info=True)
 
     if not task.done():
         try:
             await asyncio.wait_for(asyncio.shield(task), 1.0)
         except (TimeoutError, asyncio.CancelledError, Exception):
+            logger.debug("process-group cleanup: drain task wait failed", exc_info=True)
             task.cancel()
             try:
                 await task
             except (asyncio.CancelledError, Exception):
-                pass
+                logger.debug("process-group cleanup: cancelled drain task failed", exc_info=True)
 
 
 async def run_command(

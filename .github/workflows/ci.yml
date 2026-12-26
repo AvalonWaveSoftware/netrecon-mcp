@@ -55,12 +55,17 @@ jobs:
       - name: Run pytest suite
         run: pytest -q
 
-      # Pre-push caveat: verify SHA against gitleaks/gitleaks-action release tag and
-      # confirm Gitleaks org licensing requirements (or switch to pinned gitleaks CLI).
       - name: Scan repository for secrets with Gitleaks
-        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            -o "${TMP_DIR}/gitleaks_8.30.1_linux_x64.tar.gz" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          printf '%s  %s\n' "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" "${TMP_DIR}/gitleaks_8.30.1_linux_x64.tar.gz" | sha256sum -c -
+          tar -xzf "${TMP_DIR}/gitleaks_8.30.1_linux_x64.tar.gz" -C "${TMP_DIR}" gitleaks
+          "${TMP_DIR}/gitleaks" git --redact --verbose .
 
   build-and-verify-image:
     name: Build and Verify OCI Image (linux/amd64, No Push)
@@ -160,8 +165,6 @@ jobs:
             test "$(id -u)" = "10001"
             test "$(id -g)" = "10001"
             case "$(stat -c "%u:%g:%a" /run/secrets)" in 0:0:555|0:0:755) ;; *) exit 1 ;; esac
-            if [ -e /run/secrets/netrecon_mcp_bearer_token ]; then test "$(stat -c "%u:%g:%a:%s" /run/secrets/netrecon_mcp_bearer_token)" = "0:0:444:0"; fi
-            test "${MCP_TOKEN_FILE:-}" = "/run/secrets/netrecon_mcp_bearer_token"
             test -z "${PYTHONDONTWRITEBYTECODE:-}" && test -z "${PYTHONUNBUFFERED:-}" || exit 1
 
             for f in \

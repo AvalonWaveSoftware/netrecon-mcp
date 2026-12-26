@@ -22,7 +22,6 @@ from netrecon_mcp.targets import (
 )
 from netrecon_mcp.tools import execute_tool
 
-
 BLOCKED_DEFAULT_IPS = [
     # Loopback
     "127.0.0.1",

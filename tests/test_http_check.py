@@ -18,9 +18,9 @@ import time
 import types
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -115,6 +115,7 @@ class _LocalTestServer:
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
+        self._conn_threads: set[threading.Thread] = set()
         self._lock = threading.Lock()
         self.port = 0
         self.connections = 0
@@ -128,7 +129,7 @@ class _LocalTestServer:
 
             self._ssl_context.sni_callback = _record_sni
 
-    def __enter__(self) -> _LocalTestServer:
+    def __enter__(self) -> Self:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", 0))
@@ -142,7 +143,7 @@ class _LocalTestServer:
         self._thread.start()
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self._stop.set()
         with _TEST_SERVER_PORTS_LOCK:
             _TEST_SERVER_PORTS.discard(self.port)
@@ -153,6 +154,15 @@ class _LocalTestServer:
                 pass
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+
+    def reset_recorded(self) -> None:
+        with self._lock:
+            threads = list(self._conn_threads)
+        for t in threads:
+            t.join(timeout=2.0)
+        with self._lock:
+            self.sni_hostnames.clear()
+            self.requests.clear()
 
     def _serve(self) -> None:
         assert self._sock is not None
@@ -166,8 +176,11 @@ class _LocalTestServer:
             with self._lock:
                 self.connections += 1
                 conn_idx = self.connections
-            t = threading.Thread(target=self._handle_conn, args=(conn, conn_idx), daemon=True)
-            t.start()
+                t = threading.Thread(
+                    target=self._handle_conn, args=(conn, conn_idx), daemon=True
+                )
+                self._conn_threads.add(t)
+                t.start()
 
     def _handle_conn(self, conn: socket.socket, conn_idx: int) -> None:
         active: socket.socket = conn
@@ -188,6 +201,8 @@ class _LocalTestServer:
                     if not chunk:
                         break
                     raw.extend(chunk)
+                if not raw:
+                    return
             req = _parse_raw_http_request(bytes(raw))
             with self._lock:
                 self.requests.append(req)
@@ -199,6 +214,8 @@ class _LocalTestServer:
                 active.close()
             except OSError:
                 pass
+            with self._lock:
+                self._conn_threads.discard(threading.current_thread())
 
 
 def _send_bytes(payload: bytes) -> Callable[[socket.socket, RecordedRequest, int], None]:
@@ -234,7 +251,7 @@ def _generate_self_signed_cert(
 
         key = ec.generate_private_key(ec.SECP256R1())
         subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         san_entries: list[x509.GeneralName] = [x509.DNSName(name) for name in dns_sans]
         san_entries.extend(x509.IPAddress(ipaddress.ip_address(ip)) for ip in ip_sans)
         cert = (
@@ -336,7 +353,7 @@ def _ensure_x509_parser(monkeypatch: pytest.MonkeyPatch) -> None:
         not_valid_after_utc: datetime
 
     def _parse_openssl_time(raw: str) -> datetime:
-        return datetime.strptime(raw.strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+        return datetime.strptime(raw.strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=UTC)
 
     def _load_der_x509_certificate(der: bytes) -> _Cert:
         proc = subprocess.run(
@@ -361,8 +378,8 @@ def _ensure_x509_parser(monkeypatch: pytest.MonkeyPatch) -> None:
         lines = proc.stdout.decode("utf-8", errors="replace").splitlines()
         subject = ""
         issuer = ""
-        not_before = datetime.now(timezone.utc)
-        not_after = datetime.now(timezone.utc)
+        not_before = datetime.now(UTC)
+        not_after = datetime.now(UTC)
         sans: list[str] = []
         in_san = False
         for line in lines:
@@ -1422,8 +1439,7 @@ def test_http_check_tls_untrusted_diagnostic_vs_verified_and_downgrade(
             return ctx
 
         monkeypatch.setattr(http_check, "_context", trusted_context)
-        tls_srv.sni_hostnames.clear()
-        tls_srv.requests.clear()
+        tls_srv.reset_recorded()
 
         verified_res = run_http_check(
             "https://tls.example.test/check",

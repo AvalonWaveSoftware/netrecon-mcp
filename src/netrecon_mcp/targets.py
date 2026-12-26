@@ -293,12 +293,11 @@ def validate_cidr_target(
                 raise TargetDeniedError("Target CIDR denied")
 
     normalized_cidrs = _normalize_allowed_cidrs(allowed_cidrs)
-    if normalized_cidrs:
-        if not any(
-            network.version == allowed.version and network.subnet_of(allowed)
-            for allowed in normalized_cidrs
-        ):
-            raise TargetDeniedError("Target CIDR denied")
+    if normalized_cidrs and not any(
+        network.version == allowed.version and network.subnet_of(allowed)
+        for allowed in normalized_cidrs
+    ):
+        raise TargetDeniedError("Target CIDR denied")
 
     return str(network)
 

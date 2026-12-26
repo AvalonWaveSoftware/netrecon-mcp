@@ -3,23 +3,27 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import inspect
 import json
 import secrets
 from typing import Any
 
 import pytest
+from oauth_helpers import (
+    cached_rsa_keypair,
+    make_oauth_config,
+    make_oauth_validator,
+    mint_jwt,
+)
 
 from netrecon_mcp import http_security, sanitize
-from netrecon_mcp.config import Config, load_config
+from netrecon_mcp.config import Config, ConfigError, load_config
 from netrecon_mcp.http_security import HttpSecurityMiddleware
 from netrecon_mcp.oauth import AuthPrincipal, OAuthForbiddenError
 
 
-def test_request_context_propagates_identity_and_restores_nested_context():
+def test_request_context_propagates_identity_and_restores_nested_context() -> None:
     outer = http_security.set_request_context(
-        AuthPrincipal(auth_mode="bearer"), "outer", "192.0.2.1"
+        AuthPrincipal(auth_mode="oauth", iss="https://outer.example"), "outer", "192.0.2.1"
     )
     try:
         principal = AuthPrincipal(
@@ -27,15 +31,20 @@ def test_request_context_propagates_identity_and_restores_nested_context():
         )
         inner = http_security.set_request_context(principal, "inner", "192.0.2.2")
         try:
-            assert http_security.get_request_context().principal is principal
+            ctx = http_security.get_request_context()
+            assert ctx is not None
+            assert ctx.principal is principal
             audit = sanitize.get_request_context()
+            assert audit is not None
             assert audit["request_id"] == "inner"
             assert audit["auth_mode"] == "oauth"
             assert audit["sub"] == "subject" and audit["tid"] == "tenant"
         finally:
             http_security.reset_request_context(inner)
-        assert sanitize.get_request_context()["request_id"] == "outer"
-        assert sanitize.get_request_context()["sub"] is None
+        outer_audit = sanitize.get_request_context()
+        assert outer_audit is not None
+        assert outer_audit["request_id"] == "outer"
+        assert outer_audit["sub"] is None
     finally:
         http_security.reset_request_context(outer)
     assert http_security.get_request_context() is None
@@ -177,19 +186,26 @@ def _valid_rpc_body() -> bytes:
 
 
 def _make_middleware(
-    token: str,
     *,
     app: Any = None,
     config: Config | None = None,
+    allowed_hosts: str = "127.0.0.1:8080,localhost:8080",
+    allowed_origins: str = "",
     **kwargs: Any,
-) -> HttpSecurityMiddleware:
-    cfg = config or load_config({})
-    digest = hashlib.sha256(token.encode("ascii")).digest()
-    return HttpSecurityMiddleware(app or _make_echo_app(), cfg, digest, **kwargs)
+) -> tuple[HttpSecurityMiddleware, str]:
+    priv, jwk = cached_rsa_keypair("key-1")
+    cfg = config or make_oauth_config(
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+    validator = make_oauth_validator(cfg, [jwk])
+    token = mint_jwt(priv)
+    mw = HttpSecurityMiddleware(app or _make_echo_app(), cfg, oauth_validator=validator, **kwargs)
+    return mw, token
 
 
-def test_lifespan_passthrough(ephemeral_token: str) -> None:
-    mw = _make_middleware(ephemeral_token)
+def test_lifespan_passthrough() -> None:
+    mw, _ = _make_middleware()
     events: list[dict[str, Any]] = []
 
     async def receive() -> dict[str, Any]:
@@ -202,16 +218,14 @@ def test_lifespan_passthrough(ephemeral_token: str) -> None:
     assert events == [{"type": "lifespan.startup.complete"}]
 
 
-def test_valid_request_succeeds_replays_body_and_strips_server_header(
-    ephemeral_token: str,
-) -> None:
-    """Baseline + V-25: Valid request passes through and strips Server response header."""
+def test_valid_request_succeeds_replays_body_and_strips_server_header() -> None:
+    """Baseline + V-25: Valid OAuth request passes through and strips Server response header."""
     seen: list[bytes] = []
-    mw = _make_middleware(ephemeral_token, app=_make_echo_app(seen))
+    mw, token = _make_middleware(app=_make_echo_app(seen))
     body = _valid_rpc_body()
 
     status, headers, resp_body = asyncio.run(
-        send_asgi_request(mw, headers=_valid_headers(ephemeral_token), body=body)
+        send_asgi_request(mw, headers=_valid_headers(token), body=body)
     )
     assert status == 200
     assert seen == [body]
@@ -220,19 +234,10 @@ def test_valid_request_succeeds_replays_body_and_strips_server_header(
     assert json.loads(resp_body)["result"]["ok"] is True
 
 
-def test_http_security_uses_constant_time_compare_digest() -> None:
-    """V-16: Verify middleware source uses hmac.compare_digest for bearer verification."""
-    source = inspect.getsource(http_security)
-    assert "compare_digest" in source
-    assert "sha256" in source
-
-
-def test_bearer_auth_rejects_missing_wrong_malformed_duplicate_and_querystring(
-    ephemeral_token: str,
-) -> None:
-    """V-05, V-15, V-16: Missing/wrong/malformed/duplicate/query-string tokens -> 401 + WWW-Authenticate."""
+def test_auth_rejects_missing_wrong_malformed_duplicate_and_querystring() -> None:
+    """V-05, V-15, V-16: Missing/wrong/malformed/duplicate/non-single-space tokens -> 401 + WWW-Authenticate."""
     wrong_token = secrets.token_urlsafe(32)
-    mw = _make_middleware(ephemeral_token, global_rate_per_min=100, failed_auth_per_min=100)
+    mw, valid_token = _make_middleware(global_rate_per_min=100, failed_auth_per_min=100)
     body = _valid_rpc_body()
 
     bad_header_sets: list[tuple[list[tuple[bytes, bytes]], bytes]] = [
@@ -244,7 +249,7 @@ def test_bearer_auth_rejects_missing_wrong_malformed_duplicate_and_querystring(
         (
             [
                 (b"host", b"127.0.0.1:8080"),
-                (b"authorization", f"Basic {ephemeral_token}".encode("ascii")),
+                (b"authorization", f"Basic {valid_token}".encode("ascii")),
                 (b"content-type", b"application/json"),
             ],
             b"",
@@ -268,7 +273,7 @@ def test_bearer_auth_rejects_missing_wrong_malformed_duplicate_and_querystring(
         (
             [
                 (b"host", b"127.0.0.1:8080"),
-                (b"authorization", f"Bearer {ephemeral_token} extra".encode("ascii")),
+                (b"authorization", f"Bearer {valid_token} extra".encode("ascii")),
                 (b"content-type", b"application/json"),
             ],
             b"",
@@ -277,8 +282,8 @@ def test_bearer_auth_rejects_missing_wrong_malformed_duplicate_and_querystring(
         (
             [
                 (b"host", b"127.0.0.1:8080"),
-                (b"authorization", f"Bearer {ephemeral_token}".encode("ascii")),
-                (b"authorization", f"Bearer {ephemeral_token}".encode("ascii")),
+                (b"authorization", f"Bearer {valid_token}".encode("ascii")),
+                (b"authorization", f"Bearer {valid_token}".encode("ascii")),
                 (b"content-type", b"application/json"),
             ],
             b"",
@@ -287,7 +292,7 @@ def test_bearer_auth_rejects_missing_wrong_malformed_duplicate_and_querystring(
         (
             [
                 (b"host", b"127.0.0.1:8080"),
-                (b"authorization", f"Bearer\t{ephemeral_token}".encode("ascii")),
+                (b"authorization", f"Bearer\t{valid_token}".encode("ascii")),
                 (b"content-type", b"application/json"),
             ],
             b"",
@@ -295,7 +300,7 @@ def test_bearer_auth_rejects_missing_wrong_malformed_duplicate_and_querystring(
         (
             [
                 (b"host", b"127.0.0.1:8080"),
-                (b"authorization", f"Bearer  {ephemeral_token}".encode("ascii")),
+                (b"authorization", f"Bearer  {valid_token}".encode("ascii")),
                 (b"content-type", b"application/json"),
             ],
             b"",
@@ -311,17 +316,17 @@ def test_bearer_auth_rejects_missing_wrong_malformed_duplicate_and_querystring(
         assert any("bearer" in val.lower() for val in www_auth)
 
 
-def test_non_empty_query_string_rejected_400(ephemeral_token: str) -> None:
+def test_non_empty_query_string_rejected_400() -> None:
     """NR-M4: Any non-empty query string on /mcp (including token params) is rejected with 400."""
-    mw = _make_middleware(ephemeral_token, global_rate_per_min=100, failed_auth_per_min=100)
+    mw, token = _make_middleware(global_rate_per_min=100, failed_auth_per_min=100)
     body = _valid_rpc_body()
 
     cases: list[tuple[list[tuple[bytes, bytes]], bytes]] = [
-        (_valid_headers(ephemeral_token), b"foo=1"),
-        (_valid_headers(ephemeral_token), f"token={ephemeral_token}".encode("ascii")),
+        (_valid_headers(token), b"foo=1"),
+        (_valid_headers(token), f"token={token}".encode("ascii")),
         (
             [(b"host", b"127.0.0.1:8080"), (b"content-type", b"application/json")],
-            f"access_token={ephemeral_token}".encode("ascii"),
+            f"access_token={token}".encode("ascii"),
         ),
     ]
     for hdrs, qs in cases:
@@ -331,14 +336,14 @@ def test_non_empty_query_string_rejected_400(ephemeral_token: str) -> None:
         assert status == 400, f"Expected 400 for qs={qs!r}, got {status}"
 
 
-def test_host_header_dns_rebinding_protection(ephemeral_token: str) -> None:
+def test_host_header_dns_rebinding_protection() -> None:
     """V-17: Missing/duplicate Host -> 400; unlisted Host -> 403; exact allowed Host -> 200."""
-    mw = _make_middleware(ephemeral_token)
+    mw, token = _make_middleware()
     body = _valid_rpc_body()
 
     # Missing Host -> 400
     no_host = [
-        (b"authorization", f"Bearer {ephemeral_token}".encode("ascii")),
+        (b"authorization", f"Bearer {token}".encode("ascii")),
         (b"content-type", b"application/json"),
     ]
     status, _, _ = asyncio.run(send_asgi_request(mw, headers=no_host, body=body))
@@ -348,7 +353,7 @@ def test_host_header_dns_rebinding_protection(ephemeral_token: str) -> None:
     dup_host = [
         (b"host", b"127.0.0.1:8080"),
         (b"host", b"localhost:8080"),
-        (b"authorization", f"Bearer {ephemeral_token}".encode("ascii")),
+        (b"authorization", f"Bearer {token}".encode("ascii")),
         (b"content-type", b"application/json"),
     ]
     status, _, _ = asyncio.run(send_asgi_request(mw, headers=dup_host, body=body))
@@ -357,32 +362,27 @@ def test_host_header_dns_rebinding_protection(ephemeral_token: str) -> None:
     # Unlisted Host -> 403
     for bad_host in (b"evil.example", b"127.0.0.1:9999", b"localhost"):
         status, _, _ = asyncio.run(
-            send_asgi_request(
-                mw, headers=_valid_headers(ephemeral_token, host=bad_host), body=body
-            )
+            send_asgi_request(mw, headers=_valid_headers(token, host=bad_host), body=body)
         )
         assert status == 403
 
     # Case-insensitive exact match -> 200
     status, _, _ = asyncio.run(
-        send_asgi_request(
-            mw, headers=_valid_headers(ephemeral_token, host=b"LOCALHOST:8080"), body=body
-        )
+        send_asgi_request(mw, headers=_valid_headers(token, host=b"LOCALHOST:8080"), body=body)
     )
     assert status == 200
 
 
-def test_origin_allowlist_and_no_cors_wildcard(ephemeral_token: str) -> None:
+def test_origin_allowlist_and_no_cors_wildcard() -> None:
     """V-18: Foreign/duplicate Origin -> 403; absent/allowed Origin -> 200; never wildcard CORS."""
-    cfg = load_config({"MCP_ALLOWED_ORIGINS": "https://trusted.example"})
-    mw = _make_middleware(ephemeral_token, config=cfg)
+    mw, token = _make_middleware(allowed_origins="https://trusted.example")
     body = _valid_rpc_body()
 
     # Foreign Origin -> 403
     status, hdrs, _ = asyncio.run(
         send_asgi_request(
             mw,
-            headers=_valid_headers(ephemeral_token, origin=b"https://evil.example"),
+            headers=_valid_headers(token, origin=b"https://evil.example"),
             body=body,
         )
     )
@@ -390,7 +390,7 @@ def test_origin_allowlist_and_no_cors_wildcard(ephemeral_token: str) -> None:
     assert "*" not in _header_values(hdrs, b"access-control-allow-origin")
 
     # Duplicate Origin -> 403
-    dup_origin = _valid_headers(ephemeral_token, origin=b"https://trusted.example") + [
+    dup_origin = _valid_headers(token, origin=b"https://trusted.example") + [
         (b"origin", b"https://trusted.example")
     ]
     status, _, _ = asyncio.run(send_asgi_request(mw, headers=dup_origin, body=body))
@@ -398,7 +398,7 @@ def test_origin_allowlist_and_no_cors_wildcard(ephemeral_token: str) -> None:
 
     # Absent Origin -> 200
     status, hdrs, _ = asyncio.run(
-        send_asgi_request(mw, headers=_valid_headers(ephemeral_token, origin=None), body=body)
+        send_asgi_request(mw, headers=_valid_headers(token, origin=None), body=body)
     )
     assert status == 200
     assert "*" not in _header_values(hdrs, b"access-control-allow-origin")
@@ -407,7 +407,7 @@ def test_origin_allowlist_and_no_cors_wildcard(ephemeral_token: str) -> None:
     status, hdrs, _ = asyncio.run(
         send_asgi_request(
             mw,
-            headers=_valid_headers(ephemeral_token, origin=b"https://trusted.example"),
+            headers=_valid_headers(token, origin=b"https://trusted.example"),
             body=body,
         )
     )
@@ -415,16 +415,14 @@ def test_origin_allowlist_and_no_cors_wildcard(ephemeral_token: str) -> None:
     assert "*" not in _header_values(hdrs, b"access-control-allow-origin")
 
 
-def test_body_size_cap_content_length_and_streamed_overflow(
-    ephemeral_token: str,
-) -> None:
+def test_body_size_cap_content_length_and_streamed_overflow() -> None:
     """V-19: Body > 64 KiB (declared Content-Length or streamed chunks) -> 413."""
-    mw = _make_middleware(ephemeral_token, max_body_bytes=65536)
+    mw, token = _make_middleware(max_body_bytes=65536)
     oversized = b'{"x":"' + (b"a" * 65540) + b'"}'
 
     # Declared Content-Length overflow -> 413
     status, _, _ = asyncio.run(
-        send_asgi_request(mw, headers=_valid_headers(ephemeral_token), body=oversized)
+        send_asgi_request(mw, headers=_valid_headers(token), body=oversized)
     )
     assert status == 413
 
@@ -433,7 +431,7 @@ def test_body_size_cap_content_length_and_streamed_overflow(
     status, _, _ = asyncio.run(
         send_asgi_request(
             mw,
-            headers=_valid_headers(ephemeral_token),
+            headers=_valid_headers(token),
             chunks=chunks,
             add_content_length=False,
         )
@@ -441,24 +439,22 @@ def test_body_size_cap_content_length_and_streamed_overflow(
     assert status == 413
 
 
-def test_oversized_headers_rejected_431(ephemeral_token: str) -> None:
-    mw = _make_middleware(ephemeral_token, max_header_bytes=16384)
-    hdrs = _valid_headers(ephemeral_token) + [(b"x-padding", b"A" * 17000)]
+def test_oversized_headers_rejected_431() -> None:
+    mw, token = _make_middleware(max_header_bytes=16384)
+    hdrs = _valid_headers(token) + [(b"x-padding", b"A" * 17000)]
     status, _, _ = asyncio.run(
         send_asgi_request(mw, headers=hdrs, body=_valid_rpc_body())
     )
     assert status == 431
 
 
-def test_content_encoding_content_type_and_accept_validation(
-    ephemeral_token: str,
-) -> None:
+def test_content_encoding_content_type_and_accept_validation() -> None:
     """V-20, V-21: Content-Encoding -> 415; wrong Content-Type -> 415; wrong Accept -> 406."""
-    mw = _make_middleware(ephemeral_token)
+    mw, token = _make_middleware()
     body = _valid_rpc_body()
 
     # Content-Encoding rejected -> 415
-    hdrs_ce = _valid_headers(ephemeral_token) + [(b"content-encoding", b"gzip")]
+    hdrs_ce = _valid_headers(token) + [(b"content-encoding", b"gzip")]
     status, _, _ = asyncio.run(send_asgi_request(mw, headers=hdrs_ce, body=body))
     assert status == 415
 
@@ -466,7 +462,7 @@ def test_content_encoding_content_type_and_accept_validation(
     status, _, _ = asyncio.run(
         send_asgi_request(
             mw,
-            headers=_valid_headers(ephemeral_token, content_type=b"text/plain"),
+            headers=_valid_headers(token, content_type=b"text/plain"),
             body=body,
         )
     )
@@ -476,9 +472,7 @@ def test_content_encoding_content_type_and_accept_validation(
     status, _, _ = asyncio.run(
         send_asgi_request(
             mw,
-            headers=_valid_headers(
-                ephemeral_token, content_type=b"application/json; charset=utf-8"
-            ),
+            headers=_valid_headers(token, content_type=b"application/json; charset=utf-8"),
             body=body,
         )
     )
@@ -488,7 +482,7 @@ def test_content_encoding_content_type_and_accept_validation(
     status, _, _ = asyncio.run(
         send_asgi_request(
             mw,
-            headers=_valid_headers(ephemeral_token, accept=b"text/html"),
+            headers=_valid_headers(token, accept=b"text/html"),
             body=body,
         )
     )
@@ -499,17 +493,17 @@ def test_content_encoding_content_type_and_accept_validation(
         status, _, _ = asyncio.run(
             send_asgi_request(
                 mw,
-                headers=_valid_headers(ephemeral_token, accept=ok_accept),
+                headers=_valid_headers(token, accept=ok_accept),
                 body=body,
             )
         )
         assert status == 200
 
 
-def test_path_and_method_enforcement(ephemeral_token: str) -> None:
+def test_path_and_method_enforcement() -> None:
     """V-22: Unknown path -> 404; non-POST methods -> 405 + Allow: POST."""
-    mw = _make_middleware(ephemeral_token)
-    hdrs = _valid_headers(ephemeral_token)
+    mw, token = _make_middleware()
+    hdrs = _valid_headers(token)
     body = _valid_rpc_body()
 
     for bad_path in ("/", "/health", "/mcp/extra", "/sse"):
@@ -527,10 +521,10 @@ def test_path_and_method_enforcement(ephemeral_token: str) -> None:
         assert any("POST" in v for v in allow_vals)
 
 
-def test_json_depth_batch_and_malformed_json_rejected(ephemeral_token: str) -> None:
+def test_json_depth_batch_and_malformed_json_rejected() -> None:
     """V-23: JSON depth > 16, JSON-RPC batch array, and malformed JSON -> 400."""
-    mw = _make_middleware(ephemeral_token, max_json_depth=16)
-    hdrs = _valid_headers(ephemeral_token)
+    mw, token = _make_middleware(max_json_depth=16)
+    hdrs = _valid_headers(token)
 
     deep_obj: dict[str, Any] = {"leaf": 1}
     for _ in range(20):
@@ -558,13 +552,13 @@ def test_json_depth_batch_and_malformed_json_rejected(ephemeral_token: str) -> N
     assert status == 400
 
 
-def test_slow_body_timeout_408_and_request_timeout_504(ephemeral_token: str) -> None:
+def test_slow_body_timeout_408_and_request_timeout_504() -> None:
     """V-24: Slow request body -> 408; slow downstream handler -> 504."""
-    mw_slow_body = _make_middleware(ephemeral_token, body_read_timeout_s=0.15)
+    mw_slow_body, token = _make_middleware(body_read_timeout_s=0.15)
     status, _, _ = asyncio.run(
         send_asgi_request(
             mw_slow_body,
-            headers=_valid_headers(ephemeral_token),
+            headers=_valid_headers(token),
             chunks=[b'{"jsonrpc":', b'"2.0"}'],
             chunk_delay=0.35,
             add_content_length=False,
@@ -575,20 +569,16 @@ def test_slow_body_timeout_408_and_request_timeout_504(ephemeral_token: str) -> 
     async def slow_downstream(scope: dict[str, Any], receive: Any, send: Any) -> None:
         await asyncio.sleep(0.5)
 
-    mw_slow_app = _make_middleware(
-        ephemeral_token, app=slow_downstream, request_timeout_s=0.15
-    )
+    mw_slow_app, token2 = _make_middleware(app=slow_downstream, request_timeout_s=0.15)
     status, _, _ = asyncio.run(
         send_asgi_request(
-            mw_slow_app, headers=_valid_headers(ephemeral_token), body=_valid_rpc_body()
+            mw_slow_app, headers=_valid_headers(token2), body=_valid_rpc_body()
         )
     )
     assert status == 504
 
 
-def test_concurrency_global_rate_and_failed_auth_burst_limits(
-    ephemeral_token: str,
-) -> None:
+def test_concurrency_global_rate_and_failed_auth_burst_limits() -> None:
     """V-13, V-24: Concurrency cap, global rate cap, and failed-auth burst -> 429 + Retry-After."""
 
     async def test_concurrency() -> None:
@@ -611,13 +601,12 @@ def test_concurrency_global_rate_and_failed_auth_burst_limits(
             )
             await send({"type": "http.response.body", "body": b'{"ok":true}'})
 
-        mw = _make_middleware(
-            ephemeral_token,
+        mw, token = _make_middleware(
             app=blocking_app,
             max_concurrent_requests=2,
             global_rate_per_min=100,
         )
-        hdrs = _valid_headers(ephemeral_token)
+        hdrs = _valid_headers(token)
         body = _valid_rpc_body()
 
         t1 = asyncio.create_task(send_asgi_request(mw, headers=hdrs, body=body))
@@ -635,8 +624,8 @@ def test_concurrency_global_rate_and_failed_auth_burst_limits(
     asyncio.run(test_concurrency())
 
     # Global rate limit
-    mw_rate = _make_middleware(ephemeral_token, global_rate_per_min=3)
-    hdrs = _valid_headers(ephemeral_token)
+    mw_rate, token_rate = _make_middleware(global_rate_per_min=3)
+    hdrs = _valid_headers(token_rate)
     body = _valid_rpc_body()
     for _ in range(3):
         st, _, _ = asyncio.run(send_asgi_request(mw_rate, headers=hdrs, body=body))
@@ -647,9 +636,7 @@ def test_concurrency_global_rate_and_failed_auth_burst_limits(
 
     # Failed-auth burst limit
     wrong = secrets.token_urlsafe(32)
-    mw_auth = _make_middleware(
-        ephemeral_token, global_rate_per_min=100, failed_auth_per_min=3
-    )
+    mw_auth, _ = _make_middleware(global_rate_per_min=100, failed_auth_per_min=3)
     bad_hdrs = _valid_headers(wrong)
     for _ in range(3):
         st, _, _ = asyncio.run(send_asgi_request(mw_auth, headers=bad_hdrs, body=body))
@@ -661,31 +648,28 @@ def test_concurrency_global_rate_and_failed_auth_burst_limits(
     assert _header_values(hdrs_burst, b"retry-after") != []
 
 
-def test_unhandled_downstream_exception_sanitized_500(ephemeral_token: str) -> None:
+def test_unhandled_downstream_exception_sanitized_500() -> None:
     """V-25: Unhandled exceptions return sanitized 500 JSON with zero token or traceback leakage."""
+    mw_box: list[str] = []
 
     async def crashing_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
-        raise RuntimeError(f"SecretInternalDetail token={ephemeral_token}")
+        raise RuntimeError(f"SecretInternalDetail token={mw_box[0]}")
 
-    mw = _make_middleware(ephemeral_token, app=crashing_app)
+    mw, token = _make_middleware(app=crashing_app)
+    mw_box.append(token)
     status, headers, resp_body = asyncio.run(
-        send_asgi_request(
-            mw, headers=_valid_headers(ephemeral_token), body=_valid_rpc_body()
-        )
+        send_asgi_request(mw, headers=_valid_headers(token), body=_valid_rpc_body())
     )
     assert status == 500
     assert _header_values(headers, b"server") == []
     text = resp_body.decode("utf-8", errors="replace")
-    assert ephemeral_token not in text
+    assert token not in text
     assert "SecretInternalDetail" not in text
     assert "Traceback" not in text
-    # Must be valid JSON
     json.loads(text)
 
 
-def test_host_header_normalized_to_lowercase_in_downstream_scope(
-    ephemeral_token: str,
-) -> None:
+def test_host_header_normalized_to_lowercase_in_downstream_scope() -> None:
     """H-03: Uppercase Host header is lowercased in downstream scope without mutating caller scope."""
     seen_hosts: list[bytes] = []
 
@@ -700,8 +684,8 @@ def test_host_header_normalized_to_lowercase_in_downstream_scope(
         )
         await send({"type": "http.response.body", "body": b'{"ok":true}'})
 
-    mw = _make_middleware(ephemeral_token, app=capture_host_app)
-    orig_headers = _valid_headers(ephemeral_token, host=b"LOCALHOST:8080")
+    mw, token = _make_middleware(app=capture_host_app)
+    orig_headers = _valid_headers(token, host=b"LOCALHOST:8080")
     status, _, _ = asyncio.run(
         send_asgi_request(mw, headers=orig_headers, body=_valid_rpc_body())
     )
@@ -710,17 +694,12 @@ def test_host_header_normalized_to_lowercase_in_downstream_scope(
     assert (b"host", b"LOCALHOST:8080") in orig_headers
 
 
-def test_unauthenticated_junk_does_not_exhaust_global_rate_limit(
-    ephemeral_token: str,
-) -> None:
+def test_unauthenticated_junk_does_not_exhaust_global_rate_limit() -> None:
     """M-01: Unauthenticated requests must not consume global_rate_per_min quota for authenticated clients."""
-    mw = _make_middleware(
-        ephemeral_token, global_rate_per_min=2, failed_auth_per_min=10
-    )
+    mw, token = _make_middleware(global_rate_per_min=2, failed_auth_per_min=10)
     body = _valid_rpc_body()
     wrong_token = secrets.token_urlsafe(32)
 
-    # Send 5 unauthenticated/bad-token requests (more than global_rate_per_min=2)
     for i in range(5):
         st, _, _ = asyncio.run(
             send_asgi_request(
@@ -732,8 +711,7 @@ def test_unauthenticated_junk_does_not_exhaust_global_rate_limit(
         )
         assert st == 401
 
-    # Legitimate authenticated client still gets full global_rate_per_min=2 quota
-    auth_hdrs = _valid_headers(ephemeral_token)
+    auth_hdrs = _valid_headers(token)
     for _ in range(2):
         st, _, _ = asyncio.run(send_asgi_request(mw, headers=auth_hdrs, body=body))
         assert st == 200
@@ -742,26 +720,25 @@ def test_unauthenticated_junk_does_not_exhaust_global_rate_limit(
     assert st_over == 429
 
 
-def test_x_forwarded_host_spoofing_ignored(ephemeral_token: str) -> None:
+def test_x_forwarded_host_spoofing_ignored() -> None:
     """H-03: X-Forwarded-Host cannot bypass Host allowlist validation."""
-    mw = _make_middleware(ephemeral_token)
+    mw, token = _make_middleware()
     body = _valid_rpc_body()
 
-    spoofed = _valid_headers(ephemeral_token, host=b"evil.example:8080") + [
+    spoofed = _valid_headers(token, host=b"evil.example:8080") + [
         (b"x-forwarded-host", b"localhost:8080")
     ]
     status, _, _ = asyncio.run(send_asgi_request(mw, headers=spoofed, body=body))
     assert status == 403
 
 
-def test_origin_null_rejected(ephemeral_token: str) -> None:
+def test_origin_null_rejected() -> None:
     """V-18: Origin: null is rejected even when allowed origins are configured."""
-    cfg = load_config({"MCP_ALLOWED_ORIGINS": "https://trusted.example"})
-    mw = _make_middleware(ephemeral_token, config=cfg)
+    mw, token = _make_middleware(allowed_origins="https://trusted.example")
     status, _, _ = asyncio.run(
         send_asgi_request(
             mw,
-            headers=_valid_headers(ephemeral_token, origin=b"null"),
+            headers=_valid_headers(token, origin=b"null"),
             body=_valid_rpc_body(),
         )
     )
@@ -776,23 +753,21 @@ def test_origin_null_rejected(ephemeral_token: str) -> None:
         b'{"jsonrpc":"2.0","id":1,"value":-Infinity}',
     ],
 )
-def test_json_nan_and_infinity_rejected(ephemeral_token: str, bad_json: bytes) -> None:
+def test_json_nan_and_infinity_rejected(bad_json: bytes) -> None:
     """V-23: Non-standard JSON constants NaN, Infinity, and -Infinity are rejected with 400."""
-    mw = _make_middleware(ephemeral_token)
+    mw, token = _make_middleware()
     status, _, _ = asyncio.run(
-        send_asgi_request(
-            mw, headers=_valid_headers(ephemeral_token), body=bad_json
-        )
+        send_asgi_request(mw, headers=_valid_headers(token), body=bad_json)
     )
     assert status == 400
 
 
 def test_auth_failure_emits_log_event_without_leaking_token(
-    ephemeral_token: str, capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """M-02: Failed auth emits structured auth_failed log_event to stderr without leaking token."""
     bad_token = secrets.token_urlsafe(32)
-    mw = _make_middleware(ephemeral_token)
+    mw, valid_token = _make_middleware()
     status, _, _ = asyncio.run(
         send_asgi_request(
             mw,
@@ -805,7 +780,7 @@ def test_auth_failure_emits_log_event_without_leaking_token(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert bad_token not in captured.err
-    assert ephemeral_token not in captured.err
+    assert valid_token not in captured.err
     events = [json.loads(line) for line in captured.err.splitlines() if line.strip()]
     assert any(
         ev.get("event") == "auth_failed"
@@ -815,12 +790,10 @@ def test_auth_failure_emits_log_event_without_leaking_token(
     )
 
 
-def test_oversized_raw_path_query_string_and_header_count_rejected_431(
-    ephemeral_token: str,
-) -> None:
+def test_oversized_raw_path_query_string_and_header_count_rejected_431() -> None:
     """NR-M4: Oversized raw_path, oversized query_string, and >64 headers return 431."""
-    mw = _make_middleware(ephemeral_token, max_header_bytes=16384)
-    hdrs = _valid_headers(ephemeral_token)
+    mw, token = _make_middleware(max_header_bytes=16384)
+    hdrs = _valid_headers(token)
     body = _valid_rpc_body()
 
     status_raw, _, _ = asyncio.run(
@@ -853,37 +826,21 @@ def test_oversized_raw_path_query_string_and_header_count_rejected_431(
     assert status_cnt == 431
 
 
-@pytest.mark.parametrize(
-    "bad_digest",
-    [
-        b"",
-        b"short",
-        b"x" * 31,
-        b"x" * 33,
-        "a" * 32,
-        None,
-        123,
-    ],
-)
-def test_middleware_rejects_invalid_token_digest(bad_digest: Any) -> None:
-    """NR-M5: HttpSecurityMiddleware rejects non-32-byte or non-bytes token_digest."""
-    cfg = load_config({})
-    with pytest.raises((ValueError, TypeError)):
-        HttpSecurityMiddleware(_make_echo_app(), cfg, bad_digest)
+def test_middleware_rejects_non_oauth_config() -> None:
+    """HttpSecurityMiddleware requires OAuth 2.0 configuration and fails closed otherwise."""
+    cfg = Config(transport="stdio")
+    with pytest.raises(ConfigError):
+        HttpSecurityMiddleware(_make_echo_app(), cfg)
 
 
-def test_failed_auth_ipv6_slash64_bucketing_and_table_saturation_fail_closed(
-    ephemeral_token: str,
-) -> None:
+def test_failed_auth_ipv6_slash64_bucketing_and_table_saturation_fail_closed() -> None:
     """NR-L1: IPv6 addresses in the same /64 share a bucket; saturated table fails closed 429."""
     wrong = secrets.token_urlsafe(32)
     bad_hdrs = _valid_headers(wrong)
     body = _valid_rpc_body()
 
     # Two IPv6 addresses in the same /64 share the failed-auth bucket.
-    mw_v6 = _make_middleware(
-        ephemeral_token, global_rate_per_min=100, failed_auth_per_min=2
-    )
+    mw_v6, _ = _make_middleware(global_rate_per_min=100, failed_auth_per_min=2)
     for _ in range(2):
         st, _, _ = asyncio.run(
             send_asgi_request(
@@ -918,8 +875,7 @@ def test_failed_auth_ipv6_slash64_bucketing_and_table_saturation_fail_closed(
     assert st_other_64 == 401
 
     # Saturated failed-auth table fails closed with 429 instead of evicting active keys.
-    mw_sat = _make_middleware(
-        ephemeral_token,
+    mw_sat, _ = _make_middleware(
         global_rate_per_min=100,
         failed_auth_per_min=2,
         max_failed_auth_keys=2,
@@ -956,16 +912,12 @@ def test_failed_auth_ipv6_slash64_bucketing_and_table_saturation_fail_closed(
     assert st_first_again == 429
 
 
-def test_failed_auth_ipv4_mapped_and_ipv6_loopback_use_distinct_buckets(
-    ephemeral_token: str,
-) -> None:
+def test_failed_auth_ipv4_mapped_and_ipv6_loopback_use_distinct_buckets() -> None:
     """NR-D1: ::ffff:192.0.2.10, ::ffff:198.51.100.7, and ::1 map to distinct failed-auth buckets."""
     wrong = secrets.token_urlsafe(32)
     bad_hdrs = _valid_headers(wrong)
     body = _valid_rpc_body()
-    mw = _make_middleware(
-        ephemeral_token, global_rate_per_min=200, failed_auth_per_min=10
-    )
+    mw, _ = _make_middleware(global_rate_per_min=200, failed_auth_per_min=10)
 
     for _ in range(10):
         st, _, _ = asyncio.run(
@@ -994,20 +946,18 @@ def test_failed_auth_ipv4_mapped_and_ipv6_loopback_use_distinct_buckets(
 
 
 def test_full_failed_auth_table_allows_valid_token_and_rejects_invalid_with_log(
-    ephemeral_token: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """NR-D2: At 1024 full failure buckets, unseen valid Bearer succeeds (200) while invalid gets 429 + log_event."""
+    """NR-D2: At 1024 full failure buckets, unseen valid OAuth token succeeds (200) while invalid gets 429 + log_event."""
     wrong = secrets.token_urlsafe(32)
     bad_hdrs = _valid_headers(wrong)
-    good_hdrs = _valid_headers(ephemeral_token)
-    body = _valid_rpc_body()
-    mw = _make_middleware(
-        ephemeral_token,
+    mw, valid_token = _make_middleware(
         global_rate_per_min=2000,
         failed_auth_per_min=10,
         max_failed_auth_keys=1024,
     )
+    good_hdrs = _valid_headers(valid_token)
+    body = _valid_rpc_body()
 
     async def exercise() -> tuple[int, int, list[tuple[bytes, bytes]]]:
         for i in range(1024):
@@ -1041,15 +991,11 @@ def test_full_failed_auth_table_allows_valid_token_and_rejects_invalid_with_log(
     )
 
 
-def test_omitted_raw_path_with_non_latin1_path_returns_404(
-    ephemeral_token: str,
-) -> None:
+def test_omitted_raw_path_with_non_latin1_path_returns_404() -> None:
     """NR-D3: Omitted raw_path with non-Latin-1 path='/\\u2603' returns 404 without UnicodeEncodeError."""
-    mw = _make_middleware(ephemeral_token)
+    mw, token = _make_middleware()
     body = _valid_rpc_body()
-    hdrs = _valid_headers(ephemeral_token) + [
-        (b"content-length", str(len(body)).encode("ascii"))
-    ]
+    hdrs = _valid_headers(token) + [(b"content-length", str(len(body)).encode("ascii"))]
 
     scope: dict[str, Any] = {
         "type": "http",
@@ -1080,21 +1026,14 @@ def test_omitted_raw_path_with_non_latin1_path_returns_404(
     assert status_code == 404
 
 
-def test_failed_auth_burst_does_not_lock_out_valid_token_from_same_ip(
-    ephemeral_token: str,
-) -> None:
-    """QA-C2-L4: Failed-auth burst throttles bad tokens (429) without locking out valid Bearer tokens from same IP."""
+def test_failed_auth_burst_does_not_lock_out_valid_token_from_same_ip() -> None:
+    """QA-C2-L4: Failed-auth burst throttles bad tokens (429) without locking out valid OAuth tokens from same IP."""
     wrong = secrets.token_urlsafe(32)
     bad_hdrs = _valid_headers(wrong)
-    good_hdrs = _valid_headers(ephemeral_token)
+    mw, valid_token = _make_middleware(global_rate_per_min=100, failed_auth_per_min=10)
+    good_hdrs = _valid_headers(valid_token)
     body = _valid_rpc_body()
     same_ip = ("127.0.0.1", 55000)
-
-    mw = _make_middleware(
-        ephemeral_token,
-        global_rate_per_min=100,
-        failed_auth_per_min=10,
-    )
 
     for _ in range(10):
         st, _, _ = asyncio.run(
@@ -1120,18 +1059,15 @@ def test_failed_auth_burst_does_not_lock_out_valid_token_from_same_ip(
     assert _header_values(hdrs_still_throttled, b"retry-after") != []
 
 
-def test_nr_k_m9_allowed_hosts_env_enforced_in_middleware(
-    ephemeral_token: str,
-) -> None:
+def test_nr_k_m9_allowed_hosts_env_enforced_in_middleware() -> None:
     """NR-K-M9 / QA-K-M3 / T-AllowedHosts / SR-NET-02 / V-17: MCP_ALLOWED_HOSTS env var controls accepted Host headers."""
-    cfg = load_config({"MCP_ALLOWED_HOSTS": "mcp.corp.example,127.0.0.1:8080"})
-    mw = _make_middleware(ephemeral_token, config=cfg)
+    mw, token = _make_middleware(allowed_hosts="mcp.corp.example,127.0.0.1:8080")
     body = _valid_rpc_body()
 
     st_ok, _, _ = asyncio.run(
         send_asgi_request(
             mw,
-            headers=_valid_headers(ephemeral_token, host=b"MCP.CORP.EXAMPLE"),
+            headers=_valid_headers(token, host=b"MCP.CORP.EXAMPLE"),
             body=body,
         )
     )
@@ -1140,7 +1076,7 @@ def test_nr_k_m9_allowed_hosts_env_enforced_in_middleware(
     st_denied, _, _ = asyncio.run(
         send_asgi_request(
             mw,
-            headers=_valid_headers(ephemeral_token, host=b"localhost:8080"),
+            headers=_valid_headers(token, host=b"localhost:8080"),
             body=body,
         )
     )

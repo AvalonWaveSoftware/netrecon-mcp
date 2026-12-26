@@ -535,7 +535,7 @@ def _make_fake_gh_tarball(path, version_output):
         'fi\n'
         'printf "%s %s\\n" "$0" "$*" >> "${GH_CALLS_LOG}"\n'
         'exit 0\n'
-    ).encode('utf-8')
+    ).encode()
     with tarfile.open(path, 'w:gz') as tf:
         info = tarfile.TarInfo('gh_2.102.0_linux_amd64/bin/gh')
         info.size = len(gh_script)

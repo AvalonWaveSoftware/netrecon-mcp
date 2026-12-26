@@ -32,11 +32,20 @@ Every tool returns a common structured object (`ok`, `tool`, `exit_code`, `stdou
 - **Bridged default (`--cap-drop=ALL`)**: Raw/ICMP sockets are unavailable, so `ping` fails closed without crashing the server and returns `ok: false` with `error.code: "CAPABILITY_UNAVAILABLE"`.
 - **Host-network profile (`--network=host --cap-drop=ALL`)**: Keeps all Linux capabilities dropped and relies on the host kernel's `net.ipv4.ping_group_range` (on Fedora/CoreOS, `0 2147483647`) for unprivileged ICMP echo sockets. Bind `MCP_BIND_HOST=127.0.0.1` when running with `--network=host`.
 
-## Hardened Podman Build & Run
+## Primary: Standalone Podman Deployment
 
-### 1. Build the Image
+Use this workflow to build and run `netrecon-mcp` on a standalone Linux host with plain Podman. Before deploying Streamable HTTP mode, ensure you have:
+
+- Podman installed and able to build from the repository `Containerfile`.
+- An OAuth 2.0 / OIDC identity provider (such as Microsoft Entra ID) configured with your target issuer(s), audience(s), required scope(s), and tenant ID(s).
+- An externally managed HTTPS reverse proxy ready to terminate TLS in front of host loopback (`127.0.0.1:8080`).
+
+### 1. Prerequisites & Build the Image
+
+Verify Podman is available and build the hardened image from the repository root:
 
 ```bash
+podman --version
 podman build --pull=newer --no-cache \
   -t localhost/netrecon-mcp:0.1.0 \
   -f Containerfile .
@@ -46,7 +55,13 @@ podman build --pull=newer --no-cache \
 
 Streamable HTTP requires complete OAuth 2.0 / OIDC RS256 JWT configuration (`MCP_OAUTH_ISSUERS`, `MCP_OAUTH_AUDIENCES`, `MCP_OAUTH_REQUIRED_SCOPES`, `MCP_PUBLIC_ORIGIN`, plus `MCP_OAUTH_ALLOWED_TENANT_IDS` for Microsoft Entra ID issuers). Static bearer authentication is not supported and the server fails closed on startup if OAuth configuration is missing or incomplete.
 
-Run the hardened container bound strictly to host loopback (`127.0.0.1:8080`) behind your HTTPS reverse proxy:
+1. **Prepare your OAuth 2.0 and proxy environment values** (see [OAuth 2.0 & Microsoft Entra ID Setup](#oauth-20--microsoft-entra-id-setup) for claim details):
+   - `<TENANT_ID>`: Your Microsoft Entra ID directory (tenant) ID.
+   - `<APP_ID>`: Your Entra ID application ID / Application ID URI target (`api://<APP_ID>`).
+   - `<PROXY_CIDR>`: The IP/CIDR of your HTTPS reverse proxy for `MCP_TRUSTED_PROXIES`.
+   - `mcp.example.com`: Replace with your external HTTPS hostname in `MCP_ALLOWED_HOSTS` and `MCP_PUBLIC_ORIGIN`.
+
+2. **Start the hardened container** bound strictly to host loopback (`127.0.0.1:8080`) behind your HTTPS reverse proxy:
 
 ```bash
 podman run -d --init --name netrecon-mcp \
@@ -74,13 +89,158 @@ podman run -d --init --name netrecon-mcp \
   localhost/netrecon-mcp:0.1.0
 ```
 
-To enable unprivileged `ping` without adding Linux capabilities, use `--network=host` (dropping `-p 127.0.0.1:8080:8080` and setting `-e MCP_BIND_HOST=127.0.0.1`) on a host whose `net.ipv4.ping_group_range` includes UID/GID `10001`.
+To enable unprivileged `ping` without adding Linux capabilities, use `--network=host` (dropping `-p 127.0.0.1:8080:8080` and setting `-e MCP_BIND_HOST=127.0.0.1`) on a host whose `net.ipv4.ping_group_range` includes UID/GID `10001`. For automatic restarts on non-zero exit using a plain Podman restart policy, see [Lifecycle, Restart Policy, Upgrade, Redeploy & Rollback](#4-lifecycle-restart-policy-upgrade-redeploy--rollback).
 
-### 3. Fedora CoreOS Deployment with Plain Podman (Signed-Only Pulls)
+### 3. Post-Deploy Verification
 
-On Fedora CoreOS (or any Linux host running Podman), enforce signature-verified image pulls from GHCR using the policy files shipped in this repository before pulling or running a release image:
+Run these checks on the host immediately after starting the container (replace `mcp.example.com` if you configured a different `MCP_ALLOWED_HOSTS` value):
 
-1. Install the release Cosign public key, container signature policy, and registry sigstore-attachment configuration:
+```bash
+# 1. Confirm the container is running
+podman ps --filter name=netrecon-mcp
+
+# 2. Inspect structured JSON startup logs on stderr
+podman logs netrecon-mcp
+
+# 3. Verify RFC 9728 OAuth protected-resource metadata endpoints (expect HTTP 200)
+curl -i -H "Host: mcp.example.com" \
+  http://127.0.0.1:8080/.well-known/oauth-protected-resource
+
+curl -i -H "Host: mcp.example.com" \
+  http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp
+
+# 4. Verify unauthenticated /mcp requests fail closed (expect HTTP 401 + WWW-Authenticate)
+curl -i -X POST http://127.0.0.1:8080/mcp \
+  -H "Host: mcp.example.com" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
+
+If you only need the HTTP status codes for scripting, use `-sS -o /dev/null -w "%{http_code}\n"` in place of `-i`.
+
+### 4. Lifecycle, Restart Policy, Upgrade, Redeploy & Rollback
+
+**Day-to-day container lifecycle:**
+
+```bash
+podman stop netrecon-mcp
+podman start netrecon-mcp
+podman restart netrecon-mcp
+podman logs -f netrecon-mcp
+```
+
+**Plain Podman restart policy:** Add `--restart=on-failure` (or `--restart=on-failure:5` to cap retries) to `podman run` when you want a plain Podman restart policy that restarts the container after an unexpected non-zero exit while respecting deliberate `podman stop` commands.
+
+**Upgrade / redeploy (digest-pinned release or new local tag):**
+
+1. Record the currently running image digest or tag before stopping the container:
+
+```bash
+podman inspect --format '{{.ImageName}} {{.ImageDigest}}' netrecon-mcp
+```
+
+2. Pull the new immutable release digest (or rebuild your local image with a new tag):
+
+```bash
+NEW_DIGEST='<RELEASE_DIGEST>'
+podman pull "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${NEW_DIGEST}"
+```
+
+3. Stop and remove the old container, then start the replacement container with the new digest and the same hardened flags:
+
+```bash
+podman stop netrecon-mcp
+podman rm netrecon-mcp
+podman run -d --init --restart=on-failure --name netrecon-mcp \
+  --read-only \
+  --read-only-tmpfs=false \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  --pids-limit=64 \
+  --memory=256m \
+  --memory-swap=256m \
+  --cpus=1 \
+  --user 10001:10001 \
+  -p 127.0.0.1:8080:8080 \
+  -e MCP_TRANSPORT=streamable-http \
+  -e MCP_BIND_HOST=0.0.0.0 \
+  -e MCP_BIND_PORT=8080 \
+  -e MCP_ALLOWED_HOSTS=mcp.example.com \
+  -e MCP_PUBLIC_ORIGIN=https://mcp.example.com \
+  -e "MCP_OAUTH_ISSUERS=https://login.microsoftonline.com/<TENANT_ID>/v2.0,https://sts.windows.net/<TENANT_ID>/" \
+  -e MCP_OAUTH_AUDIENCES=api://<APP_ID> \
+  -e MCP_OAUTH_REQUIRED_SCOPES=netrecon.read \
+  -e MCP_OAUTH_ALLOWED_TENANT_IDS=<TENANT_ID> \
+  -e MCP_TRUSTED_PROXIES=<PROXY_CIDR> \
+  "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${NEW_DIGEST}"
+```
+
+4. Re-run [Post-Deploy Verification](#3-post-deploy-verification).
+
+**Rollback to a previous known-good digest:**
+
+If verification fails or a regression appears, stop and remove the new container and re-run the previous known-good digest (`<PREVIOUS_RELEASE_DIGEST>`):
+
+```bash
+PREVIOUS_DIGEST='<PREVIOUS_RELEASE_DIGEST>'
+podman stop netrecon-mcp
+podman rm netrecon-mcp
+podman run -d --init --restart=on-failure --name netrecon-mcp \
+  --read-only \
+  --read-only-tmpfs=false \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  --pids-limit=64 \
+  --memory=256m \
+  --memory-swap=256m \
+  --cpus=1 \
+  --user 10001:10001 \
+  -p 127.0.0.1:8080:8080 \
+  -e MCP_TRANSPORT=streamable-http \
+  -e MCP_BIND_HOST=0.0.0.0 \
+  -e MCP_BIND_PORT=8080 \
+  -e MCP_ALLOWED_HOSTS=mcp.example.com \
+  -e MCP_PUBLIC_ORIGIN=https://mcp.example.com \
+  -e "MCP_OAUTH_ISSUERS=https://login.microsoftonline.com/<TENANT_ID>/v2.0,https://sts.windows.net/<TENANT_ID>/" \
+  -e MCP_OAUTH_AUDIENCES=api://<APP_ID> \
+  -e MCP_OAUTH_REQUIRED_SCOPES=netrecon.read \
+  -e MCP_OAUTH_ALLOWED_TENANT_IDS=<TENANT_ID> \
+  -e MCP_TRUSTED_PROXIES=<PROXY_CIDR> \
+  "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${PREVIOUS_DIGEST}"
+```
+
+Re-run [Post-Deploy Verification](#3-post-deploy-verification) after rolling back.
+
+### 5. `stdio` Transport (Local Mode, No Auth Required)
+
+For local single-client MCP hosts that spawn servers over stdin/stdout (no listening socket and no OAuth configuration required):
+
+```bash
+podman run -i --rm --init \
+  --read-only \
+  --read-only-tmpfs=false \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  --pids-limit=64 \
+  --memory=256m \
+  --memory-swap=256m \
+  --cpus=1 \
+  --user 10001:10001 \
+  -e MCP_TRANSPORT=stdio \
+  localhost/netrecon-mcp:0.1.0
+```
+
+## Secondary: Fedora CoreOS Deployment (Signed-Only Pulls with Plain Podman)
+
+On Fedora CoreOS (or any Linux host running rootful Podman), enforce signature-verified image pulls from GHCR using the policy files shipped in this repository before pulling or running a release image. Keep SELinux enforcing on the host.
+
+### 1. Install Signature Policy and Cosign Key Files
+
+Install the release Cosign public key, container signature policy, and registry sigstore-attachment configuration:
 
 ```bash
 sudo install -d -o root -g root -m 0755 /etc/pki/containers /etc/containers/registries.d
@@ -91,12 +251,31 @@ sudo install -o root -g root -m 0644 deploy/fcos/registries.d/netrecon-mcp.yaml 
 
 With `/etc/containers/policy.json` set to `default: reject` and `sigstoreSigned` for `ghcr.io/avalonwavesoftware/netrecon-mcp`, Podman refuses unsigned or mismatched-repository images.
 
-2. Pull the reviewed release image by immutable SHA-256 digest and start it with hardened `podman run`:
+### 2. Pull the Release Image by Immutable SHA-256 Digest
 
 ```bash
 DIGEST='<RELEASE_DIGEST>'
 sudo podman pull "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${DIGEST}"
-sudo podman run -d --init --name netrecon-mcp \
+```
+
+### 3. Verify the Signed Release Independently with Cosign
+
+Verify the published release image digest independently with Cosign before deploying:
+
+```bash
+cosign verify --key deploy/cosign.pub \
+  "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<RELEASE_DIGEST>"
+```
+
+Release images are also signed keyless via Sigstore OIDC from `.github/workflows/release.yml` and carry SLSA build provenance and SPDX SBOM attestations.
+
+### 4. Start the Hardened Container with Plain Podman
+
+Start the digest-pinned image using hardened plain Podman flags (including the `--restart=on-failure` plain Podman restart policy):
+
+```bash
+DIGEST='<RELEASE_DIGEST>'
+sudo podman run -d --init --restart=on-failure --name netrecon-mcp \
   --read-only \
   --read-only-tmpfs=false \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
@@ -121,29 +300,49 @@ sudo podman run -d --init --name netrecon-mcp \
   "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${DIGEST}"
 ```
 
-Inspect structured JSON logs on stderr with:
+### 5. Post-Deploy Verification on Fedora CoreOS
+
+Check container state, inspect structured JSON logs on stderr, and verify the RFC 9728 metadata endpoints and unauthenticated fail-closed `/mcp` response:
 
 ```bash
+sudo podman ps --filter name=netrecon-mcp
 sudo podman logs netrecon-mcp
+
+curl -i -H "Host: mcp.example.com" \
+  http://127.0.0.1:8080/.well-known/oauth-protected-resource
+
+curl -i -H "Host: mcp.example.com" \
+  http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp
+
+curl -i -X POST http://127.0.0.1:8080/mcp \
+  -H "Host: mcp.example.com" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-### 4. Signed Release Verification
+The metadata endpoints should return HTTP `200`, and the unauthenticated `POST /mcp` request should return HTTP `401` with a `WWW-Authenticate` header pointing to `/.well-known/oauth-protected-resource`.
 
-Verify a published release image digest independently with Cosign before pulling or deploying:
+### 6. Lifecycle, Upgrade, and Rollback on Fedora CoreOS
+
+Manage the running container with plain Podman commands:
 
 ```bash
+sudo podman stop netrecon-mcp
+sudo podman start netrecon-mcp
+sudo podman restart netrecon-mcp
+```
+
+To upgrade to a new signed release digest (or roll back to a previous known-good digest):
+
+```bash
+TARGET_DIGEST='<RELEASE_DIGEST>' # or '<PREVIOUS_RELEASE_DIGEST>' for rollback
 cosign verify --key deploy/cosign.pub \
-  "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<RELEASE_DIGEST>"
-```
-
-Release images are also signed keyless via Sigstore OIDC from `.github/workflows/release.yml` and carry SLSA build provenance and SPDX SBOM attestations.
-
-### 5. `stdio` Transport (Local Mode, No Auth Required)
-
-For local single-client MCP hosts that spawn servers over stdin/stdout (no listening socket and no OAuth configuration required):
-
-```bash
-podman run -i --rm --init \
+  "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${TARGET_DIGEST}"
+sudo podman pull "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${TARGET_DIGEST}"
+sudo podman stop netrecon-mcp
+sudo podman rm netrecon-mcp
+sudo podman run -d --init --restart=on-failure --name netrecon-mcp \
   --read-only \
   --read-only-tmpfs=false \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
@@ -154,9 +353,21 @@ podman run -i --rm --init \
   --memory-swap=256m \
   --cpus=1 \
   --user 10001:10001 \
-  -e MCP_TRANSPORT=stdio \
-  localhost/netrecon-mcp:0.1.0
+  -p 127.0.0.1:8080:8080 \
+  -e MCP_TRANSPORT=streamable-http \
+  -e MCP_BIND_HOST=0.0.0.0 \
+  -e MCP_BIND_PORT=8080 \
+  -e MCP_ALLOWED_HOSTS=mcp.example.com \
+  -e MCP_PUBLIC_ORIGIN=https://mcp.example.com \
+  -e "MCP_OAUTH_ISSUERS=https://login.microsoftonline.com/<TENANT_ID>/v2.0,https://sts.windows.net/<TENANT_ID>/" \
+  -e MCP_OAUTH_AUDIENCES=api://<APP_ID> \
+  -e MCP_OAUTH_REQUIRED_SCOPES=netrecon.read \
+  -e MCP_OAUTH_ALLOWED_TENANT_IDS=<TENANT_ID> \
+  -e MCP_TRUSTED_PROXIES=<PROXY_CIDR> \
+  "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${TARGET_DIGEST}"
 ```
+
+Then re-run Step 5 above to confirm the container is healthy and serving metadata and auth challenges as expected.
 
 ## OAuth 2.0 & Microsoft Entra ID Setup
 
@@ -253,6 +464,18 @@ All configuration fails closed on startup (`ConfigError`) if any setting is malf
 - **SSRF & DNS-Rebinding Defense**: Strict canonical IP parsing (rejecting octal/hex/zone IDs), IPv4-mapped/6to4/Teredo unwrapping, resolve-once IP pinning (all DNS answers checked; numeric IP passed to child), exact `Host` and `Origin` allowlists, no CORS wildcards.
 - **HTTP Transport Hardening**: Fail-closed OAuth 2.0 RS256 JWT validation before dispatch, pinned JWKS/OIDC discovery egress, query-string rejection (`400`), `POST /mcp` routing and RFC 9728 protected-resource metadata at `GET /.well-known/oauth-protected-resource` and `GET /.well-known/oauth-protected-resource/mcp`, `Content-Encoding` rejection (`415`), strict `Content-Type` (`415`) and `Accept` (`406`), 64 KiB body cap (`413`), 16 KiB header cap (`431`), JSON depth <= 16 and no batching (`400`), slow-body (`408`) and request (`504`) timeouts, concurrency/global/per-identity/discovery/failed-auth rate limits (`429` + `Retry-After`), `Server` header stripping, and sanitized `500` responses with zero secret or traceback leakage.
 - **Output & Resource Safety**: Bounded streaming stdout/stderr reads with truncation flags, ANSI/CSI/OSC/C0/C1/bidi-override stripping, UTF-8 replacement decoding, JSON logs to `stderr` only, process-group (`SIGTERM` -> `SIGKILL`) timeout reaping.
+
+## Troubleshooting
+
+- **Container exits on startup (`ConfigError`)**: Streamable HTTP mode fails closed when OAuth 2.0 configuration is missing or incomplete. Confirm `MCP_OAUTH_ISSUERS`, `MCP_OAUTH_AUDIENCES`, `MCP_OAUTH_REQUIRED_SCOPES`, and `MCP_PUBLIC_ORIGIN` are all set (plus `MCP_OAUTH_ALLOWED_TENANT_IDS` whenever any Microsoft Entra ID issuer is configured), and check `podman logs netrecon-mcp` (or `sudo podman logs netrecon-mcp`) for the exact validation message.
+- **HTTP `401 Unauthorized` (unauthenticated or invalid token)**: Returned when `POST /mcp` omits `Authorization: Bearer <ACCESS_TOKEN>` or presents an expired, malformed, or unverifiable JWT. Confirm `MCP_OAUTH_ISSUERS` (including Entra v1 `https://sts.windows.net/<TENANT_ID>/` with trailing slash vs. v2 `https://login.microsoftonline.com/<TENANT_ID>/v2.0`), `MCP_OAUTH_AUDIENCES`, `MCP_OAUTH_ALLOWED_TENANT_IDS`, `MCP_OAUTH_ALLOWED_CLIENT_IDS` (if set), and container outbound HTTPS access to the issuer's OIDC discovery and JWKS endpoints.
+- **HTTP `403 Forbidden` (insufficient scope or rejected `Host` / `Origin`)**:
+  - *Insufficient scope*: The JWT is valid but missing one or more required scopes/roles from `MCP_OAUTH_REQUIRED_SCOPES` (the response includes `WWW-Authenticate: Bearer error="insufficient_scope", resource_metadata="..."`). Grant the required scope or app role in your identity provider and request a new token.
+  - *Rejected `Host` or `Origin`*: The request's `Host` header does not exactly match an entry in `MCP_ALLOWED_HOSTS` (no wildcards), or a browser `Origin` header is not listed in `MCP_ALLOWED_ORIGINS`. Ensure your reverse proxy preserves the expected `Host` header and that `MCP_ALLOWED_HOSTS` / `MCP_ALLOWED_ORIGINS` match it.
+- **HTTP `429 Too Many Requests` (rate limit)**: Concurrency, global, per-identity, discovery, or failed-authentication rate limits have been exceeded. Respect the `Retry-After` response header, reduce client burstiness, and verify `MCP_TRUSTED_PROXIES` includes your reverse proxy CIDR(s) so separate clients are not rate-limited under the proxy IP.
+- **`ping` returns `CAPABILITY_UNAVAILABLE`**: Under the default bridged container profile with `--cap-drop=ALL` (without `--network=host`), raw/ICMP sockets are unavailable, so `ping` fails closed with `ok: false` and `error.code: "CAPABILITY_UNAVAILABLE"` rather than crashing the server. To enable unprivileged `ping` while keeping `--cap-drop=ALL`, run with `--network=host` (dropping `-p 127.0.0.1:8080:8080` and setting `-e MCP_BIND_HOST=127.0.0.1`) on a host whose `net.ipv4.ping_group_range` includes UID/GID `10001`.
+
+> **Production Logging Caution**: Do not enable `DEBUG` logging in production. `DEBUG` exception tracebacks may contain sensitive runtime context and should not be exposed in production logs.
 
 ## Retirement & Removal
 

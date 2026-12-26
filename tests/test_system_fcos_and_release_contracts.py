@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-BUTANE = ROOT / "deploy/fcos/netrecon-mcp.bu"
 WORKFLOW = ROOT / ".github/workflows/release.yml"
 REPO = "ghcr.io/avalonwavesoftware/netrecon-mcp"
 
@@ -17,8 +16,15 @@ REPO = "ghcr.io/avalonwavesoftware/netrecon-mcp"
 
 
 
-@pytest.mark.parametrize("path", [BUTANE, ROOT / "deploy/netrecon-mcp.container",
-                                  ROOT / "deploy/netrecon-mcp-host.container"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        ROOT / "Containerfile",
+        ROOT / "README.md",
+        ROOT / "deploy/fcos/policy.json",
+        ROOT / "deploy/fcos/registries.d/netrecon-mcp.yaml",
+    ],
+)
 def test_selinux_enforcement_is_not_disabled(path):
     assert not re.search(r"label\s*=\s*disable|SecurityLabelDisable\s*=\s*true",
                          path.read_text(), re.IGNORECASE)

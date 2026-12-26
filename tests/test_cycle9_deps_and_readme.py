@@ -1,4 +1,4 @@
-"""Cycle 9 Chunk 3 contract tests for README secret mount, cryptography dep, and rc1 version."""
+"""Cycle 9 Chunk 3 contract tests for README OAuth/FCOS deployment, cryptography dep, and rc1."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 README_FILE = REPO_ROOT / "README.md"
 CONTAINERFILE = REPO_ROOT / "Containerfile"
 PYPROJECT_FILE = REPO_ROOT / "pyproject.toml"
+NOTICE_FILE = REPO_ROOT / "NOTICE"
 
-EXPECTED_SECRET_TARGET = "/run/secrets/netrecon_mcp_bearer_token"
 EXPECTED_PYPROJECT_VERSION = "0.1.0rc1"
 EXPECTED_OCI_VERSION = "0.1.0-rc.1"
 
@@ -51,42 +51,11 @@ def _extract_streamable_http_podman_run(readme_text: str) -> str:
     return podman_run_blocks[0]
 
 
-def _parse_podman_secret_arg(secret_arg: str) -> tuple[str, dict[str, str]]:
-    parts = [part.strip() for part in secret_arg.split(",") if part.strip()]
-    assert parts, f"Empty --secret argument: {secret_arg!r}"
-    secret_name = parts[0]
-    opts: dict[str, str] = {}
-    for item in parts[1:]:
-        opt_key, sep, opt_val = item.partition("=")
-        assert sep == "=", f"Malformed --secret option {item!r} in {secret_arg!r}"
-        assert opt_key not in opts, f"Duplicate --secret option {opt_key!r} in {secret_arg!r}"
-        opts[opt_key] = opt_val
-    return secret_name, opts
-
-
-def _validate_podman_run_secret_contract(command_block: str) -> None:
-    """Validate QA-I-M2 invariants on a `podman run` command."""
-    tokens = shlex.split(_join_line_continuations(command_block))
-    assert tokens[:2] == ["podman", "run"], f"Expected podman run command, got {tokens[:2]!r}"
-
-    is_readonly = "--read-only" in tokens or "--read-only=true" in tokens
-    assert is_readonly, "Streamable HTTP podman run example must include --read-only"
-
-    secret_args: list[str] = []
+def _parse_podman_run_env(tokens: list[str]) -> dict[str, str]:
     env_map: dict[str, str] = {}
-
     idx = 2
     while idx < len(tokens):
         tok = tokens[idx]
-        if tok == "--secret":
-            assert idx + 1 < len(tokens), "Dangling --secret flag without value"
-            secret_args.append(tokens[idx + 1])
-            idx += 2
-            continue
-        if tok.startswith("--secret="):
-            secret_args.append(tok.removeprefix("--secret="))
-            idx += 1
-            continue
         if tok in {"-e", "--env"}:
             assert idx + 1 < len(tokens), f"Dangling {tok} flag without value"
             env_spec = tokens[idx + 1]
@@ -105,33 +74,7 @@ def _validate_podman_run_secret_contract(command_block: str) -> None:
         assert sep == "=", f"Malformed env assignment {env_spec!r}"
         assert key not in env_map, f"Duplicate env assignment {key!r}"
         env_map[key] = val
-
-    assert len(secret_args) == 1, f"Expected exactly one --secret flag, got {secret_args!r}"
-    secret_name, opts = _parse_podman_secret_arg(secret_args[0])
-    assert secret_name == "netrecon_mcp_bearer_token", (
-        f"Expected secret name 'netrecon_mcp_bearer_token', got {secret_name!r}"
-    )
-
-    target = opts.get("target")
-    assert target is not None, (
-        "QA-K-B2: explicit target= required"
-    )
-    expected_opts = {
-        "type": "mount",
-        "target": EXPECTED_SECRET_TARGET,
-        "mode": "0400",
-        "uid": "10001",
-        "gid": "10001",
-    }
-    assert opts == expected_opts, (
-        f"QA-I-M2: Expected --secret options {expected_opts!r}, got {opts!r}"
-    )
-
-    token_file = env_map.get("MCP_TOKEN_FILE")
-    assert token_file == EXPECTED_SECRET_TARGET, (
-        f"QA-I-M2: Expected -e MCP_TOKEN_FILE={EXPECTED_SECRET_TARGET!r}, got {token_file!r}"
-    )
-    assert token_file == target
+    return env_map
 
 
 def _extract_dnf_install_packages(containerfile_text: str) -> list[str]:
@@ -164,92 +107,68 @@ def _oci_semver_to_pep440(oci_version: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# QA-I-M2: README.md Streamable HTTP podman run command
+# README.md Streamable HTTP podman run hardening, OAuth-only config, FCOS & NPSL
 # ---------------------------------------------------------------------------
 
 
-def test_readme_streamable_http_podman_run_uses_bearer_secret() -> None:
-    """QA-K-B2 / NR-L-L3 / J9-I1 / T-M-DOC-01 / SR-DOC-01 / V-DOC: README podman run mounts netrecon_mcp_bearer_token and sets MCP_TOKEN_FILE."""
+def test_readme_streamable_http_podman_run_uses_oauth_and_hardening() -> None:
+    """README Streamable HTTP podman run enforces plain-Podman hardening and OAuth 2.0 env."""
     assert README_FILE.is_file(), "README.md must exist at repository root"
     readme_text = README_FILE.read_text(encoding="utf-8")
     podman_cmd = _extract_streamable_http_podman_run(readme_text)
+    tokens = shlex.split(_join_line_continuations(podman_cmd))
+    assert tokens[:2] == ["podman", "run"]
 
-    assert "netrecon_token" not in readme_text, (
-        "NR-L-L3 / J9-I1: README.md must standardize all secret references to netrecon_mcp_bearer_token"
-    )
-    assert (
-        "--secret netrecon_mcp_bearer_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,"
-        "mode=0400,uid=10001,gid=10001"
-    ) in podman_cmd
-    assert "-e MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token" in podman_cmd
+    for required_flag in (
+        "--init",
+        "--read-only",
+        "--read-only-tmpfs=false",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--pids-limit=64",
+        "--memory=256m",
+        "--memory-swap=256m",
+        "--cpus=1",
+    ):
+        assert required_flag in tokens, f"Missing hardening flag {required_flag!r}"
 
-    _validate_podman_run_secret_contract(podman_cmd)
+    assert "--tmpfs" in tokens
+    assert "/tmp:rw,noexec,nosuid,nodev,size=16m" in tokens
+    assert "--user" in tokens
+    assert "10001:10001" in tokens
+    assert "-p" in tokens
+    assert "127.0.0.1:8080:8080" in tokens
+    assert not any(tok == "--secret" or tok.startswith("--secret=") for tok in tokens)
+
+    env_map = _parse_podman_run_env(tokens)
+    assert env_map.get("MCP_TRANSPORT") == "streamable-http"
+    for oauth_var in (
+        "MCP_OAUTH_ISSUERS",
+        "MCP_OAUTH_AUDIENCES",
+        "MCP_OAUTH_REQUIRED_SCOPES",
+        "MCP_PUBLIC_ORIGIN",
+        "MCP_OAUTH_ALLOWED_TENANT_IDS",
+    ):
+        assert oauth_var in env_map, f"Missing OAuth env var {oauth_var!r} in README podman run"
+
+    assert "netrecon_token" not in readme_text
+    assert "netrecon_mcp_bearer_token" not in readme_text
 
 
-@pytest.mark.parametrize(
-    ("secret_flag", "env_flag", "expected_error"),
-    [
-        (
-            (
-                "--secret netrecon_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,"
-                "mode=0400,uid=10001,gid=10001"
-            ),
-            "-e MCP_TOKEN_FILE=/run/secrets/netrecon_mcp_bearer_token",
-            "Expected secret name 'netrecon_mcp_bearer_token'",
-        ),
-        (
-            (
-                "--secret netrecon_mcp_bearer_token,type=mount,target=/run/secrets/netrecon_token,"
-                "mode=0400,uid=10001,gid=10001"
-            ),
-            "-e MCP_TOKEN_FILE=/run/secrets/netrecon_token",
-            "Expected --secret options",
-        ),
-        (
-            (
-                "--secret netrecon_mcp_bearer_token,type=mount,target=/etc/../run/secrets/netrecon_token,"
-                "mode=0400,uid=10001,gid=10001"
-            ),
-            "-e MCP_TOKEN_FILE=/etc/netrecon/token",
-            "Expected --secret options",
-        ),
-        (
-            "--secret netrecon_mcp_bearer_token,type=mount,mode=0400,uid=10001,gid=10001",
-            "-e MCP_TOKEN_FILE=/etc/netrecon/token",
-            "explicit target= required",
-        ),
-        (
-            (
-                "--secret netrecon_mcp_bearer_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,"
-                "mode=0400,uid=10001,gid=10001"
-            ),
-            "",
-            "Expected -e MCP_TOKEN_FILE=",
-        ),
-        (
-            (
-                "--secret netrecon_mcp_bearer_token,type=mount,target=/run/secrets/netrecon_mcp_bearer_token,"
-                "mode=0400,uid=10001,gid=10001"
-            ),
-            "-e MCP_TOKEN_FILE=/run/secrets/netrecon_token",
-            "Expected -e MCP_TOKEN_FILE=",
-        ),
-    ],
-)
-def test_podman_run_validator_rejects_bad_secret_or_token_env(
-    secret_flag: str,
-    env_flag: str,
-    expected_error: str,
-) -> None:
-    """QA-I-M2 negative self-test: reject incorrect mounts or missing/mismatched MCP_TOKEN_FILE."""
-    cmd = (
-        "podman run -d --read-only --user 10001:10001 \\\n"
-        f"  {secret_flag} \\\n"
-        f"  {env_flag} \\\n"
-        "  localhost/netrecon-mcp:0.1.0\n"
-    )
-    with pytest.raises(AssertionError, match=expected_error):
-        _validate_podman_run_secret_contract(cmd)
+def test_readme_fcos_signed_only_pull_policy_and_npsl_notice() -> None:
+    """README documents FCOS signed-only pull policy, Cosign verification, and verbatim NPSL."""
+    readme_text = README_FILE.read_text(encoding="utf-8")
+    for required in (
+        "deploy/fcos/policy.json",
+        "deploy/fcos/registries.d/netrecon-mcp.yaml",
+        "deploy/cosign.pub",
+        "/etc/containers/policy.json",
+        "/etc/containers/registries.d/netrecon-mcp.yaml",
+        "/etc/pki/containers/netrecon-mcp-cosign.pub",
+        "cosign verify --key deploy/cosign.pub",
+    ):
+        assert required in readme_text, f"README missing FCOS/Cosign reference: {required!r}"
+    assert NOTICE_FILE.read_text(encoding="utf-8").strip() in readme_text
 
 
 # ---------------------------------------------------------------------------
@@ -356,8 +275,8 @@ def test_direct_oauth_dependencies_are_declared() -> None:
     assert "python3-httpx" in container
 
 
-def test_nr_l_l3_readme_rpm_list_error_codes_and_secret_name_standardization() -> None:
-    """NR-L-L3 / QA-K-M4 / NR-K-L3 / J9-I1 / MCP_TOKEN_FILE default / T-M-DOC-02 / SR-DOC-01 / V-DOC: Verify README RPM list, schema error codes, and secret naming."""
+def test_nr_l_l3_readme_rpm_list_and_error_codes() -> None:
+    """NR-L-L3 / QA-K-M4 / NR-K-L3 / T-M-DOC-02 / SR-DOC-01 / V-DOC: Verify README RPM list and schema error codes."""
     readme_text = README_FILE.read_text(encoding="utf-8")
     lines = readme_text.splitlines()
     for rpm in (
@@ -372,12 +291,12 @@ def test_nr_l_l3_readme_rpm_list_error_codes_and_secret_name_standardization() -
     ):
         assert f"`{rpm}`" in lines[2], f"README line 3 missing RPM `{rpm}`"
 
-    error_line = lines[27]
+    error_line = next(
+        line for line in lines if "Every tool returns a common structured object" in line
+    )
     for code in ERROR_CODES:
         assert f"`{code}`" in error_line, f"README error-code line missing `{code}`"
     assert "collapse DNS resolution failures to `TARGET_DENIED` (`NR-K-L7`)" in error_line
 
     assert "netrecon_token" not in readme_text
-    assert "podman secret create netrecon_mcp_bearer_token -" in readme_text
-    assert "podman secret rm netrecon_mcp_bearer_token" in readme_text
-    assert "| `MCP_TOKEN_FILE` | `/run/secrets/netrecon_mcp_bearer_token` |" in readme_text
+    assert "netrecon_mcp_bearer_token" not in readme_text

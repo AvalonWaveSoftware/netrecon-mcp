@@ -1,13 +1,9 @@
-"""Configuration and secret loading."""
-import hashlib
+"""Configuration loading and validation."""
 import ipaddress
-import math
 import os
 import re
-import stat
-from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from .targets import (
@@ -17,9 +13,6 @@ from .targets import (
     validate_hostname,
     validate_ip_literal,
 )
-
-DEFAULT_TOKEN_FILE = "/run/secrets/netrecon_mcp_bearer_token"
-DEFAULT_CONTAINER_TOKEN_FILE = "/run/secrets/netrecon_mcp_bearer_token"
 
 ENTRA_ISSUER_HOSTS: frozenset[str] = frozenset(
     {
@@ -240,12 +233,10 @@ class Config:
     transport: str = "streamable-http"
     bind_host: str = "127.0.0.1"
     bind_port: int = 8080
-    token_file: str | None = DEFAULT_TOKEN_FILE
     allowed_hosts: tuple[str, ...] = ("127.0.0.1:8080", "localhost:8080")
     allowed_origins: tuple[str, ...] = ()
     allowed_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
     whois_server: str | None = None
-    static_token: str | None = field(default=None, repr=False)
     oauth_issuers: tuple[str, ...] = ()
     oauth_audiences: tuple[str, ...] = ()
     oauth_required_scopes: tuple[str, ...] = ()
@@ -261,6 +252,8 @@ class Config:
     def __post_init__(self) -> None:
         try:
             _validate_config(self)
+        except ConfigError:
+            raise
         except (ValueError, TypeError) as exc:
             raise ConfigError("Invalid configuration") from exc
 
@@ -271,17 +264,6 @@ def _validate_config(config: Config) -> None:
     validate_ip_literal(config.bind_host)
     if isinstance(config.bind_port, bool) or not isinstance(config.bind_port, int) or not 1 <= config.bind_port <= 65535:
         raise ValueError("Invalid bind port")
-    if config.token_file is not None and (
-        not isinstance(config.token_file, str) or not config.token_file or "\x00" in config.token_file
-    ):
-        raise ValueError("Invalid token file path")
-    if config.static_token is not None and (
-        not isinstance(config.static_token, str)
-        or not config.static_token
-        or len(config.static_token) > 8192
-        or any(ord(c) <= 32 or ord(c) >= 127 for c in config.static_token)
-    ):
-        raise ValueError("Invalid static token")
     if not config.allowed_hosts or len(set(config.allowed_hosts)) != len(config.allowed_hosts):
         raise ValueError("Invalid allowed hosts")
     if not all(isinstance(h, str) and _authority(h) for h in config.allowed_hosts):
@@ -356,18 +338,24 @@ def _validate_config(config: Config) -> None:
     # Fail-closed OAuth completeness & ambiguity checks.
     if config.oauth_enabled:
         if not config.oauth_audiences:
-            raise ValueError("OAuth requires oauth_audiences")
+            raise ConfigError("Incomplete OAuth configuration: MCP_OAUTH_AUDIENCES is required")
         if not config.oauth_required_scopes:
-            raise ValueError("OAuth requires oauth_required_scopes")
+            raise ConfigError(
+                "Incomplete OAuth configuration: MCP_OAUTH_REQUIRED_SCOPES is required"
+            )
         if config.public_origin is None:
-            raise ValueError("OAuth requires public_origin")
+            raise ConfigError("Incomplete OAuth configuration: MCP_PUBLIC_ORIGIN is required")
         for issuer in config.oauth_issuers:
             entra_tid = extract_entra_tenant_id(issuer)
             if entra_tid is not None:
                 if not config.oauth_allowed_tenant_ids:
-                    raise ValueError("Entra issuer requires oauth_allowed_tenant_ids")
+                    raise ConfigError(
+                        "Incomplete OAuth configuration: Entra issuer requires MCP_OAUTH_ALLOWED_TENANT_IDS"
+                    )
                 if entra_tid not in config.oauth_allowed_tenant_ids:
-                    raise ValueError("Entra issuer tenant ID not in oauth_allowed_tenant_ids")
+                    raise ConfigError(
+                        "Invalid OAuth configuration: Entra issuer tenant ID not in MCP_OAUTH_ALLOWED_TENANT_IDS"
+                    )
     else:
         if (
             config.oauth_audiences
@@ -375,20 +363,15 @@ def _validate_config(config: Config) -> None:
             or config.oauth_allowed_tenant_ids
             or config.oauth_allowed_client_ids
         ):
-            raise ValueError("Partial OAuth configuration without oauth_issuers")
-
-    # No anonymous mode on HTTP transport: require static token / token file OR OAuth.
-    if (
-        config.transport == "streamable-http"
-        and not config.oauth_enabled
-        and config.static_token is None
-        and config.token_file is None
-    ):
-        raise ValueError("Authentication must be configured")
+            raise ConfigError("Incomplete OAuth configuration: MCP_OAUTH_ISSUERS is required")
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> Config:
     env = os.environ if environ is None else environ
+    if "MCP_TOKEN_FILE" in env:
+        raise ConfigError(
+            "MCP_TOKEN_FILE is unsupported; HTTP transport requires OAuth 2.0 configuration"
+        )
     try:
         transport = env.get("MCP_TRANSPORT", "streamable-http")
         if transport not in ("stdio", "streamable-http"):
@@ -440,29 +423,14 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
             raise ValueError
         public_origin = public_origin_raw
 
-        if "MCP_TOKEN_FILE" in env:
-            token_file_raw = env["MCP_TOKEN_FILE"]
-            if token_file_raw == "":
-                if not oauth_issuers:
-                    raise ValueError
-                token_file: str | None = None
-            else:
-                if "\x00" in token_file_raw:
-                    raise ValueError
-                token_file = token_file_raw
-        else:
-            token_file = None if oauth_issuers else DEFAULT_TOKEN_FILE
-
         return Config(
             transport=transport,
             bind_host=host,
             bind_port=port,
-            token_file=token_file,
             allowed_hosts=hosts,
             allowed_origins=origins,
             allowed_cidrs=cidrs,
             whois_server=whois,
-            static_token=None,
             oauth_issuers=oauth_issuers,
             oauth_audiences=oauth_audiences,
             oauth_required_scopes=oauth_required_scopes,
@@ -475,108 +443,3 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         raise
     except (ValueError, TypeError) as exc:
         raise ConfigError("Invalid configuration") from exc
-
-
-def _is_empty_placeholder_stat(st: os.stat_result) -> bool:
-    """Return True only for a 0-byte root:root mode-0444 regular-file mount placeholder."""
-    return (
-        stat.S_ISREG(st.st_mode)
-        and st.st_size == 0
-        and st.st_uid == 0
-        and st.st_gid == 0
-        and stat.S_IMODE(st.st_mode) == 0o444
-    )
-
-
-def _read_validated_token_from_fd(fd: int, st: os.stat_result) -> bytes:
-    if st.st_uid != os.geteuid():
-        raise ValueError
-    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) & 0o077:
-        raise ValueError
-    chunks = bytearray()
-    while len(chunks) < 1024:
-        chunk = os.read(fd, 1024 - len(chunks))
-        if not chunk:
-            break
-        chunks.extend(chunk)
-    token = bytes(chunks)
-    if token.endswith(b"\r\n"):
-        token = token[:-2]
-    elif token.endswith(b"\n"):
-        token = token[:-1]
-    if (
-        not 43 <= len(token) <= 512
-        or any(c < 33 or c > 126 for c in token)
-        or len(set(token)) < 12
-    ):
-        raise ValueError
-    entropy = -sum(
-        (c / len(token)) * math.log2(c / len(token))
-        for c in Counter(token).values()
-    )
-    if entropy < 3.0:
-        raise ValueError
-    return token
-
-
-def _read_bearer_token_bytes(path: str) -> bytes:
-    if not isinstance(path, str) or not path or "\x00" in path:
-        raise ValueError("Invalid token file path")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        st = os.fstat(fd)
-        return _read_validated_token_from_fd(fd, st)
-    finally:
-        os.close(fd)
-
-
-def load_static_token(path: str) -> str:
-    try:
-        return _read_bearer_token_bytes(path).decode("ascii")
-    except (OSError, ValueError, TypeError) as exc:
-        raise ConfigError("Unable to load bearer token") from exc
-
-
-def load_bearer_token_digest(path: str) -> bytes:
-    try:
-        return hashlib.sha256(_read_bearer_token_bytes(path)).digest()
-    except (OSError, ValueError, TypeError) as exc:
-        raise ConfigError("Unable to load bearer token") from exc
-
-
-def load_optional_bearer_token_digest(config: Config) -> bytes | None:
-    """Load the static bearer token digest for config, allowing OAuth-only mode with no static secret."""
-    if config.transport != "streamable-http":
-        return None
-    if config.token_file is None:
-        if not config.oauth_enabled and config.static_token is None:
-            raise ConfigError("Authentication must be configured")
-        return None
-
-    allow_absent_or_placeholder = (
-        config.oauth_enabled and config.token_file == DEFAULT_CONTAINER_TOKEN_FILE
-    )
-    if not allow_absent_or_placeholder:
-        return load_bearer_token_digest(config.token_file)
-
-    try:
-        fd = os.open(config.token_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError, TypeError) as exc:
-        raise ConfigError("Unable to load bearer token") from exc
-
-    try:
-        st = os.fstat(fd)
-        if _is_empty_placeholder_stat(st):
-            if os.read(fd, 1) == b"":
-                return None
-            raise ConfigError("Unable to load bearer token")
-        token = _read_validated_token_from_fd(fd, st)
-        return hashlib.sha256(token).digest()
-    except ConfigError:
-        raise
-    except (OSError, ValueError, TypeError) as exc:
-        raise ConfigError("Unable to load bearer token") from exc
-    finally:
-        os.close(fd)

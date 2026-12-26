@@ -59,7 +59,7 @@ _DIGITS_RE = re.compile(r"^[0-9]{1,20}$")
 
 @dataclass(frozen=True)
 class AuthPrincipal:
-    auth_mode: Literal["bearer", "oauth"]
+    auth_mode: Literal["oauth"]
     iss: str | None = None
     sub: str | None = None
     oid: str | None = None

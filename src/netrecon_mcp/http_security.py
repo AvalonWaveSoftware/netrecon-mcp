@@ -1,7 +1,5 @@
 """Pure ASGI request security layer."""
 import asyncio
-import hashlib
-import hmac
 import ipaddress
 import json
 import logging
@@ -29,6 +27,12 @@ logger = logging.getLogger(__name__)
 
 MAX_FORWARDED_HOPS = 16
 METADATA_PATH = "/.well-known/oauth-protected-resource"
+METADATA_PATHS: frozenset[str] = frozenset(
+    {
+        METADATA_PATH,
+        f"{METADATA_PATH}/mcp",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -202,8 +206,6 @@ def _check_and_record_bucket(
 
 
 def _identity_rate_key(principal: AuthPrincipal) -> str:
-    if principal.auth_mode == "bearer":
-        return "bearer:static"
     subject = principal.oid or principal.sub or "unknown"
     issuer = principal.iss or "unknown"
     return f"oauth:{issuer}:{subject}"
@@ -214,7 +216,6 @@ class HttpSecurityMiddleware:
         self,
         app: Any,
         config: Config,
-        token_digest: bytes | None = None,
         *,
         oauth_validator: OAuthValidator | None = None,
         max_body_bytes: int = 65536,
@@ -231,38 +232,19 @@ class HttpSecurityMiddleware:
         max_identity_keys: int = 1024,
         max_discovery_keys: int = 1024,
     ):
-        resolved_digest: bytes | None
-        if token_digest is not None:
-            if not isinstance(token_digest, bytes) or len(token_digest) != 32:
-                raise ValueError("Invalid token digest")
-            resolved_digest = token_digest
-        elif config.static_token is not None:
-            if (
-                not isinstance(config.static_token, str)
-                or not config.static_token
-                or any(ord(c) <= 32 or ord(c) >= 127 for c in config.static_token)
-            ):
-                raise ValueError("Invalid static token")
-            resolved_digest = hashlib.sha256(config.static_token.encode("ascii")).digest()
+        if not config.oauth_enabled:
+            raise ConfigError("OAuth 2.0 authentication must be configured")
+
+        if oauth_validator is not None:
+            resolved_validator = oauth_validator
+            owns_validator = False
         else:
-            resolved_digest = None
-
-        resolved_validator: OAuthValidator | None = None
-        owns_validator = False
-        if config.oauth_enabled:
-            if oauth_validator is not None:
-                resolved_validator = oauth_validator
-            else:
-                resolved_validator = OAuthValidator(config)
-                owns_validator = True
-
-        if resolved_digest is None and resolved_validator is None:
-            raise ConfigError("Authentication must be configured")
+            resolved_validator = OAuthValidator(config)
+            owns_validator = True
 
         self.app = app
         self.config = config
-        self.token_digest = resolved_digest
-        self.oauth_validator = resolved_validator
+        self.oauth_validator: OAuthValidator = resolved_validator
         self._owns_oauth_validator = owns_validator
         self.max_body_bytes = max_body_bytes
         self.max_header_bytes = max_header_bytes
@@ -314,7 +296,7 @@ class HttpSecurityMiddleware:
             try:
                 await self.app(scope, receive, send)
             finally:
-                if self._owns_oauth_validator and self.oauth_validator is not None:
+                if self._owns_oauth_validator:
                     await self.oauth_validator.aclose()
             return
         if scope["type"] != "http":
@@ -378,8 +360,8 @@ class HttpSecurityMiddleware:
         path = scope.get("path")
         now = time.monotonic()
 
-        # Public RFC 9728 protected-resource metadata endpoint (OAuth-only, isolated rate bucket).
-        if path == METADATA_PATH:
+        # Public RFC 9728 protected-resource metadata endpoints (OAuth-only, isolated rate bucket).
+        if path in METADATA_PATHS:
             if not self.config.oauth_enabled:
                 await reject(404, "Not found")
                 return
@@ -467,63 +449,58 @@ class HttpSecurityMiddleware:
                 await reject(400, "Query string not allowed")
                 return
 
-            # Strict single Authorization header authentication before any path or method dispatch.
+            # Strict single Authorization header OAuth 2.0 authentication before path or method dispatch.
             credential = _extract_bearer_credential(values(b"authorization"))
             principal: AuthPrincipal | None = None
             if credential is not None:
-                if self.token_digest is not None:
-                    presented_digest = hashlib.sha256(credential.encode("ascii")).digest()
-                    if hmac.compare_digest(presented_digest, self.token_digest):
-                        principal = AuthPrincipal(auth_mode="bearer")
-                if principal is None and self.oauth_validator is not None:
-                    try:
-                        principal = await self.oauth_validator.validate_token(credential)
-                    except OAuthForbiddenError as exc:
-                        forbidden_principal = exc.principal
-                        log_event(
-                            "auth_forbidden",
-                            client=client_ip,
-                            status=403,
-                            reason=exc.code or "insufficient_scope",
-                            auth_mode=(
-                                forbidden_principal.auth_mode
-                                if forbidden_principal is not None
-                                else "oauth"
-                            ),
-                            iss=(
-                                forbidden_principal.iss or ""
-                                if forbidden_principal is not None
-                                else ""
-                            ),
-                            sub=(
-                                forbidden_principal.sub or ""
-                                if forbidden_principal is not None
-                                else ""
-                            ),
-                            oid=(
-                                forbidden_principal.oid or ""
-                                if forbidden_principal is not None
-                                else ""
-                            ),
-                            tid=(
-                                forbidden_principal.tid or ""
-                                if forbidden_principal is not None
-                                else ""
-                            ),
-                            client_id=(
-                                forbidden_principal.client_id or ""
-                                if forbidden_principal is not None
-                                else ""
-                            ),
-                        )
-                        await reject(
-                            403,
-                            "forbidden",
-                            [(b"www-authenticate", self._www_authenticate_forbidden())],
-                        )
-                        return
-                    except OAuthUnauthorizedError:
-                        principal = None
+                try:
+                    principal = await self.oauth_validator.validate_token(credential)
+                except OAuthForbiddenError as exc:
+                    forbidden_principal = exc.principal
+                    log_event(
+                        "auth_forbidden",
+                        client=client_ip,
+                        status=403,
+                        reason=exc.code or "insufficient_scope",
+                        auth_mode=(
+                            forbidden_principal.auth_mode
+                            if forbidden_principal is not None
+                            else "oauth"
+                        ),
+                        iss=(
+                            forbidden_principal.iss or ""
+                            if forbidden_principal is not None
+                            else ""
+                        ),
+                        sub=(
+                            forbidden_principal.sub or ""
+                            if forbidden_principal is not None
+                            else ""
+                        ),
+                        oid=(
+                            forbidden_principal.oid or ""
+                            if forbidden_principal is not None
+                            else ""
+                        ),
+                        tid=(
+                            forbidden_principal.tid or ""
+                            if forbidden_principal is not None
+                            else ""
+                        ),
+                        client_id=(
+                            forbidden_principal.client_id or ""
+                            if forbidden_principal is not None
+                            else ""
+                        ),
+                    )
+                    await reject(
+                        403,
+                        "forbidden",
+                        [(b"www-authenticate", self._www_authenticate_forbidden())],
+                    )
+                    return
+                except OAuthUnauthorizedError:
+                    principal = None
 
             if principal is None:
                 auth_bucket_status = _check_and_record_bucket(

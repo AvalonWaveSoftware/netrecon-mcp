@@ -1,13 +1,14 @@
 """Cycle 5 HTTP security regressions; all networking and clocks are simulated."""
 
 import asyncio
-import hashlib
 import ipaddress
 import json
 import sys
 import types
 import unittest
 from unittest.mock import patch
+
+from oauth_helpers import cached_rsa_keypair, make_oauth_config, make_oauth_validator, mint_jwt
 
 from netrecon_mcp import http_check
 from netrecon_mcp.config import load_config
@@ -154,12 +155,15 @@ class Cycle5HttpRemediationTests(unittest.TestCase):
             async def send(message):
                 messages.append(message)
 
-            token = b"cycle-five-test-token"
-            middleware = HttpSecurityMiddleware(app, load_config({}), hashlib.sha256(token).digest())
+            priv, jwk = cached_rsa_keypair("key-1")
+            cfg = make_oauth_config()
+            validator = make_oauth_validator(cfg, [jwk])
+            token = mint_jwt(priv)
+            middleware = HttpSecurityMiddleware(app, cfg, oauth_validator=validator)
             scope = {"type": "http", "path": "/mcp", "method": "POST", "query_string": b"",
                      "client": ("127.0.0.1", 1234),
                      "headers": [(b"host", b"127.0.0.1:8080"),
-                                 (b"authorization", b"Bearer " + token),
+                                 (b"authorization", b"Bearer " + token.encode("ascii")),
                                  (b"content-type", b"application/json")]}
             await middleware(scope, receive, send)
             return messages[0]["status"], delivered

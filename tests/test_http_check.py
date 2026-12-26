@@ -115,6 +115,7 @@ class _LocalTestServer:
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
+        self._conn_threads: set[threading.Thread] = set()
         self._lock = threading.Lock()
         self.port = 0
         self.connections = 0
@@ -154,6 +155,15 @@ class _LocalTestServer:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
 
+    def reset_recorded(self) -> None:
+        with self._lock:
+            threads = list(self._conn_threads)
+        for t in threads:
+            t.join(timeout=2.0)
+        with self._lock:
+            self.sni_hostnames.clear()
+            self.requests.clear()
+
     def _serve(self) -> None:
         assert self._sock is not None
         while not self._stop.is_set():
@@ -166,8 +176,11 @@ class _LocalTestServer:
             with self._lock:
                 self.connections += 1
                 conn_idx = self.connections
-            t = threading.Thread(target=self._handle_conn, args=(conn, conn_idx), daemon=True)
-            t.start()
+                t = threading.Thread(
+                    target=self._handle_conn, args=(conn, conn_idx), daemon=True
+                )
+                self._conn_threads.add(t)
+                t.start()
 
     def _handle_conn(self, conn: socket.socket, conn_idx: int) -> None:
         active: socket.socket = conn
@@ -188,6 +201,8 @@ class _LocalTestServer:
                     if not chunk:
                         break
                     raw.extend(chunk)
+                if not raw:
+                    return
             req = _parse_raw_http_request(bytes(raw))
             with self._lock:
                 self.requests.append(req)
@@ -199,6 +214,8 @@ class _LocalTestServer:
                 active.close()
             except OSError:
                 pass
+            with self._lock:
+                self._conn_threads.discard(threading.current_thread())
 
 
 def _send_bytes(payload: bytes) -> Callable[[socket.socket, RecordedRequest, int], None]:
@@ -1422,8 +1439,7 @@ def test_http_check_tls_untrusted_diagnostic_vs_verified_and_downgrade(
             return ctx
 
         monkeypatch.setattr(http_check, "_context", trusted_context)
-        tls_srv.sni_hostnames.clear()
-        tls_srv.requests.clear()
+        tls_srv.reset_recorded()
 
         verified_res = run_http_check(
             "https://tls.example.test/check",

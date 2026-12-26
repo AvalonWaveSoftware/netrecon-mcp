@@ -1,0 +1,74 @@
+variant: fcos
+version: 1.5.0
+
+storage:
+  files:
+    - path: /etc/pki/containers/netrecon-mcp-cosign.pub
+      mode: 0444
+      contents:
+        local: deploy/cosign.pub
+    - path: /etc/containers/policy.json
+      mode: 0644
+      overwrite: true
+      contents:
+        local: deploy/fcos/policy.json
+    - path: /etc/containers/registries.d/netrecon-mcp.yaml
+      mode: 0644
+      overwrite: true
+      contents:
+        local: deploy/fcos/registries.d/netrecon-mcp.yaml
+    - path: /etc/netrecon-mcp/env
+      mode: 0600
+      contents:
+        inline: |
+          MCP_TRANSPORT=streamable-http
+          MCP_BIND_HOST=0.0.0.0
+          MCP_BIND_PORT=8080
+          MCP_ALLOWED_HOSTS=mcp.example.com
+          MCP_PUBLIC_ORIGIN=https://mcp.example.com
+          MCP_OAUTH_ISSUERS=https://login.microsoftonline.com/<TENANT_ID>/v2.0,https://sts.windows.net/<TENANT_ID>/
+          MCP_OAUTH_AUDIENCES=api://<APP_ID>
+          MCP_OAUTH_REQUIRED_SCOPES=netrecon.read
+          MCP_OAUTH_ALLOWED_TENANT_IDS=<TENANT_ID>
+          MCP_TRUSTED_PROXIES=<PROXY_CIDR>
+    # Sibling MCP servers on the same FCOS host can drop in their own env files
+    # under /etc/<other-mcp>/env (mode 0600) paired with sibling systemd units
+    # under /etc/systemd/system/<other-mcp>.service.
+
+systemd:
+  units:
+    - name: netrecon-mcp.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=netrecon-mcp Streamable HTTP MCP server
+        Wants=network-online.target
+        After=network-online.target
+
+        [Service]
+        ExecStartPre=-/usr/bin/podman rm -f netrecon-mcp
+        ExecStart=/usr/bin/podman run \
+          --rm \
+          --init \
+          --name netrecon-mcp \
+          --read-only \
+          --read-only-tmpfs=false \
+          --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+          --cap-drop=ALL \
+          --security-opt=no-new-privileges:true \
+          --pids-limit=64 \
+          --memory=256m \
+          --memory-swap=256m \
+          --cpus=1 \
+          --user 10001:10001 \
+          --env-file /etc/netrecon-mcp/env \
+          -p 127.0.0.1:8080:8080 \
+          ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<RELEASE_DIGEST>
+        ExecStop=/usr/bin/podman stop -t 10 netrecon-mcp
+        Restart=on-failure
+        RestartSec=5s
+
+        [Install]
+        WantedBy=multi-user.target
+    # Additional sibling MCP server units drop in here (written by Ignition to
+    # /etc/systemd/system/<other-mcp>.service) referencing /etc/<other-mcp>/env.

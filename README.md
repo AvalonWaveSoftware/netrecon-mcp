@@ -234,86 +234,104 @@ podman run -i --rm --init \
   localhost/netrecon-mcp:0.1.0
 ```
 
-## Secondary: Fedora CoreOS Deployment (Signed-Only Pulls with Plain Podman)
+## Secondary: Fedora CoreOS Deployment (Butane -> Ignition, Signed-Only Pulls)
 
-On Fedora CoreOS (or any Linux host running rootful Podman), enforce signature-verified image pulls from GHCR using the policy files shipped in this repository before pulling or running a release image. Keep SELinux enforcing on the host.
+Use this workflow to provision an immutable Fedora CoreOS (FCOS) host declaratively from `deploy/fcos/netrecon-mcp.bu` (compiled via Butane to an Ignition config) while keeping SELinux enforcing and signature-verified GHCR pulls enabled from first boot.
 
-### 1. Install Signature Policy and Cosign Key Files
+### 1. Verify the Signed Release Digest
 
-Install the release Cosign public key, container signature policy, and registry sigstore-attachment configuration:
-
-```bash
-sudo install -d -o root -g root -m 0755 /etc/pki/containers /etc/containers/registries.d
-sudo install -o root -g root -m 0444 deploy/cosign.pub /etc/pki/containers/netrecon-mcp-cosign.pub
-sudo install -o root -g root -m 0644 deploy/fcos/policy.json /etc/containers/policy.json
-sudo install -o root -g root -m 0644 deploy/fcos/registries.d/netrecon-mcp.yaml /etc/containers/registries.d/netrecon-mcp.yaml
-```
-
-With `/etc/containers/policy.json` set to `default: reject` and `sigstoreSigned` for `ghcr.io/avalonwavesoftware/netrecon-mcp`, Podman refuses unsigned or mismatched-repository images.
-
-### 2. Pull the Release Image by Immutable SHA-256 Digest
+Before putting a release digest into your Butane configuration, verify the published GHCR image digest with Cosign using the repository public key:
 
 ```bash
-DIGEST='<RELEASE_DIGEST>'
-sudo podman pull "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${DIGEST}"
-```
-
-### 3. Verify the Signed Release Independently with Cosign
-
-Verify the published release image digest independently with Cosign before deploying:
-
-```bash
-cosign verify --key deploy/cosign.pub \
-  "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<RELEASE_DIGEST>"
+cosign verify --key deploy/cosign.pub "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<RELEASE_DIGEST>"
 ```
 
 Release images are also signed keyless via Sigstore OIDC from `.github/workflows/release.yml` and carry SLSA build provenance and SPDX SBOM attestations.
 
-### 4. Start the Hardened Container with Plain Podman
+### 2. Configure `deploy/fcos/netrecon-mcp.bu`
 
-Start the digest-pinned image using hardened plain Podman flags (including the `--restart=on-failure` plain Podman restart policy):
+Edit `deploy/fcos/netrecon-mcp.bu` and replace the placeholder values:
+
+- `<RELEASE_DIGEST>`: The verified SHA-256 digest from Step 1 in `netrecon-mcp.service`.
+- OAuth 2.0 and reverse-proxy settings in `/etc/netrecon-mcp/env`:
+  - `MCP_ALLOWED_HOSTS` and `MCP_PUBLIC_ORIGIN` (`mcp.example.com` -> your external HTTPS hostname)
+  - `MCP_OAUTH_ISSUERS`, `MCP_OAUTH_ALLOWED_TENANT_IDS` (`<TENANT_ID>`)
+  - `MCP_OAUTH_AUDIENCES` (`api://<APP_ID>`)
+  - `MCP_OAUTH_REQUIRED_SCOPES` (`netrecon.read` or your required scope(s))
+  - `MCP_TRUSTED_PROXIES` (`<PROXY_CIDR>`)
+
+At compile time, `deploy/fcos/netrecon-mcp.bu` embeds `deploy/cosign.pub`, `deploy/fcos/policy.json`, and `deploy/fcos/registries.d/netrecon-mcp.yaml` directly into the Ignition config so that rootful Podman enforces signed-only pulls (`default: reject` with `sigstoreSigned` for `ghcr.io/avalonwavesoftware/netrecon-mcp`) from first boot. Butane installs `deploy/cosign.pub` to `/etc/pki/containers/netrecon-mcp-cosign.pub`, `deploy/fcos/policy.json` to `/etc/containers/policy.json`, and `deploy/fcos/registries.d/netrecon-mcp.yaml` to `/etc/containers/registries.d/netrecon-mcp.yaml`. Multiple MCP containers can run side by side on the same FCOS host by adding sibling systemd units under `/etc/systemd/system/<other-mcp>.service` with separate env files under `/etc/<other-mcp>/env` (bound to distinct loopback ports).
+
+### 3. Compile Butane to Ignition
+
+From the repository root, compile `deploy/fcos/netrecon-mcp.bu` into `netrecon-mcp.ign` using `--files-dir .` so Butane can embed the local policy and key files:
 
 ```bash
-DIGEST='<RELEASE_DIGEST>'
-sudo podman run -d --init --restart=on-failure --name netrecon-mcp \
-  --read-only \
-  --read-only-tmpfs=false \
-  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
-  --cap-drop=ALL \
-  --security-opt=no-new-privileges:true \
-  --pids-limit=64 \
-  --memory=256m \
-  --memory-swap=256m \
-  --cpus=1 \
-  --user 10001:10001 \
-  -p 127.0.0.1:8080:8080 \
-  -e MCP_TRANSPORT=streamable-http \
-  -e MCP_BIND_HOST=0.0.0.0 \
-  -e MCP_BIND_PORT=8080 \
-  -e MCP_ALLOWED_HOSTS=mcp.example.com \
-  -e MCP_PUBLIC_ORIGIN=https://mcp.example.com \
-  -e "MCP_OAUTH_ISSUERS=https://login.microsoftonline.com/<TENANT_ID>/v2.0,https://sts.windows.net/<TENANT_ID>/" \
-  -e MCP_OAUTH_AUDIENCES=api://<APP_ID> \
-  -e MCP_OAUTH_REQUIRED_SCOPES=netrecon.read \
-  -e MCP_OAUTH_ALLOWED_TENANT_IDS=<TENANT_ID> \
-  -e MCP_TRUSTED_PROXIES=<PROXY_CIDR> \
-  "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${DIGEST}"
+butane --pretty --strict --files-dir . deploy/fcos/netrecon-mcp.bu > netrecon-mcp.ign
 ```
+
+If `butane` is not installed locally, compile with Podman using `quay.io/coreos/butane:release` (mounting the repository root and passing `--files-dir`):
+
+```bash
+podman run --rm -v "$(pwd):/work:ro,Z" -w /work \
+  quay.io/coreos/butane:release \
+  --pretty --strict --files-dir . deploy/fcos/netrecon-mcp.bu > netrecon-mcp.ign
+```
+
+Treat the generated `netrecon-mcp.ign` carefully and do not commit customized environment values to version control.
+
+### 4. Deploy / Provision Fedora CoreOS (and Tear-Down & Redeploy)
+
+Provision a fresh Fedora CoreOS node using `netrecon-mcp.ign` via your platform's Ignition mechanism:
+
+```bash
+# Bare metal / live ISO installer example:
+sudo coreos-installer install /dev/sdX --ignition-file netrecon-mcp.ign
+
+# Local KVM / libvirt VM example (adjust paths and sizing for your host):
+virt-install --name netrecon-fcos \
+  --vcpus 2 --memory 2048 --os-variant fedora-coreos-stable \
+  --import --graphics none \
+  --disk path=/var/lib/libvirt/images/fedora-coreos.qcow2,format=qcow2 \
+  --qemu-commandline="-fw_cfg name=opt/com.coreos/config,file=$(pwd)/netrecon-mcp.ign"
+
+# Cloud instance example (AWS EC2 user-data):
+aws ec2 run-instances \
+  --image-id "<FCOS_AMI_ID>" \
+  --instance-type t3.micro \
+  --user-data file://netrecon-mcp.ign
+```
+
+Place your externally managed HTTPS reverse proxy in front of host loopback (`127.0.0.1:8080`) on the provisioned node.
+
+**Tear-Down & Redeploy (cattle, not pets):**
+
+Fedora CoreOS nodes are meant to be replaced rather than mutated in place. To upgrade the image digest or change configuration:
+
+1. Verify the new digest with `cosign verify` (Step 1).
+2. Update `<RELEASE_DIGEST>` and/or OAuth environment variables in `deploy/fcos/netrecon-mcp.bu`.
+3. Recompile `netrecon-mcp.ign` with `butane --pretty --strict --files-dir . deploy/fcos/netrecon-mcp.bu > netrecon-mcp.ign` (Step 3).
+4. Provision a fresh FCOS node with the newly compiled `netrecon-mcp.ign`, verify it (Step 5), shift reverse-proxy traffic to the new node, and terminate/destroy the old FCOS node.
 
 ### 5. Post-Deploy Verification on Fedora CoreOS
 
-Check container state, inspect structured JSON logs on stderr, and verify the RFC 9728 metadata endpoints and unauthenticated fail-closed `/mcp` response:
+After the FCOS node boots, verify the systemd service, logs, running container, RFC 9728 OAuth protected-resource metadata endpoints, and unauthenticated fail-closed `/mcp` response (replace `mcp.example.com` with your configured `MCP_ALLOWED_HOSTS` value):
 
 ```bash
+# 1. Confirm the systemd unit is active and inspect service/container logs
+systemctl status netrecon-mcp
+journalctl -u netrecon-mcp --no-pager -n 50
 sudo podman ps --filter name=netrecon-mcp
 sudo podman logs netrecon-mcp
 
+# 2. Verify RFC 9728 OAuth protected-resource metadata endpoints (expect HTTP 200)
 curl -i -H "Host: mcp.example.com" \
   http://127.0.0.1:8080/.well-known/oauth-protected-resource
 
 curl -i -H "Host: mcp.example.com" \
   http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp
 
+# 3. Verify unauthenticated /mcp requests fail closed (expect HTTP 401 + WWW-Authenticate)
 curl -i -X POST http://127.0.0.1:8080/mcp \
   -H "Host: mcp.example.com" \
   -H "Content-Type: application/json" \
@@ -322,52 +340,6 @@ curl -i -X POST http://127.0.0.1:8080/mcp \
 ```
 
 The metadata endpoints should return HTTP `200`, and the unauthenticated `POST /mcp` request should return HTTP `401` with a `WWW-Authenticate` header pointing to `/.well-known/oauth-protected-resource`.
-
-### 6. Lifecycle, Upgrade, and Rollback on Fedora CoreOS
-
-Manage the running container with plain Podman commands:
-
-```bash
-sudo podman stop netrecon-mcp
-sudo podman start netrecon-mcp
-sudo podman restart netrecon-mcp
-```
-
-To upgrade to a new signed release digest (or roll back to a previous known-good digest):
-
-```bash
-TARGET_DIGEST='<RELEASE_DIGEST>' # or '<PREVIOUS_RELEASE_DIGEST>' for rollback
-cosign verify --key deploy/cosign.pub \
-  "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${TARGET_DIGEST}"
-sudo podman pull "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${TARGET_DIGEST}"
-sudo podman stop netrecon-mcp
-sudo podman rm netrecon-mcp
-sudo podman run -d --init --restart=on-failure --name netrecon-mcp \
-  --read-only \
-  --read-only-tmpfs=false \
-  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
-  --cap-drop=ALL \
-  --security-opt=no-new-privileges:true \
-  --pids-limit=64 \
-  --memory=256m \
-  --memory-swap=256m \
-  --cpus=1 \
-  --user 10001:10001 \
-  -p 127.0.0.1:8080:8080 \
-  -e MCP_TRANSPORT=streamable-http \
-  -e MCP_BIND_HOST=0.0.0.0 \
-  -e MCP_BIND_PORT=8080 \
-  -e MCP_ALLOWED_HOSTS=mcp.example.com \
-  -e MCP_PUBLIC_ORIGIN=https://mcp.example.com \
-  -e "MCP_OAUTH_ISSUERS=https://login.microsoftonline.com/<TENANT_ID>/v2.0,https://sts.windows.net/<TENANT_ID>/" \
-  -e MCP_OAUTH_AUDIENCES=api://<APP_ID> \
-  -e MCP_OAUTH_REQUIRED_SCOPES=netrecon.read \
-  -e MCP_OAUTH_ALLOWED_TENANT_IDS=<TENANT_ID> \
-  -e MCP_TRUSTED_PROXIES=<PROXY_CIDR> \
-  "ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:${TARGET_DIGEST}"
-```
-
-Then re-run Step 5 above to confirm the container is healthy and serving metadata and auth challenges as expected.
 
 ## OAuth 2.0 & Microsoft Entra ID Setup
 

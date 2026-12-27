@@ -15,8 +15,8 @@ from urllib.parse import urlsplit
 from .targets import validate_hostname
 
 _ESCAPE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\|$)|[ -/]*[@-~]?)"
-    r"|\x9b[0-?]*[ -/]*[@-~]|\x9d[^\x07\x9c]*(?:\x07|\x9c|$)"
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\|(?=\r|\n)|\Z)|[ -/]*[@-~]?)"
+    r"|\x9b[0-?]*[ -/]*[@-~]|\x9d[^\x07\x9c\r\n]*(?:\x07|\x9c|(?=\r|\n)|\Z)"
 )
 _BIDI = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A)) | {0x200E, 0x200F, 0x061C}
 

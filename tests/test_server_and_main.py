@@ -617,5 +617,5 @@ def test_run_http_configures_hardened_uvicorn_settings(
     assert kwargs["date_header"] is False
     assert kwargs["proxy_headers"] is False
     assert kwargs["access_log"] is False
-    assert kwargs["limit_concurrency"] == 16
+    assert kwargs["limit_concurrency"] == 64
     assert kwargs["ws"] == "none"

@@ -4,7 +4,7 @@ ARG VCS_REF=unknown
 ARG BUILD_DATE=1970-01-01T00:00:00Z
 
 LABEL org.opencontainers.image.title="netrecon-mcp" \
-      org.opencontainers.image.version="0.1.0-rc.1" \
+      org.opencontainers.image.version="0.2.0" \
       org.opencontainers.image.description="Hardened read-only network reconnaissance MCP server. netrecon-mcp and its container image cannot be shipped as a product or commercial product as is; internal use only unless you purchase an Nmap OEM license (https://nmap.org/oem/); BSD-3-Clause covers only netrecon-mcp's own code." \
       com.avalonwavesoftware.notice.distribution="netrecon-mcp and its container image cannot be shipped as a product or commercial product as is; internal use only unless you purchase an Nmap OEM license (https://nmap.org/oem/); BSD-3-Clause covers only netrecon-mcp's own code." \
       org.opencontainers.image.url="https://github.com/AvalonWaveSoftware/netrecon-mcp" \
@@ -20,15 +20,15 @@ LABEL org.opencontainers.image.title="netrecon-mcp" \
 RUN dnf install -y \
         --setopt=install_weak_deps=False \
         --setopt=gpgcheck=1 \
-        iputils \
-        nmap \
-        bind-utils \
-        whois \
-        python3 \
-        python3-mcp \
-        python3-cryptography \
-        python3-jwt+crypto \
-        python3-httpx \
+        iputils-0:20250605-2.fc44.x86_64 \
+        nmap-4:7.92-11.fc44.x86_64 \
+        bind-utils-32:9.18.51^git20261102.973d8646-3.fc44.x86_64 \
+        whois-0:5.6.6-1.fc44.x86_64 \
+        python3-0:3.14.11-1.fc44.x86_64 \
+        python3-mcp-0:1.26.0-1.fc44.noarch \
+        python3-cryptography-0:50.0.0-1.fc44.x86_64 \
+        python3-jwt+crypto-0:2.10.1-3.fc44.noarch \
+        python3-httpx-0:0.28.1-11.fc44.noarch \
     && dnf clean all \
     && rm -rf /var/cache/dnf /var/lib/dnf/history* \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -exec chmod a-s {} + \
@@ -65,6 +65,7 @@ RUN dnf install -y \
     && groupadd --gid 10001 --system netrecon \
     && useradd --uid 10001 --gid 10001 --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin netrecon \
     && mkdir -p /etc/netrecon && chmod 0555 /etc/netrecon \
+    && mkdir -p /etc/netrecon/nmap-empty/scripts && : > /etc/netrecon/nmap-empty/scripts/script.db && chown -R 0:0 /etc/netrecon && chmod 0555 /etc/netrecon/nmap-empty /etc/netrecon/nmap-empty/scripts && chmod 0444 /etc/netrecon/nmap-empty/scripts/script.db \
     && mkdir -p /run/secrets && chmod 0555 /run/secrets \
     && chown 0:0 /run/secrets \
     && mkdir -p /app/src /app/licenses \

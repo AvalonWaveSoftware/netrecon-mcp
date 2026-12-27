@@ -160,7 +160,7 @@ python3-pycparser-0:2.22-8.fc44.noarch	python-pycparser-2.22-8.fc44.src.rpm	BSD-
 python3-pydantic-0:2.12.5-4.fc44.noarch	python-pydantic-2.12.5-4.fc44.src.rpm	MIT
 python3-pydantic-core-0:2.41.5-11.fc44.x86_64	python-pydantic-core-2.41.5-11.fc44.src.rpm	(MIT OR Apache-2.0) AND MIT AND Unicode-3.0 AND Unicode-DFS-2016 AND (Apache-2.0 OR BSL-1.0) AND (BSD-2-Clause OR Apache-2.0 OR MIT) AND (Unlicense OR MIT)
 python3-pydantic-settings-0:2.15.0-2.fc44.noarch	python-pydantic-settings-2.15.0-2.fc44.src.rpm	MIT
-python3-python-multipart-0:0.0.34-1.fc44.noarch	python-python-multipart-0.0.34-1.fc44.src.rpm	Apache-2.0
+python3-python-multipart-0:0.0.37-1.fc44.noarch	python-python-multipart-0.0.37-1.fc44.src.rpm	Apache-2.0
 python3-referencing-0:0.36.2-6.fc44.noarch	python-referencing-0.36.2-6.fc44.src.rpm	MIT
 python3-rpds-py-0:0.29.0-6.fc44.x86_64	python-rpds-py-0.29.0-6.fc44.src.rpm	MIT AND (MIT OR Apache-2.0)
 python3-sse-starlette-0:3.2.0-1.fc44.noarch	python-sse-starlette-3.2.0-1.fc44.src.rpm	BSD-3-Clause

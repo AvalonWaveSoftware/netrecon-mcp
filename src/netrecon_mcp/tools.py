@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
 import re
@@ -24,6 +25,7 @@ from .targets import (
     TargetResolutionError,
     TargetValidationError,
     check_ip_allowed,
+    check_ip_public_referral,
     resolve_and_pin_target,
     validate_cidr_target,
     validate_hostname,
@@ -41,8 +43,9 @@ TOOL_LIMITS: dict[str, tuple[float, int, int]] = {
     "tracepath": (30.0, 32768, 8192),
 }
 
-_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="netrecon-dns")
-_DNS_SLOTS = threading.BoundedSemaphore(4)
+_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="netrecon-dns")
+_DNS_SLOTS = threading.BoundedSemaphore(8)
+_PASTA_RESOLVER = ipaddress.IPv4Address("169.254.1.1")
 _RESOLV_CONF_PATH = "/etc/resolv.conf"
 _MAX_RESOLV_CONF_BYTES = 16384
 _WHOIS_MAX_HOPS = 2
@@ -76,11 +79,22 @@ _WHOIS_REFERRAL_RE = re.compile(
 )
 
 
+def configure_dns_pool(size: int) -> None:
+    if type(size) is not int or not 8 <= size <= 32:
+        raise ValueError("Invalid DNS pool size")
+    global _DNS_EXECUTOR, _DNS_SLOTS
+    _DNS_EXECUTOR.shutdown(wait=False)
+    _DNS_EXECUTOR = ThreadPoolExecutor(max_workers=size, thread_name_prefix="netrecon-dns")
+    _DNS_SLOTS = threading.BoundedSemaphore(size)
+
+
 async def _resolve_with_timeout(
     target: str,
     allowed_cidrs: Any,
     resolver: Any,
     timeout_s: float,
+    *,
+    extra_policy: Any = None,
 ) -> PinnedTarget:
     try:
         ip = validate_ip_literal(target)
@@ -88,15 +102,20 @@ async def _resolve_with_timeout(
         validate_hostname(target)
     else:
         check_ip_allowed(ip, allowed_cidrs)
+        if extra_policy is not None:
+            extra_policy(ip)
         return resolve_and_pin_target(target, allowed_cidrs, resolver)
-    if not _DNS_SLOTS.acquire(blocking=False):
+    slots = _DNS_SLOTS
+    if not slots.acquire(blocking=False):
         raise BusyError("DNS busy")
     try:
-        future = _DNS_EXECUTOR.submit(resolve_and_pin_target, target, allowed_cidrs, resolver)
+        future = _DNS_EXECUTOR.submit(
+            resolve_and_pin_target, target, allowed_cidrs, resolver, extra_policy=extra_policy
+        )
     except BaseException:
-        _DNS_SLOTS.release()
+        slots.release()
         raise
-    future.add_done_callback(lambda _: _DNS_SLOTS.release())
+    future.add_done_callback(lambda _: slots.release())
     try:
         return await asyncio.wait_for(asyncio.wrap_future(future), timeout=min(2.0, timeout_s))
     except TimeoutError as exc:
@@ -172,7 +191,8 @@ def resolve_dig_server(
         except TargetValidationError as exc:
             raise TargetDeniedError("Invalid DNS resolver entry") from exc
         # Validate EVERY configured nameserver against fixed self-protection and allowed_cidrs.
-        check_ip_allowed(ip, allowed_cidrs)
+        if ip != _PASTA_RESOLVER:
+            check_ip_allowed(ip, allowed_cidrs)
         validated_ips.append(str(ip))
 
     return validated_ips[0]
@@ -196,29 +216,53 @@ def extract_whois_referral(stdout: str) -> str | None:
         if not raw_ref:
             continue
         lower_ref = raw_ref.lower()
+        if lower_ref in {"n/a", "na", "none", "null", "unknown", "not", "undefined",
+                         "-", "--", "none."}:
+            return None
         if lower_ref.startswith(("http://", "https://")):
             continue
         if lower_ref.startswith("rwhois://"):
             raise TargetDeniedError("Unsupported WHOIS referral scheme")
-        if lower_ref.startswith("whois://"):
+        explicit_scheme = lower_ref.startswith("whois://")
+        if explicit_scheme:
             raw_ref = raw_ref[8:]
         if not raw_ref:
             raise TargetDeniedError("Invalid WHOIS referral")
+        explicit_syntax = False
         if raw_ref.startswith("["):
+            explicit_syntax = True
             end = raw_ref.find("]")
             if end < 0:
                 raise TargetDeniedError("Invalid WHOIS referral")
             host_part = raw_ref[1:end]
-            rest = raw_ref[end + 1 :]
+            rest = raw_ref[end + 1:]
             if rest and rest != ":43":
                 raise TargetDeniedError("Invalid WHOIS referral port")
-            return host_part
-        if raw_ref.count(":") == 1:
+            try:
+                ip = validate_ip_literal(host_part)
+                if not isinstance(ip, ipaddress.IPv6Address):
+                    raise TargetValidationError("Invalid referral")
+            except TargetValidationError as exc:
+                raise TargetDeniedError("Invalid WHOIS referral") from exc
+        elif "[" in raw_ref or "]" in raw_ref:
+            raise TargetDeniedError("Invalid WHOIS referral")
+        elif raw_ref.count(":") == 1:
+            explicit_syntax = True
             host_part, port_part = raw_ref.split(":", 1)
             if port_part != "43":
                 raise TargetDeniedError("Invalid WHOIS referral port")
-            return host_part
-        return raw_ref
+        else:
+            host_part = raw_ref
+        try:
+            validate_ip_literal(host_part)
+        except TargetValidationError:
+            try:
+                validate_hostname(host_part, require_domain=True)
+            except TargetValidationError as exc:
+                if explicit_scheme or explicit_syntax or ":" in host_part:
+                    raise TargetDeniedError("Invalid WHOIS referral") from exc
+                return None
+        return host_part
     return None
 
 
@@ -226,22 +270,28 @@ def build_ping_argv(address: str) -> list[str]:
     return ["/usr/bin/ping", "-n", "-c", "4", "-W", "2", "--", address]
 
 
-def build_nmap_argv(address: str, ports: Sequence[int]) -> list[str]:
+def build_nmap_argv(
+    address: str,
+    ports: Sequence[int] | None = None,
+    *,
+    scan_type: str = "connect",
+    service_detection: bool = False,
+    os_detection: bool = False,
+    timing: str = "T3",
+    reason: bool = False,
+    skip_discovery: bool = True,
+    top_ports: int | None = None,
+) -> list[str]:
     v6 = ["-6"] if ":" in address else []
+    scan_flag = {"connect": "-sT", "syn": "-sS", "udp": "-sU", "ping": "-sn"}[scan_type]
+    port_args = (["-p", ",".join(str(p) for p in sorted(ports))] if ports is not None
+                 else ["--top-ports", str(top_ports)] if top_ports is not None else [])
     return [
-        "/usr/bin/nmap",
-        *v6,
-        "-n",
-        "-Pn",
-        "-sT",
-        "--max-retries",
-        "1",
-        "--host-timeout",
-        "25s",
-        "-p",
-        ",".join(str(p) for p in sorted(ports)),
-        "--",
-        address,
+        "/usr/bin/nmap", *v6, *(["--privileged"] if scan_type in ("syn", "udp") or os_detection else []), "-n", *(["-Pn"] if skip_discovery and scan_type != "ping" else []),
+        scan_flag, *(["-sV", "--datadir", "/etc/netrecon/nmap-empty"] if service_detection else []),
+        *(["-O", "--osscan-limit"] if os_detection else []),
+        *([f"-{timing}"] if timing != "T3" else []), *(["--reason"] if reason else []),
+        "--max-retries", "1", "--host-timeout", "25s", *port_args, "--", address,
     ]
 
 
@@ -444,11 +494,12 @@ async def _execute_whois_tool(
 
         try:
             pinned = await _resolve_with_timeout(
-                current_host, (), resolver, remaining
+                current_host, (), resolver, remaining,
+                extra_policy=check_ip_public_referral if hop > 0 else None,
             )
-        except TargetValidationError as exc:
-            if hop > 0:
-                raise TargetDeniedError("Invalid WHOIS referral target") from exc
+        except (TargetValidationError, TargetResolutionError):
+            if hop > 0 and command is not None:
+                break
             raise
 
         pinned_ip = pinned.pinned_ip
@@ -544,15 +595,22 @@ async def _execute_command_tool(
             )
             target_arg = pinned.pinned_ip
         audit_info["resolved_ip"] = target_arg
-        argv = build_nmap_argv(target_arg, args["ports"])
+        argv = build_nmap_argv(
+            target_arg, args.get("ports"), **{
+                key: args[key] for key in ("scan_type", "service_detection", "os_detection",
+                                            "timing", "reason", "skip_discovery", "top_ports")
+                if key in args
+            }
+        )
     elif tool_name == "dig_lookup":
         query_name = validate_hostname(args["name"], allow_underscores=True)
-        if dig_server is not None:
-            candidate = dig_server.removeprefix("@")
+        explicit_server = dig_server if dig_server is not None else args.get("server")
+        if explicit_server is not None:
+            candidate = explicit_server.removeprefix("@") if dig_server is not None else explicit_server
             if not candidate:
                 raise TargetValidationError("Invalid DNS server")
             pinned_ns = await _resolve_with_timeout(
-                candidate, (), resolver, timeout_s
+                candidate, config.allowed_cidrs, resolver, timeout_s
             )
             pinned_server_ip = pinned_ns.pinned_ip
         else:
@@ -592,10 +650,17 @@ async def _execute_command_tool(
         result["error"] = {
             "code": "CAPABILITY_UNAVAILABLE",
             "message": (
-                "ICMP ping failed due to missing socket permissions (--cap-drop=ALL); "
-                "run under the Network=host profile with --cap-drop=ALL and host "
-                "net.ipv4.ping_group_range to enable unprivileged ICMP ping."
+                "ICMP ping failed due to missing socket permissions; run the container with "
+                "--cap-drop=ALL --cap-add=NET_RAW (bridge networking) to enable ICMP ping."
             ),
+        }
+    elif tool_name == "nmap_scan" and any(
+        x in (command.stdout + command.stderr).lower()
+        for x in ("requires root privileges", "operation not permitted", "cap_net_raw")
+    ):
+        result["error"] = {
+            "code": "CAPABILITY_UNAVAILABLE",
+            "message": "Nmap requires additional privileges; run with --cap-add=NET_RAW.",
         }
     else:
         result["error"] = {"code": "TOOL_FAILED", "message": "Command failed"}

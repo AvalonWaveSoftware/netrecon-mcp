@@ -1032,7 +1032,6 @@ def test_http_check_follows_3xx_relative_and_scheme_relative_redirects(status_co
         (f"http://{TEST_SERVER_IP}:8080/nonstandard", "TOOL_FAILED"),
         ("file:///etc/passwd", "TOOL_FAILED"),
         ("ftp://example.com/file", "TOOL_FAILED"),
-        (f"http://{TEST_SERVER_IP}/path#fragment", "TOOL_FAILED"),
         (f"http://{TEST_SERVER_IP}/bad\\path", "TOOL_FAILED"),
         (f"http://{TEST_SERVER_IP}/has space", "TOOL_FAILED"),
     ],
@@ -1589,7 +1588,7 @@ def test_mcp_server_list_tools_and_execute_tool_http_check_integration(
 
         monkeypatch.setattr(tools_mod, "run_http_check", patched_run)
 
-        limiter = ConcurrencyLimiter()
+        limiter = ConcurrencyLimiter(max_total=2, max_per_tool=1)
         ok_res = asyncio.run(
             execute_tool(
                 "http_check",
@@ -1664,10 +1663,17 @@ def test_nr_k_m6_stalled_connect_cancels_promptly(monkeypatch: pytest.MonkeyPatc
             self.closed = True
     stalled = StalledSocket()
     monkeypatch.setattr(http_check.socket, "socket", lambda *args: stalled)
-    def poll(read: Any, write: Any, error: Any, timeout: float) -> tuple[list, list, list]:
-        time.sleep(timeout)
-        return [], [], []
-    monkeypatch.setattr(http_check.select, "select", poll)
+    class StalledSelector:
+        def __enter__(self) -> Any:
+            return self
+        def __exit__(self, *args: object) -> None:
+            pass
+        def register(self, *args: Any) -> None:
+            pass
+        def select(self, timeout: float) -> list[Any]:
+            time.sleep(timeout)
+            return []
+    monkeypatch.setattr(http_check.selectors, "DefaultSelector", StalledSelector)
     timer = threading.Timer(0.1, cancelled.set)
     timer.start()
     start = time.monotonic()
@@ -1680,3 +1686,47 @@ def test_nr_k_m6_stalled_connect_cancels_promptly(monkeypatch: pytest.MonkeyPatc
     finally:
         timer.cancel()
         timer.join()
+
+
+def test_redirect_fragment_stripped_and_input_fragment_denied() -> None:
+    def router(conn: socket.socket, req: RecordedRequest, _idx: int) -> None:
+        if req.target == "/start":
+            conn.sendall(f"HTTP/1.1 302 Found\r\nLocation: http://{TEST_SERVER_IP}/next#section\r\n\r\n".encode())
+        else:
+            conn.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+
+    with _LocalTestServer(router) as srv:
+        result = run_http_check(f"http://{TEST_SERVER_IP}/start", "GET", max_redirects=1,
+                                allowed_cidrs=TEST_SERVER_ALLOWED, _port_override=srv.port)
+        assert result["ok"] is True
+        assert result["data"]["status_code"] == 200
+        assert result["data"]["final_url"] == f"http://{TEST_SERVER_IP}/next"
+        assert [r.target for r in srv.requests] == ["/start", "/next"]
+    denied = run_http_check(f"http://{TEST_SERVER_IP}/start#section", "GET", allowed_cidrs=TEST_SERVER_ALLOWED)
+    assert denied["error"]["code"] == "TARGET_DENIED"
+
+
+def test_tls_details_special_sans_and_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID, ObjectIdentifier
+
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "example.com")])
+    sans = x509.SubjectAlternativeName([
+        x509.OtherName(ObjectIdentifier("1.2.3.4"), b"\x0c\x03abc"),
+        x509.DirectoryName(name),
+    ])
+    cert = types.SimpleNamespace(
+        subject=name, issuer=name,
+        extensions=types.SimpleNamespace(get_extension_for_class=lambda _cls: types.SimpleNamespace(value=sans)),
+        not_valid_before_utc=datetime.now(UTC), not_valid_after_utc=datetime.now(UTC),
+    )
+    monkeypatch.setattr(x509, "load_der_x509_certificate", lambda _der: cert)
+    sock = types.SimpleNamespace(getpeercert=lambda **_kw: b"cert", version=lambda: "TLSv1.3", cipher=lambda: ("cipher",))
+    result = http_check._tls_details(sock, "verified_connection", time.monotonic() + 5)
+    assert result["sans"] == ["1.2.3.4:0c03616263", "CN=example.com"]
+    for der in (b"x" * 65537, b"bad"):
+        sock.getpeercert = lambda der=der, **_kw: der
+        monkeypatch.setattr(x509, "load_der_x509_certificate", lambda _der: (_ for _ in ()).throw(ValueError()))
+        result = http_check._tls_details(sock, "verified_connection", time.monotonic() + 5)
+        assert result["details_source"] == "unavailable"
+        assert result["verification"] == "verified"

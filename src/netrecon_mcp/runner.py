@@ -33,7 +33,7 @@ class CommandResult:
 
 
 class ConcurrencyLimiter:
-    def __init__(self, max_total: int = 2, max_per_tool: int = 1):
+    def __init__(self, max_total: int = 8, max_per_tool: int = 4):
         if max_total < 1 or max_per_tool < 1:
             raise ValueError("Invalid concurrency limit")
         self.max_total = max_total

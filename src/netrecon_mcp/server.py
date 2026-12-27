@@ -11,6 +11,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent, Tool
 
 from .config import Config, ConfigError
+from .http_check import configure_dns_pool as configure_http_dns_pool
 from .http_security import (
     HttpSecurityMiddleware,
     get_request_context,
@@ -21,23 +22,24 @@ from .oauth import AuthPrincipal, OAuthValidator
 from .runner import ConcurrencyLimiter
 from .sanitize import log_event
 from .schemas import HTTP_CHECK_OUTPUT_SCHEMA, TOOL_INPUT_SCHEMAS, TOOL_NAMES, TOOL_OUTPUT_SCHEMA
+from .tools import configure_dns_pool as configure_tools_dns_pool
 from .tools import execute_tool
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
     "ping": (
-        "Check host reachability with 4 ICMP echo requests to a single validated IP address or "
-        "hostname (resolved once and IP-pinned, numeric output, 12s timeout). Blocked against "
-        "self-protected addresses; requires unprivileged ICMP socket support."
+        'Check host reachability with 4 ICMP echo requests to a single validated IP or hostname '
+        '(resolved once and IP-pinned, numeric output, 12s timeout). Blocked against self-protected '
+        'addresses; requires NET_RAW capability in bridge networking.'
     ),
     "nmap_scan": (
-        "Run an unprivileged TCP connect port scan (-sT -Pn -n) against a single validated IP, "
-        "hostname, or CIDR target for 1 to 20 unique ports (1-65535), with no scripts, OS "
-        "detection, or file I/O (30s timeout). Blocked against self-protected addresses."
+        'Run structured nmap scans (connect, syn, udp, or ping) against a validated IP, hostname, '
+        'or bounded CIDR (/24 IPv4, /120 IPv6) with 1-20 ports or top_ports 1-100, optional '
+        '-sV/-O/timing/reason, no NSE scripts or file I/O (30s timeout).'
     ),
     "dig_lookup": (
-        "Query DNS records for a validated ASCII domain name (including underscore labels) using "
-        "an allowlisted record type (A, AAAA, CNAME, MX, NS, PTR, SOA, TXT, CAA, SRV). Zone "
-        "transfers (AXFR/IXFR) are disallowed; 8s timeout."
+        'Query DNS records for a validated ASCII domain name (including underscore labels) using an '
+        'allowlisted record type and optional validated/pinned server IP or hostname. Zone '
+        'transfers (AXFR/IXFR) are disallowed; 8s timeout.'
     ),
     "whois_lookup": (
         "Query domain registration WHOIS data for a validated domain name (at least two labels, "
@@ -50,16 +52,20 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "timeout. Blocked against self-protected addresses."
     ),
     "http_check": (
-        "Send an HTTP or HTTPS GET or HEAD request to a validated URL and return status, headers, "
-        "final URL, elapsed time, redirect count, and TLS info. Supports 0 to 3 redirects and "
-        "1s to 20s timeout; pins resolved IPs and blocks self-protected addresses."
+        'Send an HTTP or HTTPS GET or HEAD request (ports 80 and 443 only) to a validated URL and '
+        'return status, headers, final URL, elapsed time, redirect count, and TLS info. Supports '
+        '0-3 redirects and 1-20s timeout; IP-pinned, self-protected targets blocked.'
     ),
 }
 
 
 def create_server(config: Config) -> Server:
     server = Server("netrecon-mcp")
-    limiter = ConcurrencyLimiter()
+    configure_tools_dns_pool(config.dns_pool_size)
+    configure_http_dns_pool(config.dns_pool_size)
+    limiter = ConcurrencyLimiter(
+        max_total=config.max_concurrent_tools, max_per_tool=config.max_per_tool
+    )
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
@@ -174,7 +180,12 @@ def create_http_app(
                 reset_request_context(ctx_tokens)
 
     return HttpSecurityMiddleware(
-        app, config, oauth_validator=oauth_validator
+        app, config, oauth_validator=oauth_validator,
+        max_concurrent_requests=config.max_concurrent_requests,
+        global_rate_per_min=config.global_rate_per_min,
+        identity_rate_per_min=config.identity_rate_per_min,
+        discovery_rate_per_min=config.discovery_rate_per_min,
+        failed_auth_per_min=config.failed_auth_per_min,
     )
 
 
@@ -192,7 +203,7 @@ def run_http(
         date_header=False,
         proxy_headers=False,
         access_log=False,
-        limit_concurrency=16,
+        limit_concurrency=config.uvicorn_limit_concurrency,
         http="h11",
         ws="none",
         h11_max_incomplete_event_size=16384,

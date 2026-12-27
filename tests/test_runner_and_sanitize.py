@@ -326,3 +326,12 @@ def test_is_pid_alive_returns_false_when_process_exits_in_race(
 
     assert _is_pid_alive(999999) is False
     assert kill_calls == 2
+
+
+@pytest.mark.parametrize("osc", [b"\x1b]", "\x9d".encode()])
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_unterminated_osc_preserves_following_lines(osc: bytes, newline: bytes) -> None:
+    raw = b"before " + osc + b"untrusted title" + newline + b"next line\nlast line"
+    cleaned, truncated = sanitize_output(raw, max_bytes=1024)
+    assert cleaned == "before \nnext line\nlast line"
+    assert truncated is False

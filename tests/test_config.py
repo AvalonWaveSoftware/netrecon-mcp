@@ -319,3 +319,48 @@ def test_qa_k_m3_nr_k_m9_mcp_allowed_hosts_configurable_via_env() -> None:
         load_config(make_oauth_env(allowed_hosts=""))
     with pytest.raises(ConfigError):
         load_config(make_oauth_env(allowed_hosts="MCP.Corp.Example,mcp.corp.example"))
+
+
+_LIMIT_CASES = [
+    ("MCP_MAX_CONCURRENT_TOOLS", "max_concurrent_tools", 8, 32),
+    ("MCP_MAX_PER_TOOL", "max_per_tool", 4, 16),
+    ("MCP_MAX_CONCURRENT_REQUESTS", "max_concurrent_requests", 32, 128),
+    ("MCP_GLOBAL_RATE_PER_MIN", "global_rate_per_min", 300, 1200),
+    ("MCP_IDENTITY_RATE_PER_MIN", "identity_rate_per_min", 30, 300),
+    ("MCP_DISCOVERY_RATE_PER_MIN", "discovery_rate_per_min", 60, 600),
+    ("MCP_FAILED_AUTH_PER_MIN", "failed_auth_per_min", 20, 120),
+]
+
+
+@pytest.mark.parametrize("name,attribute,default,maximum", _LIMIT_CASES)
+def test_limit_defaults_and_bounds(name: str, attribute: str, default: int, maximum: int) -> None:
+    assert getattr(load_config({}), attribute) == default
+    for value in (1, maximum):
+        env = {"MCP_MAX_CONCURRENT_TOOLS": "32", "MCP_MAX_PER_TOOL": "1",
+               "MCP_GLOBAL_RATE_PER_MIN": "1200", "MCP_IDENTITY_RATE_PER_MIN": "1"}
+        env[name] = str(value)
+        assert getattr(load_config(env), attribute) == value
+
+
+@pytest.mark.parametrize("name,attribute,default,maximum", _LIMIT_CASES)
+def test_limit_invalid_values(name: str, attribute: str, default: int, maximum: int) -> None:
+    for value in ("", "abc", "1.5", "0", str(maximum + 1)):
+        with pytest.raises(ConfigError):
+            load_config({name: value})
+
+
+@pytest.mark.parametrize("env", [
+    {"MCP_MAX_CONCURRENT_TOOLS": "3", "MCP_MAX_PER_TOOL": "4"},
+    {"MCP_GLOBAL_RATE_PER_MIN": "29", "MCP_IDENTITY_RATE_PER_MIN": "30"},
+])
+def test_limit_cross_constraints(env: dict[str, str]) -> None:
+    with pytest.raises(ConfigError):
+        load_config(env)
+
+
+@pytest.mark.parametrize("tools,requests,dns,uvicorn", [(1, 1, 8, 64), (16, 40, 16, 80), (32, 128, 32, 256)])
+def test_computed_resource_limits(tools: int, requests: int, dns: int, uvicorn: int) -> None:
+    cfg = load_config({"MCP_MAX_CONCURRENT_TOOLS": str(tools), "MCP_MAX_PER_TOOL": "1",
+                       "MCP_MAX_CONCURRENT_REQUESTS": str(requests)})
+    assert cfg.dns_pool_size == dns
+    assert cfg.uvicorn_limit_concurrency == uvicorn

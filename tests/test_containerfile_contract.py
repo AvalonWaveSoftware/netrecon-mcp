@@ -85,7 +85,7 @@ def test_oci_labels_present() -> None:
     )
     for label_key in (
         'org.opencontainers.image.title="netrecon-mcp"',
-        'org.opencontainers.image.version="0.1.0-rc.1"',
+        'org.opencontainers.image.version="0.2.0"',
         f'org.opencontainers.image.description="{expected_description}"',
         f'com.avalonwavesoftware.notice.distribution="{EXPECTED_DISTRIBUTION_NOTICE_SHORT}"',
         'org.opencontainers.image.url="https://github.com/AvalonWaveSoftware/netrecon-mcp"',

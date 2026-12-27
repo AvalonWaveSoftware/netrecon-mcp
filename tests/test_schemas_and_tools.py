@@ -1043,3 +1043,58 @@ def test_tool_names_input_schemas_and_descriptions_pinned_to_a3_base() -> None:
             assert forbidden not in desc_lower, (
                 f"Tool {tool.name!r} description contains forbidden term {forbidden!r}"
             )
+
+
+def test_dig_pasta_default_and_explicit_denial(tmp_path: Any) -> None:
+    from netrecon_mcp.tools import resolve_dig_server
+
+    resolv = tmp_path / "resolv.conf"
+    resolv.write_text("nameserver 169.254.1.1\n")
+    cfg = load_config({"MCP_ALLOWED_CIDRS": "1.1.1.0/24"})
+    assert resolve_dig_server(allowed_cidrs=cfg.allowed_cidrs, resolv_conf_path=str(resolv)) == "169.254.1.1"
+    calls: list[list[str]] = []
+
+    async def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        calls.append(argv)
+        return CommandResult(exit_code=0, stdout="answer", stderr="", truncated=False)
+
+    def run(args: dict[str, Any]) -> dict[str, Any]:
+        return asyncio.run(execute_tool("dig_lookup", args, cfg, ConcurrencyLimiter(),
+                                        runner=runner, resolv_conf_path=str(resolv)))
+
+    assert run({"name": "example.com", "type": "A"})["ok"] is True
+    assert "@169.254.1.1" in calls[0]
+    denied = run({"name": "example.com", "type": "A", "server": "169.254.1.1"})
+    assert denied["error"]["code"] == "TARGET_DENIED"
+
+
+@pytest.mark.parametrize("cidrs", ["", "1.1.1.0/24"])
+def test_dig_public_server_is_pinned(cidrs: str) -> None:
+    cfg = load_config({"MCP_ALLOWED_CIDRS": cidrs})
+    calls: list[list[str]] = []
+
+    async def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        calls.append(argv)
+        return CommandResult(exit_code=0, stdout="answer", stderr="", truncated=False)
+
+    result = asyncio.run(execute_tool(
+        "dig_lookup", {"name": "example.com", "type": "A", "server": "dns.public.example"},
+        cfg, ConcurrencyLimiter(), runner=runner, resolver=lambda _host: ["1.1.1.1"],
+    ))
+    assert result["ok"] is True
+    assert "@1.1.1.1" in calls[0]
+
+
+@pytest.mark.parametrize(("options", "flags", "ports"), [
+    ({}, ["-n", "-Pn", "-sT"], ["-p", "80,443"]),
+    ({"scan_type": "syn"}, ["--privileged", "-n", "-Pn", "-sS"], ["-p", "80,443"]),
+    ({"scan_type": "udp"}, ["--privileged", "-n", "-Pn", "-sU"], ["-p", "80,443"]),
+    ({"service_detection": True}, ["-n", "-Pn", "-sT", "-sV", "--datadir", "/etc/netrecon/nmap-empty"], ["-p", "80,443"]),
+    ({"scan_type": "ping"}, ["-n", "-sn"], []),
+    ({"os_detection": True}, ["--privileged", "-n", "-Pn", "-sT", "-O", "--osscan-limit"], ["-p", "80,443"]),
+])
+def test_nmap_exact_modes(options: dict[str, Any], flags: list[str], ports: list[str]) -> None:
+    address = "93.184.216.34"
+    assert build_nmap_argv(address, [80, 443] if ports else None, **options) == [
+        "/usr/bin/nmap", *flags, "--max-retries", "1", "--host-timeout", "25s", *ports, "--", address,
+    ]

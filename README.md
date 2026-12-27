@@ -323,7 +323,7 @@ grep -nE '<TENANT_ID>|<APP_ID>|<PROXY_CIDR>|<RELEASE_DIGEST>|<YOUR_SSH_PUBLIC_KE
 
 It must return zero matches (exit status 1). Remaining placeholders can make startup fail closed, cause a rejected image pull, or leave you without SSH access.
 
-At compile time, `deploy/fcos/netrecon-mcp.bu` embeds `deploy/cosign.pub`, `deploy/fcos/policy.json`, and `deploy/fcos/registries.d/netrecon-mcp.yaml` directly into the Ignition config so that rootful Podman enforces signed-only pulls (`default: reject` with `sigstoreSigned` for `ghcr.io/avalonwavesoftware/netrecon-mcp`) from first boot. Butane installs `deploy/cosign.pub` to `/etc/pki/containers/netrecon-mcp-cosign.pub`, `deploy/fcos/policy.json` to `/etc/containers/policy.json`, and `deploy/fcos/registries.d/netrecon-mcp.yaml` to `/etc/containers/registries.d/netrecon-mcp.yaml`. The env file `/etc/netrecon-mcp/env` is written with mode `0600`.
+At compile time, `deploy/fcos/netrecon-mcp.bu` embeds `deploy/cosign.pub`, `deploy/fcos/policy.json`, and `deploy/fcos/registries.d/netrecon-mcp.yaml` directly into the Ignition config so that rootful Podman enforces signed-only pulls (`default: reject` with `sigstoreSigned` for `ghcr.io/avalonwavesoftware/netrecon-mcp`) from first boot. Butane installs `deploy/cosign.pub` to `/etc/pki/containers/netrecon-mcp-cosign.pub`, `deploy/fcos/policy.json` to `/etc/containers/policy.json`, and `deploy/fcos/registries.d/netrecon-mcp.yaml` to `/etc/containers/registries.d/netrecon-mcp.yaml`. The env file `/etc/netrecon-mcp/env` is written with mode `0600`. Entra tenant and audience IDs, allowed CIDRs, and trusted proxy IPs are sensitive or deployment-private; the file carries no shared bearer secrets or client secrets. Inline Ignition env files land in platform user-data (for example, cloud instance metadata), so use a private provisioning channel or inject `/etc/netrecon-mcp/env` post-boot on cloud hosts.
 
 **Signed-only policy files installed by Ignition:**
 
@@ -381,7 +381,7 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 EnvironmentFile=/etc/sibling-mcp/env
-ExecStart=/usr/bin/podman run --rm --name sibling-mcp --env-file /etc/sibling-mcp/env -p 127.0.0.1:8081:8080 <SIBLING_REGISTRY>/<SIBLING_REPOSITORY>@sha256:<SIBLING_DIGEST>
+ExecStart=/usr/bin/podman run --rm --name sibling-mcp --read-only --read-only-tmpfs=false --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m --cap-drop=ALL --security-opt=no-new-privileges:true --user 10001:10001 --memory=512m --memory-swap=512m --pids-limit=256 --cpus=2 --env-file /etc/sibling-mcp/env -p 127.0.0.1:8081:8080 <SIBLING_REGISTRY>/<SIBLING_REPOSITORY>@sha256:<SIBLING_DIGEST>
 ExecStop=/usr/bin/podman stop sibling-mcp
 Restart=on-failure
 [Install]
@@ -447,7 +447,7 @@ After provisioning, connect with the private key corresponding to the SSH public
 ```bash
 ssh core@<FCOS_HOST>
 # On the provisioning workstation, once provisioning has consumed the file:
-rm -f netrecon-mcp.ign
+shred -u netrecon-mcp.ign
 ```
 
 For example, configure a same-host Caddy HTTPS proxy with DNS pointing at the host and ports 80 and 443 reachable for certificate issuance:
@@ -476,6 +476,8 @@ To rotate OAuth or environment values, update the `.bu`, recompile the `.ign`, a
 sudo rpm-ostree rollback && sudo systemctl reboot
 ```
 
+`netrecon-mcp.service` is enabled under `multi-user.target` and automatically restarts and returns after a Zincati OS update reboot or a `sudo rpm-ostree rollback` reboot.
+
 For a container rollback, set `<RELEASE_DIGEST>` in the `.bu` to the previously verified digest, recompile the Ignition file, and reprovision a fresh node.
 
 #### 5. Post-Deploy Verification on Fedora CoreOS
@@ -488,6 +490,9 @@ systemctl status netrecon-mcp
 journalctl -u netrecon-mcp --no-pager -n 50
 sudo podman ps --filter name=netrecon-mcp
 sudo podman logs netrecon-mcp
+# After a request through the proxy, confirm real per-client IPs appear as "client_ip"
+# in structured JSON audit logs, verifying MCP_TRUSTED_PROXIES and X-Forwarded-For end to end.
+sudo journalctl -u netrecon-mcp.service -n 20
 
 # 2. Verify RFC 9728 OAuth protected-resource metadata endpoints (expect HTTP 200)
 curl -i -H "Host: mcp.example.com" \

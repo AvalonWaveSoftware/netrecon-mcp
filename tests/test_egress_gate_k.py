@@ -639,8 +639,8 @@ def test_whois_lookup_follows_safe_referral_and_enforces_hop_cap() -> None:
 
     dns_map = {
         "whois.verisign-grs.com": ["192.0.32.59"],
-        "whois.registrar.example": ["198.51.100.43"],
-        "whois.third-hop.example": ["203.0.113.43"],
+        "whois.registrar.example": ["93.184.216.43"],
+        "whois.third-hop.example": ["9.9.9.43"],
     }
 
     async def capture_runner(argv: list[str], **kwargs: Any) -> CommandResult:
@@ -678,7 +678,7 @@ def test_whois_lookup_follows_safe_referral_and_enforces_hop_cap() -> None:
     # Exactly 2 hops executed; hop 3 is never chased due to _WHOIS_MAX_HOPS == 2
     assert len(captured_argvs) == 2
     assert captured_argvs[0][captured_argvs[0].index("-h") + 1] == "192.0.32.59"
-    assert captured_argvs[1][captured_argvs[1].index("-h") + 1] == "198.51.100.43"
+    assert captured_argvs[1][captured_argvs[1].index("-h") + 1] == "93.184.216.43"
     assert "whois.verisign-grs.com" not in captured_argvs[0]
     assert "whois.registrar.example" not in captured_argvs[1]
 
@@ -1136,7 +1136,7 @@ def test_nr_k_m6_dns_saturation_and_http_cancellation() -> None:
     from netrecon_mcp.runner import BusyError
 
     release = threading.Event()
-    started = threading.Barrier(5)
+    started = threading.Barrier(9)
     def blocked(_host: str) -> list[str]:
         started.wait(timeout=5)
         release.wait(timeout=10)
@@ -1144,7 +1144,7 @@ def test_nr_k_m6_dns_saturation_and_http_cancellation() -> None:
 
     async def exercise() -> None:
         tasks = [asyncio.create_task(tools._resolve_with_timeout(
-            f"host{i}.example.test", (), blocked, 10)) for i in range(4)]
+            f"host{i}.example.test", (), blocked, 10)) for i in range(8)]
         try:
             await asyncio.to_thread(started.wait, 5)
             before = time.monotonic()
@@ -1243,20 +1243,23 @@ def test_qa_k_m6_allowed_cidrs_do_not_restrict_dns_or_whois_servers(tmp_path: Pa
         return CommandResult(exit_code=0, stdout=referral, stderr="", truncated=False)
     async def exercise() -> None:
         limiter = ConcurrencyLimiter()
-        for extra in ({"resolv_conf_path": str(conf)}, {"dig_server": "dns.example.test"}):
-            result = await execute_tool("dig_lookup", {"name": "example.com", "type": "A"},
-                                        cfg, limiter, runner=runner,
+        result = await execute_tool("dig_lookup", {"name": "example.com", "type": "A"},
+                                    cfg, limiter, runner=runner, resolv_conf_path=str(conf))
+        assert result["ok"]
+        for args, extra in (({"name": "example.com", "type": "A"}, {"dig_server": "dns.example.test"}),
+                            ({"name": "example.com", "type": "A", "server": "9.9.9.9"}, {})):
+            result = await execute_tool("dig_lookup", args, cfg, limiter, runner=runner,
                                         resolver=lambda _: ["9.9.9.9"], **extra)
-            assert result["ok"]
+            assert result["error"]["code"] == "TARGET_DENIED"
         result = await execute_tool("whois_lookup", {"domain": "example.com"}, cfg, limiter,
                                     runner=runner, resolver=lambda _: ["9.9.9.9"])
         assert result["ok"]
         result = await execute_tool("ping", {"target": "192.0.2.1"}, cfg, limiter, runner=runner)
         assert result["error"]["code"] == "TARGET_DENIED"
     asyncio.run(exercise())
-    assert len(calls) == 4
-    assert "@1.1.1.1" in calls[0] and "@9.9.9.9" in calls[1]
-    assert all("-h" in argv and "9.9.9.9" in argv for argv in calls[2:])
+    assert len(calls) == 3
+    assert "@1.1.1.1" in calls[0]
+    assert all("-h" in argv and "9.9.9.9" in argv for argv in calls[1:])
 
 
 def test_nr_k_l2_whois_explicit_no_recursion() -> None:

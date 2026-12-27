@@ -1032,7 +1032,6 @@ def test_http_check_follows_3xx_relative_and_scheme_relative_redirects(status_co
         (f"http://{TEST_SERVER_IP}:8080/nonstandard", "TOOL_FAILED"),
         ("file:///etc/passwd", "TOOL_FAILED"),
         ("ftp://example.com/file", "TOOL_FAILED"),
-        (f"http://{TEST_SERVER_IP}/path#fragment", "TOOL_FAILED"),
         (f"http://{TEST_SERVER_IP}/bad\\path", "TOOL_FAILED"),
         (f"http://{TEST_SERVER_IP}/has space", "TOOL_FAILED"),
     ],
@@ -1589,7 +1588,7 @@ def test_mcp_server_list_tools_and_execute_tool_http_check_integration(
 
         monkeypatch.setattr(tools_mod, "run_http_check", patched_run)
 
-        limiter = ConcurrencyLimiter()
+        limiter = ConcurrencyLimiter(max_total=2, max_per_tool=1)
         ok_res = asyncio.run(
             execute_tool(
                 "http_check",
@@ -1664,10 +1663,17 @@ def test_nr_k_m6_stalled_connect_cancels_promptly(monkeypatch: pytest.MonkeyPatc
             self.closed = True
     stalled = StalledSocket()
     monkeypatch.setattr(http_check.socket, "socket", lambda *args: stalled)
-    def poll(read: Any, write: Any, error: Any, timeout: float) -> tuple[list, list, list]:
-        time.sleep(timeout)
-        return [], [], []
-    monkeypatch.setattr(http_check.select, "select", poll)
+    class StalledSelector:
+        def __enter__(self) -> Any:
+            return self
+        def __exit__(self, *args: object) -> None:
+            pass
+        def register(self, *args: Any) -> None:
+            pass
+        def select(self, timeout: float) -> list[Any]:
+            time.sleep(timeout)
+            return []
+    monkeypatch.setattr(http_check.selectors, "DefaultSelector", StalledSelector)
     timer = threading.Timer(0.1, cancelled.set)
     timer.start()
     start = time.monotonic()

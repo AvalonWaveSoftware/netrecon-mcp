@@ -828,4 +828,4 @@ def test_release_tag_regex_guards_across_all_jobs_and_rules_intact():
 
     # Verify ci.yml image version assertion matches 0.1.0-rc.1
     ci_text = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
-    assert '"org.opencontainers.image.version": "0.1.0-rc.1"' in ci_text
+    assert '"org.opencontainers.image.version": "0.2.0"' in ci_text

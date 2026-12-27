@@ -334,6 +334,20 @@ def test_fixed_argv_templates() -> None:
         "-iL",
     }
     assert forbidden_nmap.isdisjoint(set(nmap_v4))
+    assert "--privileged" not in nmap_v4
+    assert "--datadir" not in nmap_v4
+
+    for scan_type in ("syn", "udp"):
+        argv = build_nmap_argv("93.184.216.34", [80], scan_type=scan_type)
+        assert argv[1] == "--privileged"
+
+    os_argv = build_nmap_argv("2606:2800:220:1:248:1893:25c8:1946", [443], os_detection=True)
+    assert os_argv[1:3] == ["-6", "--privileged"]
+
+    service_argv = build_nmap_argv("93.184.216.34", [80], service_detection=True)
+    assert service_argv[service_argv.index("--datadir"):][:2] == [
+        "--datadir", "/etc/netrecon/nmap-empty"
+    ]
 
     nmap_v6 = build_nmap_argv("2606:2800:220:1:248:1893:25c8:1946", [443])
     assert "-6" in nmap_v6
@@ -394,8 +408,7 @@ def test_ping_capability_unavailable_detection_vs_success() -> None:
     assert denied["untrusted_output"] is True
     assert denied["error"] is not None
     assert denied["error"]["code"] == "CAPABILITY_UNAVAILABLE"
-    assert "NET_RAW" not in denied["error"]["message"]
-    assert "Network=host" in denied["error"]["message"]
+    assert "--cap-add=NET_RAW" in denied["error"]["message"]
     assert "--cap-drop=ALL" in denied["error"]["message"]
 
     async def ok_runner(*args: Any, **kwargs: Any) -> CommandResult:
@@ -426,7 +439,7 @@ def test_ping_capability_unavailable_detection_vs_success() -> None:
 def test_execute_tool_maps_timeout_and_busy_errors() -> None:
     """V-04: Tool execution errors map to closed structured error codes."""
     cfg = load_config({})
-    limiter = ConcurrencyLimiter()
+    limiter = ConcurrencyLimiter(max_total=2, max_per_tool=1)
 
     async def timeout_runner(*args: Any, **kwargs: Any) -> CommandResult:
         raise CommandTimeoutError("command timed out")
@@ -631,17 +644,17 @@ def test_execute_tool_slow_dns_resolver_times_out_cleanly() -> None:
 
 
 def test_literal_ip_ping_completes_immediately_when_dns_executor_saturated() -> None:
-    """QA-S4-03: Saturating all 4 _DNS_EXECUTOR workers does not block a literal-IP ping."""
+    """QA-S4-03: Saturating all 8 _DNS_EXECUTOR workers does not block a literal-IP ping."""
     from netrecon_mcp.tools import _DNS_EXECUTOR
 
-    started_events = [threading.Event() for _ in range(4)]
+    started_events = [threading.Event() for _ in range(8)]
     release = threading.Event()
 
     def block_worker(idx: int) -> None:
         started_events[idx].set()
         release.wait(timeout=10.0)
 
-    futures = [_DNS_EXECUTOR.submit(block_worker, i) for i in range(4)]
+    futures = [_DNS_EXECUTOR.submit(block_worker, i) for i in range(8)]
     try:
         for ev in started_events:
             assert ev.wait(timeout=2.0), "DNS executor worker did not start"
@@ -754,14 +767,14 @@ def test_invalid_hostname_fails_immediately_when_dns_executor_saturated() -> Non
     from netrecon_mcp.targets import TargetValidationError
     from netrecon_mcp.tools import _DNS_EXECUTOR, _resolve_with_timeout
 
-    started_events = [threading.Event() for _ in range(4)]
+    started_events = [threading.Event() for _ in range(8)]
     release = threading.Event()
 
     def block_worker(idx: int) -> None:
         started_events[idx].set()
         release.wait(timeout=10.0)
 
-    futures = [_DNS_EXECUTOR.submit(block_worker, i) for i in range(4)]
+    futures = [_DNS_EXECUTOR.submit(block_worker, i) for i in range(8)]
     try:
         for ev in started_events:
             assert ev.wait(timeout=2.0), "DNS executor worker did not start"
@@ -856,6 +869,7 @@ _PINNED_A3_TOOL_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
                 "minLength": 1,
                 "type": "string",
             },
+            "server": {"type": "string", "minLength": 1, "maxLength": 253},
             "type": {
                 "enum": [
                     "A",
@@ -915,6 +929,13 @@ _PINNED_A3_TOOL_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
     "nmap_scan": {
         "additionalProperties": False,
         "properties": {
+            "scan_type": {"type": "string", "enum": ["connect", "syn", "udp", "ping"], "default": "connect"},
+            "service_detection": {"type": "boolean", "default": False},
+            "os_detection": {"type": "boolean", "default": False},
+            "timing": {"type": "string", "enum": ["T2", "T3", "T4"], "default": "T3"},
+            "reason": {"type": "boolean", "default": False},
+            "skip_discovery": {"type": "boolean", "default": True},
+            "top_ports": {"type": "integer", "minimum": 1, "maximum": 100},
             "ports": {
                 "items": {
                     "maximum": 65535,
@@ -934,7 +955,6 @@ _PINNED_A3_TOOL_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
         },
         "required": [
             "target",
-            "ports",
         ],
         "type": "object",
     },

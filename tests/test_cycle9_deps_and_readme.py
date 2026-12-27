@@ -17,8 +17,8 @@ CONTAINERFILE = REPO_ROOT / "Containerfile"
 PYPROJECT_FILE = REPO_ROOT / "pyproject.toml"
 NOTICE_FILE = REPO_ROOT / "NOTICE"
 
-EXPECTED_PYPROJECT_VERSION = "0.1.0rc1"
-EXPECTED_OCI_VERSION = "0.1.0-rc.1"
+EXPECTED_PYPROJECT_VERSION = "0.2.0"
+EXPECTED_OCI_VERSION = "0.2.0"
 
 
 def _strip_comments(text: str) -> str:
@@ -125,10 +125,11 @@ def test_readme_streamable_http_podman_run_uses_oauth_and_hardening() -> None:
         "--read-only-tmpfs=false",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true",
-        "--pids-limit=64",
-        "--memory=256m",
-        "--memory-swap=256m",
-        "--cpus=1",
+        "--cap-add=NET_RAW",
+        "--pids-limit=256",
+        "--memory=512m",
+        "--memory-swap=512m",
+        "--cpus=2",
     ):
         assert required_flag in tokens, f"Missing hardening flag {required_flag!r}"
 
@@ -182,11 +183,11 @@ def test_containerfile_explicitly_installs_python3_cryptography() -> None:
     content = CONTAINERFILE.read_text(encoding="utf-8")
     packages = _extract_dnf_install_packages(content)
 
-    assert "python3-mcp" in packages, "Containerfile dnf install must include python3-mcp"
-    assert "python3-cryptography" in packages, (
-        "QA-I-L3: Containerfile dnf install must explicitly list python3-cryptography"
-    )
-    assert packages.count("python3-cryptography") == 1
+    for name in ("python3-mcp", "python3-cryptography"):
+        matches = [
+            pkg for pkg in packages if pkg == name or re.match(rf"^{re.escape(name)}-[0-9]+:", pkg)
+        ]
+        assert len(matches) == 1, f"Containerfile dnf install must include {name} exactly once"
 
 
 def test_dnf_install_extractor_ignores_comments_and_catches_missing_pkg() -> None:
@@ -234,7 +235,7 @@ def test_pyproject_declares_cryptography_and_preserves_mcp_cap() -> None:
 
 
 def test_version_consistency_for_v0_1_0_rc1() -> None:
-    """Steering Item #1: pyproject.toml is 0.1.0rc1 and OCI image version is 0.1.0-rc.1."""
+    """Steering Item #1: pyproject.toml and OCI image version are 0.2.0."""
     pyproject = tomllib.loads(PYPROJECT_FILE.read_text(encoding="utf-8"))
     pyproject_version = pyproject["project"]["version"]
     assert pyproject_version == EXPECTED_PYPROJECT_VERSION, (

@@ -407,3 +407,45 @@ def test_validate_hostname_allows_0x0_st_while_rejecting_hex_ips() -> None:
             validate_hostname(hex_ip)
         with pytest.raises(TargetValidationError):
             resolve_and_pin_target(hex_ip, resolver=lambda _: ["93.184.216.34"])
+
+
+@pytest.mark.parametrize("cidr", ["0.0.0.0/8", "fe80::/64", "2001::/32"])
+def test_cidr_self_protection_precedes_prefix_floor(cidr: str) -> None:
+    from netrecon_mcp.targets import validate_cidr_target
+
+    with pytest.raises(TargetDeniedError):
+        validate_cidr_target(cidr)
+
+
+@pytest.mark.parametrize("cidr", ["10.0.0.0/23", "2400::/119"])
+def test_cidr_prefix_floor_rejects_large_networks(cidr: str) -> None:
+    from netrecon_mcp.targets import validate_cidr_target
+
+    with pytest.raises(TargetValidationError):
+        validate_cidr_target(cidr)
+
+
+@pytest.mark.parametrize("cidr", ["10.0.0.0/24", "2400::/120"])
+def test_cidr_prefix_floor_accepts_boundary(cidr: str) -> None:
+    from netrecon_mcp.targets import validate_cidr_target
+
+    assert validate_cidr_target(cidr) == cidr
+
+
+@pytest.mark.parametrize("address", [
+    "10.0.0.1", "100.64.0.1", "fd00::1", "127.0.0.1", "169.254.1.1",
+    "169.254.169.254", "224.0.0.1", "198.51.100.43", "2001:db8::1",
+    "fec0::1", "192.88.99.1", "::ffff:10.0.0.1",
+])
+def test_whois_referral_rejects_non_public_addresses(address: str) -> None:
+    from netrecon_mcp.targets import check_ip_public_referral
+
+    with pytest.raises(TargetDeniedError):
+        check_ip_public_referral(ipaddress.ip_address(address))
+
+
+@pytest.mark.parametrize("address", ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"])
+def test_whois_referral_accepts_public_addresses(address: str) -> None:
+    from netrecon_mcp.targets import check_ip_public_referral
+
+    check_ip_public_referral(ipaddress.ip_address(address))

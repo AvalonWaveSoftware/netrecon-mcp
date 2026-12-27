@@ -8,8 +8,23 @@ DIG_RECORD_TYPES = ("A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "TXT", "CAA"
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 253}
 TOOL_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
     "ping": {"type": "object", "properties": {"target": dict(_TEXT)}, "required": ["target"], "additionalProperties": False},
-    "nmap_scan": {"type": "object", "properties": {"target": dict(_TEXT), "ports": {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": True, "items": {"type": "integer", "minimum": 1, "maximum": 65535}}}, "required": ["target", "ports"], "additionalProperties": False},
-    "dig_lookup": {"type": "object", "properties": {"name": dict(_TEXT), "type": {"type": "string", "enum": list(DIG_RECORD_TYPES)}}, "required": ["name", "type"], "additionalProperties": False},
+    "nmap_scan": {"type": "object", "properties": {
+        "target": dict(_TEXT),
+        "ports": {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": True,
+                  "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+        "scan_type": {"type": "string", "enum": ["connect", "syn", "udp", "ping"],
+                      "default": "connect"},
+        "service_detection": {"type": "boolean", "default": False},
+        "os_detection": {"type": "boolean", "default": False},
+        "timing": {"type": "string", "enum": ["T2", "T3", "T4"], "default": "T3"},
+        "reason": {"type": "boolean", "default": False},
+        "skip_discovery": {"type": "boolean", "default": True},
+        "top_ports": {"type": "integer", "minimum": 1, "maximum": 100},
+    }, "required": ["target"], "additionalProperties": False},
+    "dig_lookup": {"type": "object", "properties": {
+        "name": dict(_TEXT), "type": {"type": "string", "enum": list(DIG_RECORD_TYPES)},
+        "server": dict(_TEXT),
+    }, "required": ["name", "type"], "additionalProperties": False},
     "whois_lookup": {"type": "object", "properties": {"domain": dict(_TEXT)}, "required": ["domain"], "additionalProperties": False},
     "tracepath": {"type": "object", "properties": {"target": dict(_TEXT)}, "required": ["target"], "additionalProperties": False},
     "http_check": {"type": "object", "properties": {
@@ -73,9 +88,27 @@ def validate_tool_input(tool_name: str, arguments: Any) -> dict[str, Any]:
         elif prop["type"] == "integer":
             if type(value) is not int or not prop["minimum"] <= value <= prop["maximum"]:
                 raise InputValidationError("Invalid tool input")
+        elif prop["type"] == "boolean":
+            if type(value) is not bool:
+                raise InputValidationError("Invalid tool input")
         else:
             if (not isinstance(value, list) or not 1 <= len(value) <= 20
                     or any(type(x) is not int or not 1 <= x <= 65535 for x in value)
                     or len(set(value)) != len(value)):
                 raise InputValidationError("Invalid tool input")
-    return {**{k: v["default"] for k, v in schema["properties"].items() if "default" in v}, **arguments}
+    result = {**{k: v["default"] for k, v in schema["properties"].items() if "default" in v},
+              **arguments}
+    if tool_name == "nmap_scan":
+        has_ports = "ports" in arguments
+        has_top_ports = "top_ports" in arguments
+        if has_ports and has_top_ports:
+            raise InputValidationError("Invalid tool input")
+        if result["scan_type"] == "ping":
+            if (has_ports or has_top_ports or result["service_detection"] or result["os_detection"]
+                    or arguments.get("skip_discovery") is True):
+                raise InputValidationError("Invalid tool input")
+            if "skip_discovery" not in arguments:
+                result["skip_discovery"] = False
+        elif not (has_ports or has_top_ports):
+            raise InputValidationError("Invalid tool input")
+    return result

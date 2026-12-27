@@ -47,6 +47,8 @@ _NAT64_WKP = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 _SIIT_TRANSLATED = ipaddress.IPv6Network("::ffff:0:0:0/96")
 _SIXTOFOUR_PREFIX = ipaddress.IPv6Network("2002::/16")
+_DEPRECATED_SITELOCAL_V6 = ipaddress.ip_network("fec0::/10")
+_RELAY_6TO4_V4 = ipaddress.ip_network("192.88.99.0/24")
 _IPV4_COMPAT_PREFIX = ipaddress.IPv6Network("::/96")
 
 # Fixed, non-overridable self-protection block (loopback, link-local,
@@ -240,6 +242,19 @@ def check_ip_allowed(
                 raise TargetDeniedError("Target address denied")
 
 
+def check_ip_public_referral(ip: IPAddress) -> None:
+    """Require a public address and public embedded IPv4 representations."""
+    check_ip_allowed(ip, ())
+    addresses: list[IPAddress] = [ip]
+    if isinstance(ip, ipaddress.IPv6Address):
+        addresses.extend(_extract_embedded_v4(ip))
+    for addr in addresses:
+        if (addr.is_multicast or not addr.is_global
+                or isinstance(addr, ipaddress.IPv6Address) and addr in _DEPRECATED_SITELOCAL_V6
+                or isinstance(addr, ipaddress.IPv4Address) and addr in _RELAY_6TO4_V4):
+            raise TargetDeniedError("WHOIS referral target denied")
+
+
 def validate_ip_policy(
     ip_str: str,
     allowed_cidrs: Sequence[IPNetwork | str] = (),
@@ -275,6 +290,7 @@ def validate_cidr_target(
     ip = validate_ip_literal(ip_part)
     prefix_len = int(prefix_part)
     max_prefix = 32 if ip.version == 4 else 128
+    min_prefix = 24 if ip.version == 4 else 120
     if not 0 <= prefix_len <= max_prefix:
         raise TargetValidationError("Invalid CIDR target")
 
@@ -292,12 +308,22 @@ def validate_cidr_target(
             if network.overlaps(blocked_v6):
                 raise TargetDeniedError("Target CIDR denied")
 
+    if prefix_len < min_prefix:
+        raise TargetValidationError("Invalid CIDR target")
+
     normalized_cidrs = _normalize_allowed_cidrs(allowed_cidrs)
     if normalized_cidrs and not any(
         network.version == allowed.version and network.subnet_of(allowed)
         for allowed in normalized_cidrs
     ):
         raise TargetDeniedError("Target CIDR denied")
+
+    if isinstance(network, ipaddress.IPv6Network):
+        try:
+            for addr in network:
+                check_ip_allowed(addr, normalized_cidrs)
+        except TargetDeniedError as exc:
+            raise TargetDeniedError("Target CIDR denied") from exc
 
     return str(network)
 

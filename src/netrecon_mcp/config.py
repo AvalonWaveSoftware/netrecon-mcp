@@ -245,6 +245,22 @@ class Config:
     public_origin: str | None = None
     trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
 
+    max_concurrent_tools: int = 8
+    max_per_tool: int = 4
+    max_concurrent_requests: int = 32
+    global_rate_per_min: int = 300
+    identity_rate_per_min: int = 30
+    discovery_rate_per_min: int = 60
+    failed_auth_per_min: int = 20
+
+    @property
+    def dns_pool_size(self) -> int:
+        return min(32, max(8, self.max_concurrent_tools))
+
+    @property
+    def uvicorn_limit_concurrency(self) -> int:
+        return min(256, max(64, 2 * self.max_concurrent_requests))
+
     @property
     def oauth_enabled(self) -> bool:
         return bool(self.oauth_issuers)
@@ -259,6 +275,18 @@ class Config:
 
 
 def _validate_config(config: Config) -> None:
+    limits = {
+        "max_concurrent_tools": 32, "max_per_tool": 16, "max_concurrent_requests": 128,
+        "global_rate_per_min": 1200, "identity_rate_per_min": 300,
+        "discovery_rate_per_min": 600, "failed_auth_per_min": 120,
+    }
+    for name, maximum in limits.items():
+        value = getattr(config, name)
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ConfigError(f"Invalid {name}")
+    if (config.max_per_tool > config.max_concurrent_tools
+            or config.identity_rate_per_min > config.global_rate_per_min):
+        raise ConfigError("Invalid configuration limits")
     if config.transport not in ("stdio", "streamable-http"):
         raise ValueError("Invalid transport")
     validate_ip_literal(config.bind_host)
@@ -423,7 +451,24 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
             raise ValueError
         public_origin = public_origin_raw
 
+        limit_defaults = {
+            "max_concurrent_tools": (8, 32), "max_per_tool": (4, 16),
+            "max_concurrent_requests": (32, 128), "global_rate_per_min": (300, 1200),
+            "identity_rate_per_min": (30, 300), "discovery_rate_per_min": (60, 600),
+            "failed_auth_per_min": (20, 120),
+        }
+        limits = {}
+        for name, (default, maximum) in limit_defaults.items():
+            raw = env.get("MCP_" + name.upper(), str(default))
+            if not isinstance(raw, str) or not _DIGITS_RE.fullmatch(raw):
+                raise ConfigError(f"Invalid {name}")
+            value = int(raw)
+            if not 1 <= value <= maximum:
+                raise ConfigError(f"Invalid {name}")
+            limits[name] = value
+
         return Config(
+            **limits,
             transport=transport,
             bind_host=host,
             bind_port=port,

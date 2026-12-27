@@ -1,6 +1,12 @@
 variant: fcos
 version: 1.5.0
 
+passwd:
+  users:
+    - name: core
+      ssh_authorized_keys:
+        - "ssh-ed25519 <YOUR_SSH_PUBLIC_KEY>"
+
 storage:
   files:
     - path: /etc/pki/containers/netrecon-mcp-cosign.pub
@@ -55,16 +61,18 @@ systemd:
           --read-only-tmpfs=false \
           --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
           --cap-drop=ALL \
+          --cap-add=NET_RAW \
           --security-opt=no-new-privileges:true \
-          --pids-limit=64 \
-          --memory=256m \
-          --memory-swap=256m \
-          --cpus=1 \
+          --pids-limit=256 \
+          --memory=512m \
+          --memory-swap=512m \
+          --cpus=2 \
           --user 10001:10001 \
           --env-file /etc/netrecon-mcp/env \
           -p 127.0.0.1:8080:8080 \
           ghcr.io/avalonwavesoftware/netrecon-mcp@sha256:<RELEASE_DIGEST>
         ExecStop=/usr/bin/podman stop -t 10 netrecon-mcp
+        TimeoutStartSec=180s
         Restart=on-failure
         RestartSec=5s
 

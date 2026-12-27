@@ -7,7 +7,7 @@ import ipaddress
 import json
 import logging
 import re
-import select
+import selectors
 import socket
 import ssl
 import threading
@@ -33,10 +33,10 @@ from .targets import (
 
 logger = logging.getLogger(__name__)
 
-_DNS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="http-check-dns")
-_DNS_SLOTS = threading.BoundedSemaphore(4)
+_DNS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="http-check-dns")
+_DNS_SLOTS = threading.BoundedSemaphore(8)
 _TOKEN = re.compile(rb"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
-_STATUS = re.compile(rb"\AHTTP/1\.1 ([1-5][0-9]{2}) ([\x20-\x7e\x80-\xff]*)\Z")
+_STATUS = re.compile(rb"\AHTTP/1\.[01] ([1-5][0-9]{2}) ([\x20-\x7e\x80-\xff]*)\Z")
 _SCHEME_PREFIX_RE = re.compile(r"\A(?i:https?)://")
 _LOCATION_SCHEME_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9+.-]*:")
 _PORT_SUFFIX_RE = re.compile(r"\A:[0-9]+\Z")
@@ -50,7 +50,7 @@ _SENSITIVE = {
     "authorization",
     "proxy-authorization",
 }
-IDLE_IO_TIMEOUT = 2.0
+IDLE_IO_TIMEOUT = 20.0
 
 
 def _http_policy(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
@@ -121,6 +121,15 @@ def _parse_url(url: str) -> tuple[str, str, str, int, str, str, str]:
         raise TargetValidationError("Invalid URL") from exc
 
 
+def configure_dns_pool(size: int) -> None:
+    if type(size) is not int or not 8 <= size <= 32:
+        raise ValueError("Invalid DNS pool size")
+    global _DNS, _DNS_SLOTS
+    _DNS.shutdown(wait=False)
+    _DNS = ThreadPoolExecutor(max_workers=size, thread_name_prefix="http-check-dns")
+    _DNS_SLOTS = threading.BoundedSemaphore(size)
+
+
 def _remaining(deadline: float, cancel_event: threading.Event | None = None) -> float:
     if cancel_event is not None and cancel_event.is_set():
         raise CommandTimeoutError("HTTP check cancelled")
@@ -158,7 +167,8 @@ def _resolve(
         pinned = resolve_and_pin_target(host, allowed_cidrs, resolver, extra_policy=_http_policy)
         return pinned.pinned_ip
     _remaining(deadline, cancel_event)
-    if not _DNS_SLOTS.acquire(blocking=False):
+    slots = _DNS_SLOTS
+    if not slots.acquire(blocking=False):
         raise BusyError("DNS busy")
     try:
         future = _DNS.submit(
@@ -169,9 +179,9 @@ def _resolve(
             extra_policy=_http_policy,
         )
     except BaseException:
-        _DNS_SLOTS.release()
+        slots.release()
         raise
-    future.add_done_callback(lambda _: _DNS_SLOTS.release())
+    future.add_done_callback(lambda _: slots.release())
     try:
         resolve_deadline = min(deadline, time.monotonic() + 2.0)
         while True:
@@ -199,13 +209,15 @@ def _connect(
         if result not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, errno.EINTR):
             raise OSError(result, "TCP connection failed")
         connect_deadline = min(deadline, time.monotonic() + IDLE_IO_TIMEOUT)
-        while result != 0:
-            remaining = _remaining(connect_deadline, cancel_event)
-            _, writable, exceptional = select.select([], [sock], [sock], min(0.05, remaining))
-            if writable or exceptional:
-                result = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-                if result:
-                    raise OSError(result, "TCP connection failed")
+        with selectors.DefaultSelector() as sel:
+            sel.register(sock, selectors.EVENT_WRITE)
+            while result != 0:
+                remaining = _remaining(connect_deadline, cancel_event)
+                events = sel.select(timeout=min(0.05, remaining))
+                if events:
+                    result = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if result:
+                        raise OSError(result, "TCP connection failed")
         _remaining(deadline, cancel_event)
         _set_io_timeout(sock, deadline, cancel_event)
         return sock
@@ -380,7 +392,14 @@ def _tls_details(
                 if len(result["sans"]) >= 100:
                     result["truncated"] = True
                     break
-                result["sans"].append(bounded(entry.value, 253))
+                if isinstance(entry, x509.OtherName):
+                    value = entry.value.hex() if isinstance(entry.value, bytes) else str(entry.value)
+                    value = f"{entry.type_id.dotted_string}:{value}"
+                elif isinstance(entry, x509.DirectoryName):
+                    value = entry.value.rfc4514_string()
+                else:
+                    value = entry.value
+                result["sans"].append(bounded(value, 253))
         except x509.ExtensionNotFound:
             pass
 
@@ -400,17 +419,16 @@ def _tls_details(
     except Exception:
         logger.debug("HTTP check: TLS details unavailable", exc_info=True)
         _remaining(deadline, cancel_event)
-        if source != "verified_connection":
-            result.update(
-                details_source="unavailable",
-                subject=None,
-                issuer=None,
-                sans=[],
-                not_before=None,
-                not_after=None,
-                protocol=None,
-                cipher=None,
-            )
+        result.update(
+            details_source="unavailable",
+            subject=None,
+            issuer=None,
+            sans=[],
+            not_before=None,
+            not_after=None,
+            protocol=None,
+            cipher=None,
+        )
     return result
 
 
@@ -655,8 +673,10 @@ def run_http_check(
                 not location
                 or any(ord(c) <= 32 or ord(c) >= 127 for c in location)
                 or "\\" in location
-                or "#" in location
             ):
+                raise ValueError("Invalid redirect")
+            location = location.split("#", 1)[0]
+            if not location:
                 raise ValueError("Invalid redirect")
             scheme_match = _LOCATION_SCHEME_RE.match(location)
             if scheme_match is not None:

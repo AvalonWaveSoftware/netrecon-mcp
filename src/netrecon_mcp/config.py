@@ -194,6 +194,31 @@ def extract_entra_tenant_id(issuer: str) -> str | None:
     return tid
 
 
+
+def extract_entra_authorization_server_tenant_id(url: str) -> str | None:
+    """Return the tenant embedded in an Entra authorization server URL."""
+    parsed = urlsplit(url)
+    hostname = (parsed.hostname or "").lower()
+    if not _is_entra_host(hostname):
+        return None
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    if hostname == "sts.windows.net" or hostname.endswith(".windows.net"):
+        valid = len(segments) == 1
+    else:
+        valid = (
+            len(segments) == 1
+            or (len(segments) == 2 and segments[1] == "v2.0")
+            or (len(segments) == 3 and segments[1] == "oauth21"
+                and re.fullmatch(r"[0-9]{4}-[0-9]{2}", segments[2]) is not None)
+        )
+    if not valid:
+        raise ValueError("Invalid Entra authorization server path")
+    tid = segments[0]
+    if tid.lower() in _DISALLOWED_ENTRA_TENANTS or not _TENANT_ID_RE.fullmatch(tid):
+        raise ValueError("Invalid Entra tenant ID in authorization server")
+    return tid
+
+
 def _parse_csv(raw: str) -> tuple[str, ...]:
     if not raw:
         return ()
@@ -252,6 +277,7 @@ class Config:
     identity_rate_per_min: int = 30
     discovery_rate_per_min: int = 60
     failed_auth_per_min: int = 20
+    oauth_authorization_servers: tuple[str, ...] = ()
 
     @property
     def dns_pool_size(self) -> int:
@@ -335,6 +361,14 @@ def _validate_config(config: Config) -> None:
     for issuer in config.oauth_issuers:
         validate_https_issuer(issuer)
 
+    servers = config.oauth_authorization_servers
+    if not isinstance(servers, tuple) or any(not isinstance(url, str) for url in servers):
+        raise ValueError("Invalid OAuth authorization servers")
+    if len(set(servers)) != len(servers):
+        raise ValueError("Duplicate OAuth authorization servers")
+    for url in servers:
+        validate_https_issuer(url)
+
     if len(set(config.oauth_audiences)) != len(config.oauth_audiences):
         raise ValueError("Duplicate OAuth audiences")
     for aud in config.oauth_audiences:
@@ -384,9 +418,17 @@ def _validate_config(config: Config) -> None:
                     raise ConfigError(
                         "Invalid OAuth configuration: Entra issuer tenant ID not in MCP_OAUTH_ALLOWED_TENANT_IDS"
                     )
+        issuer_tenants = {extract_entra_tenant_id(issuer) for issuer in config.oauth_issuers}
+        for url in servers:
+            tenant = extract_entra_authorization_server_tenant_id(url)
+            if tenant is not None and (
+                tenant not in config.oauth_allowed_tenant_ids or tenant not in issuer_tenants
+            ):
+                raise ValueError("Invalid Entra authorization server tenant ID")
     else:
         if (
-            config.oauth_audiences
+            config.oauth_authorization_servers
+            or config.oauth_audiences
             or config.oauth_required_scopes
             or config.oauth_allowed_tenant_ids
             or config.oauth_allowed_client_ids
@@ -434,6 +476,9 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         oauth_issuers_raw = env.get("MCP_OAUTH_ISSUERS", "")
         oauth_issuers = _parse_csv(oauth_issuers_raw) if oauth_issuers_raw else ()
 
+        servers_raw = env.get("MCP_OAUTH_AUTHORIZATION_SERVERS", "")
+        oauth_authorization_servers = _parse_csv(servers_raw) if servers_raw else ()
+
         oauth_audiences_raw = env.get("MCP_OAUTH_AUDIENCES", "")
         oauth_audiences = _parse_csv(oauth_audiences_raw) if oauth_audiences_raw else ()
 
@@ -477,6 +522,7 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
             allowed_cidrs=cidrs,
             whois_server=whois,
             oauth_issuers=oauth_issuers,
+            oauth_authorization_servers=oauth_authorization_servers,
             oauth_audiences=oauth_audiences,
             oauth_required_scopes=oauth_required_scopes,
             oauth_allowed_tenant_ids=oauth_allowed_tenant_ids,

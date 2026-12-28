@@ -364,3 +364,105 @@ def test_computed_resource_limits(tools: int, requests: int, dns: int, uvicorn: 
                        "MCP_MAX_CONCURRENT_REQUESTS": str(requests)})
     assert cfg.dns_pool_size == dns
     assert cfg.uvicorn_limit_concurrency == uvicorn
+
+
+def test_authorization_servers_defaults_and_order() -> None:
+    assert load_config({}).oauth_authorization_servers == ()
+    assert load_config({"MCP_OAUTH_AUTHORIZATION_SERVERS": ""}).oauth_authorization_servers == ()
+    urls = "https://other.example/path/, https://another.example/"
+    cfg = load_config(make_oauth_env(extra={"MCP_OAUTH_AUTHORIZATION_SERVERS": urls}))
+    assert cfg.oauth_authorization_servers == (
+        "https://other.example/path/", "https://another.example/"
+    )
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "/v2.0", "/oauth21/2026-08", "/oauth21/2025-01"])
+def test_authorization_server_entra_paths(suffix: str) -> None:
+    tid = "11111111-2222-3333-4444-555555555555"
+    url = f"https://login.microsoftonline.com/{tid}{suffix}"
+    cfg = load_config(make_oauth_env(
+        issuers=f"https://login.microsoftonline.com/{tid}/v2.0", tenants=tid,
+        extra={"MCP_OAUTH_AUTHORIZATION_SERVERS": url},
+    ))
+    assert cfg.oauth_authorization_servers == (url,)
+
+
+def test_authorization_server_entra_sts() -> None:
+    tid = "11111111-2222-3333-4444-555555555555"
+    url = f"https://sts.windows.net/{tid}/"
+    cfg = load_config(make_oauth_env(
+        issuers=f"https://login.microsoftonline.com/{tid}/v2.0", tenants=tid,
+        extra={"MCP_OAUTH_AUTHORIZATION_SERVERS": url},
+    ))
+    assert cfg.oauth_authorization_servers == (url,)
+
+
+@pytest.mark.parametrize("url", [
+    "http://example.com", "https://user@example.com", "https://example.com/?x=1",
+    "https://example.com/#x", "https://example.com/\\x", "https://example.com/\nx",
+    "https://example.com/é", "https://example.com/a//b", "https://example.com/./b",
+    "https://example.com/../b", "https://localhost/", "https://127.0.0.1/",
+    "https://169.254.169.254/", "https://example.com,,https://other.example",
+    "https://example.com,", "https://example.com,https://example.com",
+])
+def test_authorization_server_invalid_urls(url: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config(make_oauth_env(extra={"MCP_OAUTH_AUTHORIZATION_SERVERS": url}))
+
+
+@pytest.mark.parametrize("path", [
+    "common", "Organizations", "CONSUMERS", "tenants", "{tid}/oauth2/v2.0",
+    "{tid}/oauth21", "{tid}/oauth21/2026-8", "{tid}/oauth21/2026-08/extra",
+])
+def test_authorization_server_invalid_entra_paths(path: str) -> None:
+    tid = "11111111-2222-3333-4444-555555555555"
+    url = f"https://login.microsoftonline.com/{path.format(tid=tid)}"
+    with pytest.raises(ConfigError):
+        load_config(make_oauth_env(
+            issuers=f"https://login.microsoftonline.com/{tid}/v2.0", tenants=tid,
+            extra={"MCP_OAUTH_AUTHORIZATION_SERVERS": url},
+        ))
+
+
+def test_authorization_server_tenant_binding_and_issuer_restriction() -> None:
+    tid = "11111111-2222-3333-4444-555555555555"
+    other = "99999999-8888-7777-6666-555555555555"
+    issuer = f"https://login.microsoftonline.com/{tid}/v2.0"
+    url = f"https://login.microsoftonline.com/{other}/oauth21/2026-08"
+    for tenants in (tid, f"{tid},{other}"):
+        with pytest.raises(ConfigError):
+            load_config(make_oauth_env(issuers=issuer, tenants=tenants,
+                        extra={"MCP_OAUTH_AUTHORIZATION_SERVERS": url}))
+    for invalid in (f"https://sts.windows.net/{tid}/oauth21/2026-08",):
+        with pytest.raises(ConfigError):
+            load_config(make_oauth_env(issuers=issuer, tenants=tid,
+                        extra={"MCP_OAUTH_AUTHORIZATION_SERVERS": invalid}))
+    same = f"https://login.microsoftonline.com/{tid}/oauth21/2026-08"
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(make_oauth_env(issuers=same, tenants=tid))
+    assert "Invalid Entra issuer path" in str(exc_info.value.__cause__)
+    ok = load_config(make_oauth_env(
+        issuers=issuer, tenants=tid, extra={"MCP_OAUTH_AUTHORIZATION_SERVERS": same}
+    ))
+    assert ok.oauth_authorization_servers == (same,)
+
+
+@pytest.mark.parametrize("transport", ["stdio", "streamable-http"])
+def test_authorization_server_requires_issuer(transport: str) -> None:
+    with pytest.raises(ConfigError, match="MCP_OAUTH_ISSUERS is required"):
+        load_config({"MCP_TRANSPORT": transport,
+                     "MCP_OAUTH_AUTHORIZATION_SERVERS": "https://example.com"})
+    with pytest.raises(ConfigError, match="MCP_OAUTH_ISSUERS is required"):
+        Config(transport=transport, oauth_authorization_servers=("https://example.com",))
+
+
+@pytest.mark.parametrize("scope", ['a"b', "a\\b", "a b", "a\rb", "a\nb"])
+def test_hostile_scope_rejected(scope: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config(make_oauth_env(scopes=scope))
+
+
+@pytest.mark.parametrize("servers", [["https://example.com"], (123,), ("https://example.com",) * 2])
+def test_authorization_servers_direct_type_and_duplicates(servers: object) -> None:
+    with pytest.raises(ConfigError):
+        Config(transport="stdio", oauth_authorization_servers=servers)

@@ -270,7 +270,8 @@ class HttpSecurityMiddleware:
     def _www_authenticate_unauthorized(self) -> bytes:
         if self.config.oauth_enabled and self.config.public_origin is not None:
             return (
-                f'Bearer resource_metadata="{self.config.public_origin}{METADATA_PATH}"'
+                f'Bearer resource_metadata="{self.config.public_origin}{METADATA_PATH}", '
+                f'scope="{" ".join(self.config.oauth_required_scopes)}"'
             ).encode("ascii")
         return b"Bearer"
 
@@ -278,14 +279,15 @@ class HttpSecurityMiddleware:
         if self.config.oauth_enabled and self.config.public_origin is not None:
             return (
                 f'Bearer error="insufficient_scope", '
-                f'resource_metadata="{self.config.public_origin}{METADATA_PATH}"'
+                f'resource_metadata="{self.config.public_origin}{METADATA_PATH}", '
+                f'scope="{" ".join(self.config.oauth_required_scopes)}"'
             ).encode("ascii")
         return b'Bearer error="insufficient_scope"'
 
     def _protected_resource_metadata(self) -> bytes:
         doc = {
             "resource": f"{self.config.public_origin}/mcp",
-            "authorization_servers": list(self.config.oauth_issuers),
+            "authorization_servers": list(self.config.oauth_authorization_servers or self.config.oauth_issuers),
             "scopes_supported": list(self.config.oauth_required_scopes),
             "bearer_methods_supported": ["header"],
         }

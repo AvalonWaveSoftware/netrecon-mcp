@@ -347,7 +347,8 @@ def test_unauthenticated_mcp_request_returns_401_with_canonical_www_authenticate
         "utf-8"
     )
     expected_header = (
-        f'Bearer resource_metadata="{public_origin}/.well-known/oauth-protected-resource"'
+        f'Bearer resource_metadata="{public_origin}/.well-known/oauth-protected-resource", '
+        'scope="netrecon.execute netrecon.read"'
     )
 
     for auth_headers in (
@@ -372,3 +373,52 @@ def test_unauthenticated_mcp_request_returns_401_with_canonical_www_authenticate
         assert status == 401
         assert json.loads(resp_body) == {"error": "unauthorized"}
         assert _header_values(resp_hdrs, b"www-authenticate") == [expected_header]
+
+
+def test_advertised_entra_server_and_scope_order() -> None:
+    tid = "11111111-2222-3333-4444-555555555555"
+    v2 = f"https://login.microsoftonline.com/{tid}/v2.0"
+    v1 = f"https://sts.windows.net/{tid}/"
+    server = f"https://login.microsoftonline.com/{tid}/oauth21/2026-08"
+    cfg = make_oauth_config(
+        issuers=f"{v2},{v1}", tenants=tid, scopes="netrecon.read,netrecon.execute",
+        extra={"MCP_OAUTH_AUTHORIZATION_SERVERS": server},
+    )
+    priv, jwk = cached_rsa_keypair("key-1")
+    mw = HttpSecurityMiddleware(_make_ok_app(), cfg, oauth_validator=make_oauth_validator(cfg, [jwk]))
+    docs = []
+    for path in BOTH_METADATA_PATHS:
+        status, _, body = asyncio.run(_send_asgi_request(
+            mw, path=path, headers=[(b"host", b"mcp.example.com")],
+        ))
+        assert status == 200
+        docs.append(json.loads(body))
+    assert docs[0] == docs[1] == {
+        "resource": f"{PUBLIC_ORIGIN}/mcp", "authorization_servers": [server],
+        "scopes_supported": ["netrecon.read", "netrecon.execute"],
+        "bearer_methods_supported": ["header"],
+    }
+    status, headers, _ = asyncio.run(_send_asgi_request(
+        mw, method="POST", path="/mcp", headers=[
+            (b"host", b"mcp.example.com"), (b"content-type", b"application/json"),
+        ],
+    ))
+    assert status == 401
+    scopes = " ".join(docs[0]["scopes_supported"])
+    assert _header_values(headers, b"www-authenticate") == [
+        f'Bearer resource_metadata="{PUBLIC_ORIGIN}{METADATA_PATH_ROOT}", scope="{scopes}"'
+    ]
+    token = mint_jwt(priv, iss=v2, tid=tid, scp="netrecon.read")
+    status, headers, _ = asyncio.run(_send_asgi_request(
+        mw, method="POST", path="/mcp", headers=[
+            (b"host", b"mcp.example.com"), (b"content-type", b"application/json"),
+            (b"authorization", f"Bearer {token}".encode()),
+        ],
+    ))
+    assert status == 403
+    assert _header_values(headers, b"www-authenticate") == [
+        (
+            f'Bearer error="insufficient_scope", resource_metadata="{PUBLIC_ORIGIN}'
+            f'{METADATA_PATH_ROOT}", scope="{scopes}"'
+        )
+    ]

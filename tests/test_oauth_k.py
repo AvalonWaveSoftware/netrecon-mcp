@@ -518,7 +518,8 @@ def test_oauth_entra_v1_and_v2_all_401_rejections(
     ]
 
     expected_www_auth = (
-        f'Bearer resource_metadata="{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource"'
+        f'Bearer resource_metadata="{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource", '
+        f'scope="{" ".join(cfg.oauth_required_scopes)}"'
     )
     for label, bad_token in bad_cases:
         status, resp_hdrs, resp_body = asyncio.run(
@@ -556,7 +557,8 @@ def test_oauth_entra_v1_and_v2_missing_or_insufficient_scope_returns_403(
     ]
     expected_www_auth = (
         f'Bearer error="insufficient_scope", '
-        f'resource_metadata="{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource"'
+        f'resource_metadata="{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource", '
+        f'scope="{" ".join(cfg.oauth_required_scopes)}"'
     )
     for tok in insufficient_tokens:
         status, resp_hdrs, resp_body = asyncio.run(
@@ -636,7 +638,10 @@ def test_oauth_negative_alg_none_and_hs256_rejected_401(
         assert json.loads(resp_body) == {"error": "unauthorized"}
         www_auth = _header_values(resp_hdrs, b"www-authenticate")
         assert www_auth == [
-            f'Bearer resource_metadata="{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource"'
+            (
+                f'Bearer resource_metadata="{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource", '
+                f'scope="{" ".join(cfg.oauth_required_scopes)}"'
+            )
         ]
 
 
@@ -973,7 +978,8 @@ def test_oauth_negative_missing_scope_returns_403_insufficient_scope(
         assert _header_values(resp_hdrs, b"www-authenticate") == [
             (
                 f'Bearer error="insufficient_scope", '
-                f'resource_metadata="{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource"'
+                f'resource_metadata="{PUBLIC_ORIGIN}/.well-known/oauth-protected-resource", '
+                f'scope="{" ".join(cfg.oauth_required_scopes)}"'
             )
         ]
 
@@ -2148,3 +2154,24 @@ def test_injected_client_honors_explicit_dns_resolver() -> None:
 
     asyncio.run(exercise())
     assert calls == ["idp.example.com"]
+
+
+@pytest.mark.parametrize("issuer", [ISSUER_ENTRA_V1, ISSUER_ENTRA_V2])
+def test_advertised_server_does_not_change_jwt_validation(
+    primary_keypair: tuple[RSAPrivateKey, dict[str, Any]], issuer: str,
+) -> None:
+    priv, jwk = primary_keypair
+    server = f"https://login.microsoftonline.com/{ENTRA_TID}/oauth21/2026-08"
+    cfg = make_oauth_config(
+        issuers=f"{ISSUER_ENTRA_V2},{ISSUER_ENTRA_V1}", tenants=ENTRA_TID,
+        extra={"MCP_OAUTH_AUTHORIZATION_SERVERS": server},
+    )
+    validator = OAuthValidator(cfg, transport=make_idp_transport(issuer, [jwk]))
+    token = mint_jwt(priv, iss=issuer, tid=ENTRA_TID)
+    assert asyncio.run(validator.validate_token(token)) is not None
+    for bad in (
+        mint_jwt(priv, iss=ISSUER_GENERIC, tid=ENTRA_TID),
+        mint_jwt(priv, iss=issuer, tid=ENTRA_OTHER_TID),
+    ):
+        with pytest.raises(OAuthUnauthorizedError):
+            asyncio.run(validator.validate_token(bad))

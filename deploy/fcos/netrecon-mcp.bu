@@ -36,6 +36,7 @@ storage:
           MCP_OAUTH_AUDIENCES=api://<APP_ID>
           MCP_OAUTH_REQUIRED_SCOPES=netrecon.read
           MCP_OAUTH_ALLOWED_TENANT_IDS=<TENANT_ID>
+          # MCP_OAUTH_AUTHORIZATION_SERVERS=https://login.microsoftonline.com/<TENANT_ID>/oauth21/2026-08
           MCP_TRUSTED_PROXIES=<PROXY_CIDR>
     # Sibling MCP servers on the same FCOS host can drop in their own env files
     # under /etc/<other-mcp>/env (mode 0600) paired with sibling systemd units

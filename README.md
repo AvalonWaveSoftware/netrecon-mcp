@@ -81,7 +81,7 @@ Verify Podman is available and build the hardened image from the repository root
 ```bash
 podman --version
 podman build --pull=newer --no-cache \
-  -t localhost/netrecon-mcp:0.2.0 \
+  -t localhost/netrecon-mcp:0.2.1 \
   -f Containerfile .
 ```
 
@@ -121,7 +121,7 @@ podman run -d --init --name netrecon-mcp \
   -e MCP_OAUTH_REQUIRED_SCOPES=netrecon.read \
   -e MCP_OAUTH_ALLOWED_TENANT_IDS=<TENANT_ID> \
   -e MCP_TRUSTED_PROXIES=<PROXY_CIDR> \
-  localhost/netrecon-mcp:0.2.0
+  localhost/netrecon-mcp:0.2.1
 ```
 
 The bridge profile grants `NET_RAW` for `ping` and supported Nmap scans. For automatic restarts, see [Lifecycle, Restart Policy, Upgrade, Redeploy & Rollback](#4-lifecycle-restart-policy-upgrade-redeploy--rollback).
@@ -310,7 +310,7 @@ Edit `deploy/fcos/netrecon-mcp.bu` and replace the placeholder values:
 - `<RELEASE_DIGEST>`: The verified SHA-256 digest from Step 1 in `netrecon-mcp.service`.
 - OAuth 2.0 and reverse-proxy settings in `/etc/netrecon-mcp/env`:
   - `MCP_ALLOWED_HOSTS` and `MCP_PUBLIC_ORIGIN` (`mcp.example.com` -> your external HTTPS hostname)
-  - `MCP_OAUTH_ISSUERS`, `MCP_OAUTH_ALLOWED_TENANT_IDS` (`<TENANT_ID>`)
+  - `MCP_OAUTH_ISSUERS`, `MCP_OAUTH_ALLOWED_TENANT_IDS` (`<TENANT_ID>`), and optional `MCP_OAUTH_AUTHORIZATION_SERVERS` (commented example in the Butane env block)
   - `MCP_OAUTH_AUDIENCES` (`api://<APP_ID>`)
   - `MCP_OAUTH_REQUIRED_SCOPES` (`netrecon.read` or your required scope(s))
   - `MCP_TRUSTED_PROXIES` (`<PROXY_CIDR>`)
@@ -523,7 +523,7 @@ cosign verify --key /etc/pki/containers/netrecon-mcp-cosign.pub "ghcr.io/avalonw
 
 Compare the inspected digest to the verified digest. The authenticated request should list the tools.
 
-The metadata endpoints should return HTTP `200`, and the unauthenticated `POST /mcp` request should return HTTP `401` with a `WWW-Authenticate` header pointing to `/.well-known/oauth-protected-resource`.
+The metadata endpoints should return HTTP `200`, and the unauthenticated `POST /mcp` request should return HTTP `401` with a `WWW-Authenticate` header with `resource_metadata` pointing to `/.well-known/oauth-protected-resource` and a `scope` hint.
 
 ### Local Development / `stdio` Mode
 
@@ -543,7 +543,7 @@ podman run -i --rm --init \
   --cpus=2 \
   --user 10001:10001 \
   -e MCP_TRANSPORT=stdio \
-  localhost/netrecon-mcp:0.2.0
+  localhost/netrecon-mcp:0.2.1
 ```
 
 Generic `stdio` client configuration for a local MCP host:
@@ -567,7 +567,7 @@ Generic `stdio` client configuration for a local MCP host:
         "--cpus=2",
         "--user", "10001:10001",
         "-e", "MCP_TRANSPORT=stdio",
-        "localhost/netrecon-mcp:0.2.0"
+        "localhost/netrecon-mcp:0.2.1"
       ]
     }
   }
@@ -579,7 +579,7 @@ Generic `stdio` client configuration for a local MCP host:
 - **Container exits on startup (`ConfigError`)**: Streamable HTTP mode fails closed when OAuth 2.0 configuration is missing or incomplete. Confirm `MCP_OAUTH_ISSUERS`, `MCP_OAUTH_AUDIENCES`, `MCP_OAUTH_REQUIRED_SCOPES`, and `MCP_PUBLIC_ORIGIN` are all set (plus `MCP_OAUTH_ALLOWED_TENANT_IDS` whenever any Microsoft Entra ID issuer is configured), and check `podman logs netrecon-mcp` (or `sudo podman logs netrecon-mcp`) for the exact validation message. A local smoke test of this build confirmed that starting the container with no OAuth environment exits with status 1 and logs `HTTP transport requires OAuth 2.0 configuration`.
 - **HTTP `401 Unauthorized` (unauthenticated or invalid token)**: Returned when `POST /mcp` omits `Authorization: Bearer <ACCESS_TOKEN>` or presents an expired, malformed, or unverifiable JWT (including a wrong `aud` or `iss`). Confirm `MCP_OAUTH_ISSUERS` (including Entra v1 `https://sts.windows.net/<TENANT_ID>/` with trailing slash vs. v2 `https://login.microsoftonline.com/<TENANT_ID>/v2.0`), `MCP_OAUTH_AUDIENCES`, `MCP_OAUTH_ALLOWED_TENANT_IDS`, `MCP_OAUTH_ALLOWED_CLIENT_IDS` (if set), and container outbound HTTPS access to the issuer's OIDC discovery and JWKS endpoints. Loopback issuer URLs are rejected by configuration.
 - **HTTP `403 Forbidden` (insufficient scope or rejected `Host` / `Origin`)**:
-  - *Insufficient scope*: The JWT is valid but missing one or more required scopes/roles from `MCP_OAUTH_REQUIRED_SCOPES` (the response includes `WWW-Authenticate: Bearer error="insufficient_scope", resource_metadata="..."`). Grant the required scope or app role in your identity provider and request a new token.
+  - *Insufficient scope*: The JWT is valid but missing one or more required scopes/roles from `MCP_OAUTH_REQUIRED_SCOPES` (the response includes `WWW-Authenticate: Bearer error="insufficient_scope", resource_metadata="...", scope="..."`). Grant the required scope or app role in your identity provider and request a new token.
   - *Rejected `Host` or `Origin`*: The request's `Host` header does not exactly match an entry in `MCP_ALLOWED_HOSTS` (no wildcards), or a browser `Origin` header is not listed in `MCP_ALLOWED_ORIGINS`. Ensure your reverse proxy preserves the expected `Host` header and that `MCP_ALLOWED_HOSTS` / `MCP_ALLOWED_ORIGINS` match it.
 - **HTTP `429 Too Many Requests` (rate limit)**: Concurrency, global, per-identity, discovery, or failed-authentication rate limits have been exceeded. Respect the `Retry-After` response header, reduce client burstiness, and verify `MCP_TRUSTED_PROXIES` includes your reverse proxy CIDR(s) so separate clients are not rate-limited under the proxy IP.
 - **DNS lookup fails**: Inspect the resolver with `podman exec netrecon-mcp cat /etc/resolv.conf` and check DNS connectivity and target policy. Rootless pasta’s `169.254.1.1` resolver is supported.
@@ -635,6 +635,7 @@ All configuration fails closed on startup (`ConfigError`) if any setting is malf
 | `MCP_ALLOWED_ORIGINS` | *(empty)* | Comma-separated exact browser `Origin` allowlist (no wildcards `*`). Requests without an `Origin` header are allowed; unlisted origins receive `403`. |
 | `MCP_ALLOWED_CIDRS` | *(empty)* | Optional comma-separated IPv4/IPv6 CIDRs restricting target access; fixed self-protection always applies. |
 | `MCP_OAUTH_ISSUERS` | *(empty)* | Comma-separated trusted HTTPS OAuth/OIDC issuer URLs (required for `streamable-http`; supports Entra v1 `https://sts.windows.net/<tid>/` and v2 `https://login.microsoftonline.com/<tid>/v2.0`). |
+| `MCP_OAUTH_AUTHORIZATION_SERVERS` | same as `MCP_OAUTH_ISSUERS` | Comma-separated strict HTTPS URLs advertised only in RFC 9728 `authorization_servers`. Entra tenants must be in `MCP_OAUTH_ALLOWED_TENANT_IDS` and equal a configured Entra issuer tenant; common, organizations, consumers, and tenants are rejected. Non-Entra strict HTTPS URLs are allowed. |
 | `MCP_OAUTH_AUDIENCES` | *(empty)* | Comma-separated accepted JWT `aud` values (required for `streamable-http`). |
 | `MCP_OAUTH_REQUIRED_SCOPES` | *(empty)* | Comma-separated required scopes/roles (required for `streamable-http`). |
 | `MCP_OAUTH_ALLOWED_TENANT_IDS` | *(empty)* | Comma-separated accepted tenant IDs (`tid` claim); required when any Entra ID issuer is configured. |
@@ -660,9 +661,10 @@ DNS pool size is `max(8, MCP_MAX_CONCURRENT_TOOLS)`, capped at 32. Uvicorn `limi
 `netrecon-mcp` acts as an OAuth 2.0 Protected Resource validating RS256 JWT access tokens via OIDC/OAuth discovery and bounded JWKS caching.
 
 - **Entra ID v1 and v2 issuers**: Microsoft Entra ID may issue access tokens with either the v2 issuer (`https://login.microsoftonline.com/<tid>/v2.0`) or the v1 issuer (`https://sts.windows.net/<tid>/`, including trailing slash) depending on the app registration's `requestedAccessTokenVersion`. You can allow both in `MCP_OAUTH_ISSUERS` (comma-separated) while binding every Entra issuer strictly to the tenant ID(s) in `MCP_OAUTH_ALLOWED_TENANT_IDS`.
+- **Entra OAuth 2.1 advertisement**: Set `MCP_OAUTH_AUTHORIZATION_SERVERS=https://login.microsoftonline.com/<TENANT_ID>/oauth21/2026-08` to your organization’s own authorization server URL while keeping v2 and/or v1 issuers in `MCP_OAUTH_ISSUERS`. JWT `iss` validation still uses `MCP_OAUTH_ISSUERS`; an oauth21 URL is not accepted there.
 - **Audience (`MCP_OAUTH_AUDIENCES`)**: Set to the Application ID URI (for example `api://<APP_ID>`) and/or the application client ID if v1 tokens carry the bare client ID as `aud`.
-- **Required scopes (`MCP_OAUTH_REQUIRED_SCOPES`)**: Comma-separated scopes or app roles that must all be present in the token's `scp`/`scope` or `roles` claims; missing scopes return HTTP `403` with `WWW-Authenticate: Bearer error="insufficient_scope", resource_metadata="..."`.
-- **Protected-Resource Metadata (RFC 9728)**: Served over `GET` at both `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` using `MCP_PUBLIC_ORIGIN`. Unauthenticated requests to `/mcp` receive HTTP `401` with `WWW-Authenticate: Bearer resource_metadata="<MCP_PUBLIC_ORIGIN>/.well-known/oauth-protected-resource"`.
+- **Required scopes (`MCP_OAUTH_REQUIRED_SCOPES`)**: Comma-separated scopes or app roles that must all be present in the token's `scp`/`scope` or `roles` claims; missing scopes return HTTP `403` with `WWW-Authenticate: Bearer error="insufficient_scope", resource_metadata="...", scope="..."`.
+- **Protected-Resource Metadata (RFC 9728)**: Served over `GET` at both `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` using `MCP_PUBLIC_ORIGIN`. Unauthenticated requests to `/mcp` receive HTTP `401` with `WWW-Authenticate: Bearer resource_metadata="<MCP_PUBLIC_ORIGIN>/.well-known/oauth-protected-resource", scope="<required scopes separated by spaces>"`.
 
 ## Client Integration Notes
 
@@ -674,6 +676,7 @@ No plugin artifacts are shipped. A human administrator owns connector/plugin reg
 - **Authentication**: Configure Entra ID SSO / OAuth 2.0 authorization code flow targeting the API's Application ID URI (`api://<APP_ID>`) and required delegated scope(s).
 - **Enterprise token store client ID**: If you restrict calling applications with `MCP_OAUTH_ALLOWED_CLIENT_IDS`, include Microsoft's Enterprise token store client ID `ab3be6b7-f5df-413d-ac2d-abf1e3fd9c0b` alongside any other authorized client IDs.
 - **Discovery**: Clients that follow RFC 9728 can fetch protected-resource metadata from either `/.well-known/oauth-protected-resource` or `/.well-known/oauth-protected-resource/mcp`.
+- **OAuth discovery hint**: `MCP_OAUTH_AUTHORIZATION_SERVERS` can advertise the Entra OAuth 2.1 profile URL in `authorization_servers`, and 401/403 challenges include a scope hint. Live Copilot behavior remains `UNVERIFIED`.
 - **Reverse proxy**: Place an externally managed HTTPS reverse proxy on the same host in front of the loopback container (`127.0.0.1:8080`); see the ISS-11 bridge peer discovery instructions above. Terminate TLS, enforce access controls and request limits, preserve the `Authorization` and `Host` headers, and add the proxy CIDR(s) to `MCP_TRUSTED_PROXIES`.
 - **Verification status**: Live Microsoft 365 Copilot behavior against a real Enterprise Copilot tenant (AC17) is `UNVERIFIED`. Local checks used a mock Entra discovery/JWKS service and mock RS256 tokens only.
 
@@ -723,7 +726,7 @@ When retiring the deployment, remove running containers, images, and any externa
 podman rm -f netrecon-mcp
 
 # 2. Remove the container image
-podman rmi localhost/netrecon-mcp:0.2.0
+podman rmi localhost/netrecon-mcp:0.2.1
 ```
 
 If deployed behind an HTTPS reverse proxy or Copilot Studio:

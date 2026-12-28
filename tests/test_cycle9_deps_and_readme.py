@@ -17,8 +17,8 @@ CONTAINERFILE = REPO_ROOT / "Containerfile"
 PYPROJECT_FILE = REPO_ROOT / "pyproject.toml"
 NOTICE_FILE = REPO_ROOT / "NOTICE"
 
-EXPECTED_PYPROJECT_VERSION = "0.2.0"
-EXPECTED_OCI_VERSION = "0.2.0"
+EXPECTED_PYPROJECT_VERSION = "0.2.1"
+EXPECTED_OCI_VERSION = "0.2.1"
 
 
 def _strip_comments(text: str) -> str:
@@ -235,7 +235,7 @@ def test_pyproject_declares_cryptography_and_preserves_mcp_cap() -> None:
 
 
 def test_version_consistency_for_v0_1_0_rc1() -> None:
-    """Steering Item #1: pyproject.toml and OCI image version are 0.2.0."""
+    """Steering Item #1: pyproject.toml and OCI image version are 0.2.1."""
     pyproject = tomllib.loads(PYPROJECT_FILE.read_text(encoding="utf-8"))
     pyproject_version = pyproject["project"]["version"]
     assert pyproject_version == EXPECTED_PYPROJECT_VERSION, (

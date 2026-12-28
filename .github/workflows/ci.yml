@@ -130,7 +130,7 @@ jobs:
           )
           expected = {
               "org.opencontainers.image.title": "netrecon-mcp",
-              "org.opencontainers.image.version": "0.2.0",
+              "org.opencontainers.image.version": "0.2.1",
               "org.opencontainers.image.description": (
                   "Hardened read-only network reconnaissance MCP server. " + expected_notice
               ),
